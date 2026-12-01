@@ -240,9 +240,12 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
 
     let mut used_slots = HashSet::new();
     let mut used_labels = HashSet::new();
-    let mut native_model_ids = HashSet::new();
+    let mut native_model_keys: HashMap<String, String> = HashMap::new();
     for (key, entry) in models_obj.iter() {
-        native_model_ids.insert(key.trim().trim_start_matches("models/").to_ascii_lowercase());
+        native_model_keys.insert(
+            key.trim().trim_start_matches("models/").to_ascii_lowercase(),
+            key.clone(),
+        );
         if let Some(slot) = entry.get("model").and_then(Value::as_str) {
             used_slots.insert(slot.to_owned());
         }
@@ -257,35 +260,52 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         .filter(|r| r.enabled)
         .map(|r| r.id.as_str())
         .collect();
-    let picker_models: Vec<&CustomModelConfig> = cfg
-        .models
-        .iter()
-        .filter(|m| {
-            if !m.enabled || !m.show_in_picker || !enabled_remotes.contains(m.remote_id.as_str()) {
-                return false;
+    let mut promoted_native_keys: Vec<String> = Vec::new();
+    let mut picker_models: Vec<&CustomModelConfig> = Vec::new();
+
+    for m in &cfg.models {
+        if !m.enabled || !enabled_remotes.contains(m.remote_id.as_str()) {
+            continue;
+        }
+        let has_native_role = !m.native_roles.is_empty();
+        if !m.show_in_picker && !has_native_role {
+            continue;
+        }
+        let norm = m
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        if cfg.hide_mapped_duplicates_in_picker
+            && cfg.auto_map_native
+            && let Some(native_key) = native_model_keys.get(&norm)
+        {
+            // Keep the native entry deduplicated, but promote it into agentModelSorts when opted into
+            // Orchestrator/Executor so Antigravity's role dropdowns actually list it.
+            if has_native_role {
+                promoted_native_keys.push(native_key.clone());
             }
-            if cfg.hide_background_in_picker && is_background_model(&m.upstream_model) {
-                return false;
-            }
-            if cfg.hide_mapped_duplicates_in_picker && cfg.auto_map_native {
-                let norm = m
-                    .upstream_model
-                    .trim()
-                    .trim_start_matches("models/")
-                    .to_ascii_lowercase();
-                if native_model_ids.contains(&norm) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-    if picker_models.is_empty() {
+            continue;
+        }
+        if !has_native_role && cfg.hide_background_in_picker && is_background_model(&m.upstream_model) {
+            continue;
+        }
+        picker_models.push(m);
+    }
+
+    for native_key in &promoted_native_keys {
+        if let Some(obj) = models_obj.get_mut(native_key).and_then(Value::as_object_mut) {
+            obj.insert("recommended".to_owned(), Value::Bool(true));
+        }
+    }
+
+    if picker_models.is_empty() && promoted_native_keys.is_empty() {
         return;
     }
 
     let slots = allocate_placeholders(&cfg.models, &used_slots);
-    let mut added_slugs = Vec::with_capacity(picker_models.len());
+    let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len());
+    added_slugs.extend(promoted_native_keys);
     let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(picker_models.len());
 
     for model in &picker_models {
@@ -516,18 +536,25 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
     };
 
     for model in &cfg.models {
-        if !model.enabled || !model.show_in_picker || !enabled_remotes.contains(model.remote_id.as_str()) {
+        if !model.enabled || !enabled_remotes.contains(model.remote_id.as_str()) {
             continue;
         }
         if model.native_roles.is_empty() {
             continue;
         }
         let slug = catalog_slug(model);
+        let native_id = model.upstream_model.trim().trim_start_matches("models/");
         if model.native_roles.contains(&NativeRole::Orchestrator) {
             push_ids(&mut orch, &mut seen_orch, &slug);
+            if !native_id.is_empty() {
+                push_ids(&mut orch, &mut seen_orch, native_id);
+            }
         }
         if model.native_roles.contains(&NativeRole::Executor) {
             push_ids(&mut exec, &mut seen_exec, &slug);
+            if !native_id.is_empty() {
+                push_ids(&mut exec, &mut seen_exec, native_id);
+            }
         }
     }
 
@@ -777,5 +804,44 @@ mod tests {
         assert!(upstream["models"].get("custom-cpa-gemini-3-5-flash-lite").is_none());
         assert!(upstream["models"].get("custom-cpa-claude-opus-5-5-high").is_none());
         assert!(upstream["models"].get("custom-cpa-claude-opus-5-5-low").is_some());
+    }
+
+    #[test]
+    fn promotes_opted_in_background_native_model_into_sorts_and_roles() {
+        let mut cfg = sample_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.8-flash-tiered".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.8-flash-tiered".to_owned(),
+            display_name: "Gemini 3.8 Flash (Tiered)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![NativeRole::Executor],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        let mut upstream = json!({
+            "models": {
+                "gemini-3.8-flash-tiered": { "model": "MODEL_PLACEHOLDER_M20", "displayName": "Gemini 3.8 Flash (Tiered)" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": ["gemini-4-neon-high"] }] }]
+        });
+        merge_catalog(&mut upstream, &cfg);
+
+        // Deduplicated native entry is promoted into agentModelSorts and recommended=true
+        let sort_ids = upstream["agentModelSorts"][0]["groups"][0]["modelIds"]
+            .as_array()
+            .expect("modelIds");
+        assert!(sort_ids.contains(&json!("gemini-3.8-flash-tiered")));
+        assert_eq!(upstream["models"]["gemini-3.8-flash-tiered"]["recommended"], true);
+
+        // Both native ID and custom slug are included in opted_in_role_ids for executors
+        let (_, exec) = opted_in_role_ids(&cfg);
+        assert!(exec.contains(&"gemini-3.8-flash-tiered".to_owned()));
+        assert!(exec.contains(&"custom-cpa-gemini-3-8-flash-tiered".to_owned()));
     }
 }
