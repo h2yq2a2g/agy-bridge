@@ -34,8 +34,9 @@
 
   <nav class="subnav" aria-label="Control sections">
     <div class="wrap subnav-inner">
-      <button type="button" class="tab is-active" data-tab="routing">Intercept &amp; Switches</button>
-      <button type="button" class="tab" data-tab="remotes">Remotes &amp; Models</button>
+      <button type="button" class="tab is-active" data-tab="native">Native Models</button>
+      <button type="button" class="tab" data-tab="external">External Models</button>
+      <button type="button" class="tab" data-tab="orchestrator">Orchestrator &amp; Worker</button>
       <button type="button" class="tab" data-tab="traffic">Live Traffic</button>
       <button type="button" class="tab" data-tab="antigravity">Antigravity &amp; Config</button>
     </div>
@@ -46,8 +47,8 @@
       Session not authenticated. Open the config panel from the system tray or run <code>agy-bridge</code> to get a fresh loopback sign-in link.
     </div>
 
-    <!-- TAB 1: INTERCEPT & SWITCHES -->
-    <section class="panel" id="tab-routing">
+    <!-- TAB 1: ANTIGRAVITY NATIVE MODELS -->
+    <section class="panel" id="tab-native">
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label">Total Requests</div>
@@ -69,7 +70,7 @@
 
       <div class="card form-card" style="margin-top:0;margin-bottom:20px">
         <div class="inline-actions" style="justify-content:space-between;gap:16px">
-          <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled remote model">
+          <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled external model">
             <input type="checkbox" id="chk-auto-map" />
             <span><strong>Auto-Map Native &rarr; Remote (1:1 exact)</strong></span>
           </label>
@@ -86,10 +87,42 @@
 
       <div class="section-head">
         <div>
-          <h1>Native Intercept &amp; Quota Switches</h1>
-          <p class="muted">Flip any native model, background Flash/Tab task, or Web Search call between your logged-in Google Account and a Remote Gemini model. Specific rules override Auto-Map.</p>
+          <h1>Antigravity Native Models</h1>
+          <p class="muted">Detected live from Antigravity's catalog and background calls. Switch any model to <strong>Remote</strong> to unlock its replacement selector.</p>
         </div>
-        <button type="button" class="btn btn-secondary" id="btn-add-rule">Add Rule</button>
+        <div class="inline-actions">
+          <input type="search" id="native-filter" placeholder="Filter native models..." style="width:190px" />
+          <select id="native-type-filter" aria-label="Filter by native model type">
+            <option value="all">All types</option>
+            <option value="picker">Picker only</option>
+            <option value="background">Background only</option>
+          </select>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Native Model ID</th>
+              <th style="width:98px">Type</th>
+              <th style="width:54px">Hits</th>
+              <th>Active Route</th>
+              <th style="width:176px">Quota Source</th>
+              <th style="width:260px">Remote Replacement Model</th>
+            </tr>
+          </thead>
+          <tbody id="native-models-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="section-head spacer-top">
+        <div>
+          <h2>Wildcard &amp; Web Search Rules</h2>
+          <p class="muted">Pattern rules (<code>*flash*, tab_*</code>, <code>*</code>) and <strong>Web Search</strong> overrides. Specific rules take priority over Auto-Map.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-rule">Add Rule</button>
       </div>
 
       <div class="card table-wrap">
@@ -112,7 +145,7 @@
         <div class="form-grid">
           <label class="field">
             <span>Rule Label</span>
-            <input type="text" id="nr-label" placeholder="Override Claude Opus 5.5" required />
+            <input type="text" id="nr-label" placeholder="Override Background Flash" required />
           </label>
           <label class="field">
             <span>Kind</span>
@@ -123,7 +156,7 @@
           </label>
           <label class="field" id="nr-pattern-wrap">
             <span>Pattern (comma-separated, supports *)</span>
-            <input type="text" id="nr-pattern" class="mono" placeholder="claude-opus-5-5*, gemini-4-neon*" />
+            <input type="text" id="nr-pattern" class="mono" placeholder="*flash*, tab_*" />
           </label>
           <label class="field">
             <span>Initial Source</span>
@@ -142,38 +175,14 @@
           <button type="submit" class="btn btn-primary">Save Rule</button>
         </div>
       </form>
-
-      <div class="section-head spacer-top">
-        <div>
-          <h2>Detected Antigravity Native Models</h2>
-          <p class="muted">Automatically discovered from Antigravity's live catalog and background requests. Shows exact 1:1 Auto-Map status with a 1-click override switch.</p>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native">Refresh</button>
-      </div>
-
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Native Model ID</th>
-              <th style="width:98px">Type</th>
-              <th style="width:54px">Hits</th>
-              <th>Active Route</th>
-              <th style="width:176px">Quota Source</th>
-              <th style="width:260px">Remote Replacement Model</th>
-            </tr>
-          </thead>
-          <tbody id="native-models-tbody"></tbody>
-        </table>
-      </div>
     </section>
 
-    <!-- TAB 2: REMOTES & MODELS -->
-    <section class="panel hidden" id="tab-remotes">
+    <!-- TAB 2: EXTERNAL MODELS -->
+    <section class="panel hidden" id="tab-external">
       <div class="section-head">
         <div>
-          <h2>Gemini Remotes</h2>
-          <p class="muted">Connect CLIProxyAPI (`/v1beta`) or any Gemini-compatible endpoint. API keys are encrypted locally with AES-256-GCM.</p>
+          <h1>Gemini Remotes</h1>
+          <p class="muted">Connect CLIProxyAPI (<code>/v1beta</code>) or any Gemini-compatible endpoint. API keys are encrypted locally with AES-256-GCM.</p>
         </div>
         <button type="button" class="btn btn-secondary" id="btn-add-remote">Add Remote</button>
       </div>
@@ -214,8 +223,8 @@
 
       <div class="section-head spacer-top">
         <div>
-          <h2>Models, Thinking Groups &amp; Orchestrator Roles</h2>
-          <p class="muted">Sync pulls all models from your remote automatically — toggle off any model you do not want. Variants ending in <code>-low</code>/<code>-medium</code>/<code>-high</code>/<code>-xhigh</code>/<code>-max</code> collapse into native <code>&gt;</code> thinking submenus.</p>
+          <h2>External Models</h2>
+          <p class="muted">Sync pulls all models from your remote automatically — uncheck any model to disable it. Variants ending in <code>-low</code>/<code>-medium</code>/<code>-high</code>/<code>-xhigh</code>/<code>-max</code> collapse into native <code>&gt;</code> thinking submenus.</p>
         </div>
         <div class="inline-actions">
           <input type="search" id="models-filter" placeholder="Filter models..." style="width:170px" />
@@ -261,8 +270,7 @@
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th>Model</th>
               <th>Remote / Upstream</th>
-              <th style="width:110px">Picker</th>
-              <th style="width:168px">Native Roles</th>
+              <th style="width:105px">Picker</th>
               <th>Fallback</th>
               <th style="width:52px"></th>
             </tr>
@@ -272,11 +280,62 @@
       </div>
     </section>
 
-    <!-- TAB 3: LIVE TRAFFIC -->
+    <!-- TAB 3: ORCHESTRATOR & WORKER -->
+    <section class="panel hidden" id="tab-orchestrator">
+      <div class="section-head">
+        <div>
+          <h1>Built-in Orchestrator &amp; Worker Routing</h1>
+          <p class="muted">Map Antigravity's native orchestrator and worker models (<code>gemini-pro-orchestrator*</code>, <code>gemini-flash-worker-agy</code>) between Account Quota and your Remote models.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-orch-native">Refresh</button>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Built-in Model</th>
+              <th style="width:110px">Slot</th>
+              <th>Active Route</th>
+              <th style="width:176px">Quota Source</th>
+              <th style="width:260px">Remote Replacement Model</th>
+            </tr>
+          </thead>
+          <tbody id="orch-native-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="section-head spacer-top">
+        <div>
+          <h2>External Models in Orchestrator / Worker Dropdowns</h2>
+          <p class="muted">Choose which external models appear inside Antigravity's native <strong>Orchestrator Model</strong> and <strong>Worker / Executor Model</strong> dropdowns (works on both Cloud Code and AICode accounts; restart Antigravity after changing).</p>
+        </div>
+        <div class="inline-actions">
+          <input type="search" id="orch-filter" placeholder="Filter external models..." style="width:180px" />
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-roles">Clear All Roles</button>
+        </div>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>External Model</th>
+              <th>Remote / Upstream</th>
+              <th style="width:140px">Orchestrator</th>
+              <th style="width:140px">Worker (Executor)</th>
+            </tr>
+          </thead>
+          <tbody id="orch-external-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIVE TRAFFIC -->
     <section class="panel hidden" id="tab-traffic">
       <div class="section-head">
         <div>
-          <h2>Live Proxy Traffic</h2>
+          <h1>Live Proxy Traffic</h1>
           <p class="muted">Prompt-free request ledger showing model routing, matched rules, HTTP status, and latency.</p>
         </div>
         <div class="inline-actions">
@@ -303,12 +362,12 @@
       </div>
     </section>
 
-    <!-- TAB 4: ANTIGRAVITY & CONFIG -->
+    <!-- TAB 5: ANTIGRAVITY & CONFIG -->
     <section class="panel hidden" id="tab-antigravity">
       <div class="section-head">
         <div>
-          <h2>Antigravity Desktop Integration</h2>
-          <p class="muted">Zero-patch launch via environment variables (`CLOUD_CODE_URL`, `AICODE_ENDPOINT_URL`, `GOOGLE_GEMINI_BASE_URL`).</p>
+          <h1>Antigravity Desktop Integration</h1>
+          <p class="muted">Zero-patch launch via environment variables (<code>CLOUD_CODE_URL</code>, <code>AICODE_ENDPOINT_URL</code>, <code>GOOGLE_GEMINI_BASE_URL</code>).</p>
         </div>
         <div class="inline-actions">
           <button type="button" class="btn btn-secondary" id="btn-export-config">Export Safe JSON</button>

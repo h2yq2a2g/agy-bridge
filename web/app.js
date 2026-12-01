@@ -2,7 +2,8 @@
   'use strict';
 
   let config = null;
-  let activeTab = 'routing';
+  let nativeModelsCache = [];
+  let activeTab = 'native';
   let toastTimer = null;
 
   const $ = (id) => document.getElementById(id);
@@ -42,24 +43,36 @@
     return new Date(ms).toLocaleTimeString([], { hour12: false });
   }
 
+  function isBgModel(id) {
+    const s = String(id || '').toLowerCase();
+    return s.includes('flash-lite') || s.startsWith('tab_') || s.endsWith('-sonar') || s.includes('embedding') || s === 'gemini-2.5-flash' || s === 'gemini-2.5-flash-thinking' || s === 'gemini-3-flash';
+  }
+
+  function isOrchOrWorkerNative(m) {
+    const hay = `${m.id || ''} ${m.displayName || ''}`.toLowerCase();
+    return hay.includes('orchestrator') || hay.includes('worker');
+  }
+
   async function loadAll() {
     config = await api('/api/config');
+    renderAll();
+    await Promise.all([refreshTraffic(), refreshAntigravity(), refreshNativeModels(true)]);
+  }
+
+  function renderAll() {
     renderHeader();
     renderRules();
     renderRemotes();
-    renderModels();
+    renderExternalModels();
+    renderOrchestratorExternal();
+    renderNativeTables();
     renderSettings();
-    await Promise.all([refreshTraffic(), refreshAntigravity(), refreshNativeModels()]);
   }
 
   async function saveConfig(next, notice = 'Saved') {
     config = await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
-    renderHeader();
-    renderRules();
-    renderRemotes();
-    renderModels();
-    renderSettings();
-    refreshNativeModels();
+    renderAll();
+    await refreshNativeModels(true);
     showToast(notice);
   }
 
@@ -73,12 +86,176 @@
 
   function modelOptionsHtml(selectedId) {
     const models = (config?.models || []).filter((m) => m.enabled);
-    const opts = ['<option value="">— select model —</option>'];
+    const opts = ['<option value="">— select external model —</option>'];
     for (const m of models) {
       const sel = m.id === selectedId ? ' selected' : '';
       opts.push(`<option value="${esc(m.id)}"${sel}>${esc(m.displayName)} (${esc(m.upstreamModel)})</option>`);
     }
     return opts.join('');
+  }
+
+  async function upsertNativeRule(nativeId, target, chosenModelId) {
+    const next = structuredClone(config);
+    const exact = next.rules.find(
+      (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
+    );
+    const fallbackModel = next.models.find(
+      (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
+    ) || next.models.find((m) => m.enabled);
+    const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
+    if (target === 'remote' && !resolvedId) {
+      showToast('Sync external models first in External Models tab');
+      return;
+    }
+    if (exact) {
+      exact.enabled = true;
+      exact.target = target;
+      exact.targetModelId = resolvedId;
+    } else {
+      next.rules.unshift({
+        id: `rule-native-${Date.now()}`,
+        label: `Native: ${nativeId}`,
+        enabled: true,
+        kind: 'model_pattern',
+        pattern: nativeId,
+        target,
+        targetModelId: resolvedId,
+      });
+    }
+    await saveConfig(next, target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → Account Quota`);
+  }
+
+  function wireNativeRowEvents(tbody) {
+    tbody.querySelectorAll('tr[data-native-id]').forEach((row) => {
+      const nativeId = row.dataset.nativeId;
+      const selectEl = row.querySelector('.nm-model');
+
+      row.querySelectorAll('.nm-ovr').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await upsertNativeRule(nativeId, btn.dataset.src, selectEl.value || null);
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      selectEl.addEventListener('change', async (e) => {
+        const chosen = e.target.value;
+        if (!chosen) return;
+        try {
+          await upsertNativeRule(nativeId, 'remote', chosen);
+        } catch (err) {
+          showToast(err.message);
+          refreshNativeModels(true);
+        }
+      });
+    });
+  }
+
+  function renderNativeTables() {
+    // 1. Tab 1: All Native Models
+    const tbody = $('native-models-tbody');
+    if (tbody) {
+      const q = ($('native-filter')?.value || '').trim().toLowerCase();
+      const typeFilter = $('native-type-filter')?.value || 'all';
+      const rows = nativeModelsCache.filter((m) => {
+        if (typeFilter === 'picker' && m.isBackground) return false;
+        if (typeFilter === 'background' && !m.isBackground) return false;
+        if (!q) return true;
+        return m.id.toLowerCase().includes(q) || (m.displayName || '').toLowerCase().includes(q);
+      });
+
+      if (!nativeModelsCache.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-row">Launch Antigravity once to detect all native chat &amp; background models automatically.</td></tr>';
+      } else if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-row">No native models match the current filter.</td></tr>';
+      } else {
+        tbody.innerHTML = rows.map((m) => {
+          const isRemote = m.resolvedTarget === 'remote';
+          const routeBadge = isRemote
+            ? `<span class="badge badge-remote mono">${esc(m.resolvedModel)}</span>`
+            : '<span class="badge badge-account">Account Quota</span>';
+          const via = m.matchedRule ? `<span class="muted" style="margin-left:6px">(${esc(m.matchedRule)})</span>` : '';
+          const typeBadge = m.isBackground
+            ? '<span class="badge badge-neutral">background</span>'
+            : '<span class="badge badge-neutral">picker</span>';
+          return `
+            <tr data-native-id="${esc(m.id)}">
+              <td>
+                <div class="mono"><strong>${esc(m.id)}</strong></div>
+                ${m.displayName && m.displayName !== m.id ? `<div class="muted" style="margin:0;font-size:11.5px">${esc(m.displayName)}</div>` : ''}
+              </td>
+              <td>${typeBadge}</td>
+              <td class="mono muted">${m.hits}</td>
+              <td>${routeBadge}${via}</td>
+              <td>
+                <div class="segmented" role="group" aria-label="Quota source for ${esc(m.id)}">
+                  <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">Account</button>
+                  <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">Remote</button>
+                </div>
+              </td>
+              <td>
+                <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote replacement for ${esc(m.id)}">
+                  ${modelOptionsHtml(isRemote ? (m.resolvedModelId || '') : '')}
+                </select>
+              </td>
+            </tr>`;
+        }).join('');
+        wireNativeRowEvents(tbody);
+      }
+    }
+
+    // 2. Tab 3: Built-in Orchestrator & Worker Models
+    const orchTbody = $('orch-native-tbody');
+    if (orchTbody) {
+      const orchRows = nativeModelsCache.filter(isOrchOrWorkerNative);
+      if (!orchRows.length) {
+        orchTbody.innerHTML = '<tr><td colspan="5" class="empty-row">Launch Antigravity once to detect built-in Orchestrator &amp; Worker models.</td></tr>';
+      } else {
+        orchTbody.innerHTML = orchRows.map((m) => {
+          const isRemote = m.resolvedTarget === 'remote';
+          const slotLabel = m.id.toLowerCase().includes('worker') ? 'Worker' : 'Orchestrator';
+          const routeBadge = isRemote
+            ? `<span class="badge badge-remote mono">${esc(m.resolvedModel)}</span>`
+            : '<span class="badge badge-account">Account Quota</span>';
+          return `
+            <tr data-native-id="${esc(m.id)}">
+              <td>
+                <div class="mono"><strong>${esc(m.id)}</strong></div>
+                ${m.displayName && m.displayName !== m.id ? `<div class="muted" style="margin:0;font-size:11.5px">${esc(m.displayName)}</div>` : ''}
+              </td>
+              <td><span class="badge badge-neutral">${slotLabel}</span></td>
+              <td>${routeBadge}</td>
+              <td>
+                <div class="segmented" role="group" aria-label="Quota source for ${esc(m.id)}">
+                  <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">Account</button>
+                  <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">Remote</button>
+                </div>
+              </td>
+              <td>
+                <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote replacement for ${esc(m.id)}">
+                  ${modelOptionsHtml(isRemote ? (m.resolvedModelId || '') : '')}
+                </select>
+              </td>
+            </tr>`;
+        }).join('');
+        wireNativeRowEvents(orchTbody);
+      }
+    }
+  }
+
+  async function refreshNativeModels(force = false) {
+    try {
+      const t1 = $('native-models-tbody');
+      const t2 = $('orch-native-tbody');
+      if (!force && document.activeElement && ((t1 && t1.contains(document.activeElement)) || (t2 && t2.contains(document.activeElement)))) {
+        return;
+      }
+      const data = await api('/api/native-models');
+      nativeModelsCache = data.models || [];
+      renderNativeTables();
+    } catch { /* ignore */ }
   }
 
   function renderRules() {
@@ -88,7 +265,8 @@
     const tbody = $('rules-tbody');
     const rules = config?.rules || [];
     if (!rules.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-row">No intercept rules configured.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-row">No custom wildcard or Web Search rules. Auto-Map 1:1 handles matching native models automatically.</td></tr>';
+      $('nr-model').innerHTML = modelOptionsHtml('');
       return;
     }
     tbody.innerHTML = rules.map((r) => {
@@ -108,7 +286,7 @@
             </div>
           </td>
           <td>
-            <select class="rule-model" ${!isRemote ? 'disabled' : ''} aria-label="Target model for ${esc(r.label)}">
+            <select class="rule-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Target model for ${esc(r.label)}">
               ${modelOptionsHtml(r.targetModelId || '')}
             </select>
           </td>
@@ -136,7 +314,7 @@
           if (src === 'remote' && !targetModelId) {
             const first = config.models.find((m) => m.enabled);
             if (!first) {
-              showToast('Add at least one Remote model first in Remotes & Models');
+              showToast('Sync external models first in External Models tab');
               return;
             }
             targetModelId = first.id;
@@ -147,6 +325,7 @@
               body: JSON.stringify({ target: src, targetModelId }),
             });
             renderRules();
+            await refreshNativeModels(true);
             showToast(`${r.label} → ${src === 'remote' ? 'Remote' : 'Account Quota'}`);
           } catch (err) {
             showToast(err.message);
@@ -162,6 +341,7 @@
             body: JSON.stringify({ target: 'remote', targetModelId: val }),
           });
           renderRules();
+          await refreshNativeModels(true);
           showToast('Rule target updated');
         } catch (err) {
           showToast(err.message);
@@ -207,11 +387,8 @@
     async function syncRemote(id) {
       const res = await api(`/api/remotes/${encodeURIComponent(id)}/sync`, { method: 'POST' });
       config = res.config;
-      renderHeader();
-      renderRules();
-      renderRemotes();
-      renderModels();
-      renderSettings();
+      renderAll();
+      await refreshNativeModels(true);
       showToast(`Synced ${res.total} model(s) from ${id} (+${res.added} new)`);
     }
 
@@ -253,42 +430,34 @@
     $('nm-remote').innerHTML = remotes.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('');
   }
 
-  function visibleModels() {
+  function visibleExternalModels() {
     const q = ($('models-filter')?.value || '').trim().toLowerCase();
     return (config?.models || []).filter(
       (m) => !q || m.displayName.toLowerCase().includes(q) || m.upstreamModel.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
     );
   }
 
-  function isBgModel(id) {
-    const s = String(id || '').toLowerCase();
-    return s.includes('flash-lite') || s.startsWith('tab_') || s.endsWith('-sonar') || s.includes('embedding') || s === 'gemini-2.5-flash' || s === 'gemini-2.5-flash-thinking' || s === 'gemini-3-flash';
-  }
-
-  function renderModels() {
+  function renderExternalModels() {
     $('chk-group-thinking').checked = !!config?.groupThinkingLevels;
     const tbody = $('models-tbody');
     const allModels = config?.models || [];
-    const models = visibleModels();
+    const models = visibleExternalModels();
     const toggleAll = $('chk-toggle-all-models');
     if (toggleAll) {
       toggleAll.checked = models.length > 0 && models.every((m) => m.enabled);
       toggleAll.indeterminate = models.some((m) => m.enabled) && !toggleAll.checked;
     }
     if (!allModels.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No models yet. Click <strong>Sync Models</strong> on a remote above to import all models automatically.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-row">No external models yet. Click <strong>Sync Models</strong> on a remote above.</td></tr>';
       $('nm-fallback').innerHTML = modelOptionsHtml('');
       return;
     }
     if (!models.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No models match the current filter.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-row">No models match the current filter.</td></tr>';
       return;
     }
 
     tbody.innerHTML = models.map((m) => {
-      const roles = m.nativeRoles || [];
-      const hasOrch = roles.includes('orchestrator');
-      const hasExec = roles.includes('executor');
       const fb = (m.fallbackModels || [])[0] || '';
       return `
         <tr data-model-id="${esc(m.id)}">
@@ -306,10 +475,6 @@
               <input type="checkbox" class="m-picker" ${m.showInPicker ? 'checked' : ''} />
               <span>Show</span>
             </label>
-          </td>
-          <td>
-            <button type="button" class="role-pill m-role ${hasOrch ? 'is-on' : ''}" data-role="orchestrator">Orch</button>
-            <button type="button" class="role-pill m-role ${hasExec ? 'is-on' : ''}" data-role="executor">Exec</button>
           </td>
           <td>
             <select class="m-fb" aria-label="Fallback for ${esc(m.displayName)}">${modelOptionsHtml(fb)}</select>
@@ -330,22 +495,6 @@
         const next = structuredClone(config);
         next.models.find((m) => m.id === id).showInPicker = e.target.checked;
         try { await saveConfig(next, 'Picker visibility updated'); } catch (err) { showToast(err.message); }
-      });
-
-      row.querySelectorAll('.m-role').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const role = btn.dataset.role;
-          const next = structuredClone(config);
-          const model = next.models.find((m) => m.id === id);
-          model.nativeRoles = model.nativeRoles || [];
-          if (model.nativeRoles.includes(role)) {
-            model.nativeRoles = model.nativeRoles.filter((r) => r !== role);
-          } else {
-            model.nativeRoles.push(role);
-          }
-          try { await saveConfig(next, 'Orchestrator/Executor role updated'); }
-          catch (err) { showToast(err.message); }
-        });
       });
 
       row.querySelector('.m-fb').addEventListener('change', async (e) => {
@@ -371,107 +520,65 @@
     $('nm-fallback').innerHTML = modelOptionsHtml('');
   }
 
-  async function refreshNativeModels(force = false) {
-    try {
-      const tbody = $('native-models-tbody');
-      if (!tbody) return;
-      if (!force && document.activeElement && tbody.contains(document.activeElement)) return;
-      const data = await api('/api/native-models');
-      const rows = data.models || [];
-      if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-row">Launch Antigravity once to detect all native chat &amp; background models automatically.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = rows.map((m) => {
-        const isRemote = m.resolvedTarget === 'remote';
-        const routeBadge = isRemote
-          ? `<span class="badge badge-remote mono">${esc(m.resolvedModel)}</span>`
-          : '<span class="badge badge-account">Account Quota</span>';
-        const via = m.matchedRule ? `<span class="muted" style="margin-left:6px">(${esc(m.matchedRule)})</span>` : '';
-        const typeBadge = m.isBackground
-          ? '<span class="badge badge-neutral">background</span>'
-          : '<span class="badge badge-neutral">picker</span>';
-        return `
-          <tr data-native-id="${esc(m.id)}">
-            <td>
-              <div class="mono"><strong>${esc(m.id)}</strong></div>
-              ${m.displayName && m.displayName !== m.id ? `<div class="muted" style="margin:0;font-size:11.5px">${esc(m.displayName)}</div>` : ''}
-            </td>
-            <td>${typeBadge}</td>
-            <td class="mono muted">${m.hits}</td>
-            <td>${routeBadge}${via}</td>
-            <td>
-              <div class="segmented" role="group" aria-label="Quota source for ${esc(m.id)}">
-                <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">Account</button>
-                <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">Remote</button>
-              </div>
-            </td>
-            <td>
-              <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote replacement for ${esc(m.id)}">
-                ${modelOptionsHtml(isRemote ? (m.resolvedModelId || '') : '')}
-              </select>
-            </td>
-          </tr>`;
-      }).join('');
+  function renderOrchestratorExternal() {
+    const tbody = $('orch-external-tbody');
+    if (!tbody) return;
+    const q = ($('orch-filter')?.value || '').trim().toLowerCase();
+    const enabled = (config?.models || []).filter((m) => m.enabled);
+    const models = enabled.filter(
+      (m) => !q || m.displayName.toLowerCase().includes(q) || m.upstreamModel.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+    );
+    if (!enabled.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-row">No enabled external models. Sync models in <strong>External Models</strong> first.</td></tr>';
+      return;
+    }
+    if (!models.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-row">No external models match the current filter.</td></tr>';
+      return;
+    }
 
-      async function upsertNativeRule(nativeId, target, chosenModelId) {
-        const next = structuredClone(config);
-        const exact = next.rules.find(
-          (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
-        );
-        const fallbackModel = next.models.find(
-          (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
-        ) || next.models.find((m) => m.enabled);
-        const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
-        if (target === 'remote' && !resolvedId) {
-          showToast('Sync remote models first before routing to Remote');
-          return;
-        }
-        if (exact) {
-          exact.enabled = true;
-          exact.target = target;
-          exact.targetModelId = resolvedId;
-        } else {
-          next.rules.unshift({
-            id: `rule-native-${Date.now()}`,
-            label: `Native: ${nativeId}`,
-            enabled: true,
-            kind: 'model_pattern',
-            pattern: nativeId,
-            target,
-            targetModelId: resolvedId,
-          });
-        }
-        await saveConfig(next, target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → Account Quota`);
-        await refreshNativeModels(true);
-      }
+    tbody.innerHTML = models.map((m) => {
+      const roles = m.nativeRoles || [];
+      const hasOrch = roles.includes('orchestrator');
+      const hasExec = roles.includes('executor');
+      return `
+        <tr data-model-id="${esc(m.id)}">
+          <td>
+            <div><strong>${esc(m.displayName)}</strong></div>
+            <div class="muted mono" style="margin:0;font-size:11.5px">${esc(m.id)}</div>
+          </td>
+          <td class="mono">${esc(m.remoteId)} / ${esc(m.upstreamModel)}</td>
+          <td>
+            <button type="button" class="role-pill orch-role-btn ${hasOrch ? 'is-on' : ''}" data-role="orchestrator">
+              ${hasOrch ? 'Orchestrator: ON' : 'Orchestrator: OFF'}
+            </button>
+          </td>
+          <td>
+            <button type="button" class="role-pill orch-role-btn ${hasExec ? 'is-on' : ''}" data-role="executor">
+              ${hasExec ? 'Worker: ON' : 'Worker: OFF'}
+            </button>
+          </td>
+        </tr>`;
+    }).join('');
 
-      tbody.querySelectorAll('tr[data-native-id]').forEach((row) => {
-        const nativeId = row.dataset.nativeId;
-        const selectEl = row.querySelector('.nm-model');
-
-        row.querySelectorAll('.nm-ovr').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            try {
-              await upsertNativeRule(nativeId, btn.dataset.src, selectEl.value || null);
-            } catch (err) {
-              showToast(err.message);
-            }
-          });
-        });
-
-        selectEl.addEventListener('change', async (e) => {
-          const chosen = e.target.value;
-          if (!chosen) return;
-          try {
-            await upsertNativeRule(nativeId, 'remote', chosen);
-          } catch (err) {
-            showToast(err.message);
-            refreshNativeModels(true);
+    tbody.querySelectorAll('tr[data-model-id]').forEach((row) => {
+      const id = row.dataset.modelId;
+      row.querySelectorAll('.orch-role-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const role = btn.dataset.role;
+          const next = structuredClone(config);
+          const model = next.models.find((m) => m.id === id);
+          model.nativeRoles = model.nativeRoles || [];
+          if (model.nativeRoles.includes(role)) {
+            model.nativeRoles = model.nativeRoles.filter((r) => r !== role);
+          } else {
+            model.nativeRoles.push(role);
           }
+          try { await saveConfig(next, `${model.displayName} ${role === 'orchestrator' ? 'Orchestrator' : 'Worker'} updated`); }
+          catch (err) { showToast(err.message); }
         });
       });
-    } catch { /* ignore */ }
+    });
   }
 
   async function refreshTraffic() {
@@ -536,6 +643,7 @@
       activeTab = tab.dataset.tab;
       document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('is-active', t === tab));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
+      if (activeTab === 'native' || activeTab === 'orchestrator') refreshNativeModels(true);
       if (activeTab === 'traffic') refreshTraffic();
       if (activeTab === 'antigravity') refreshAntigravity();
     });
@@ -548,6 +656,7 @@
         await api('/api/mode', { method: 'POST', body: JSON.stringify({ masterMode: mode }) });
         config.masterMode = mode;
         renderHeader();
+        await refreshNativeModels(true);
         showToast(`Master mode → ${mode === 'remote' ? 'Remote' : 'Account Quota'}`);
       } catch (err) { showToast(err.message); }
     });
@@ -580,7 +689,11 @@
     try { await saveConfig(next, 'Duplicate picker hiding updated'); }
     catch (err) { showToast(err.message); }
   });
+
+  $('native-filter').addEventListener('input', renderNativeTables);
+  $('native-type-filter').addEventListener('change', renderNativeTables);
   $('btn-refresh-native').addEventListener('click', () => refreshNativeModels(true));
+  $('btn-refresh-orch-native').addEventListener('click', () => refreshNativeModels(true));
 
   $('btn-add-rule').addEventListener('click', () => $('new-rule-form').classList.toggle('hidden'));
   $('btn-cancel-rule').addEventListener('click', () => $('new-rule-form').classList.add('hidden'));
@@ -631,15 +744,15 @@
       try {
         const res = await api(`/api/remotes/${encodeURIComponent(newRemoteId)}/sync`, { method: 'POST' });
         config = res.config;
-        renderRules();
-        renderModels();
+        renderAll();
+        await refreshNativeModels(true);
         showToast(`Auto-synced ${res.total} model(s) from ${newRemoteId}`);
       } catch { /* remote may need auth/url adjustments first */ }
     } catch (err) { showToast(err.message); }
   });
 
   async function setVisibleModelsEnabled(enabled) {
-    const ids = new Set(visibleModels().map((m) => m.id));
+    const ids = new Set(visibleExternalModels().map((m) => m.id));
     if (!ids.size) return;
     const next = structuredClone(config);
     for (const m of next.models) {
@@ -650,7 +763,7 @@
     } catch (err) { showToast(err.message); }
   }
 
-  $('models-filter').addEventListener('input', renderModels);
+  $('models-filter').addEventListener('input', renderExternalModels);
   $('btn-enable-all').addEventListener('click', () => setVisibleModelsEnabled(true));
   $('btn-disable-all').addEventListener('click', () => setVisibleModelsEnabled(false));
   $('chk-toggle-all-models').addEventListener('change', (e) => setVisibleModelsEnabled(e.target.checked));
@@ -690,6 +803,14 @@
     } catch (err) { showToast(err.message); }
   });
 
+  $('orch-filter').addEventListener('input', renderOrchestratorExternal);
+  $('btn-clear-roles').addEventListener('click', async () => {
+    const next = structuredClone(config);
+    for (const m of next.models) m.nativeRoles = [];
+    try { await saveConfig(next, 'Cleared all Orchestrator & Worker roles'); }
+    catch (err) { showToast(err.message); }
+  });
+
   $('btn-refresh-traffic').addEventListener('click', refreshTraffic);
   $('btn-clear-traffic').addEventListener('click', async () => {
     await api('/api/traffic', { method: 'DELETE' });
@@ -723,7 +844,7 @@
   setInterval(() => {
     if (document.visibilityState === 'visible') {
       refreshTraffic();
-      if (activeTab === 'routing') refreshNativeModels();
+      if (activeTab === 'native' || activeTab === 'orchestrator') refreshNativeModels();
     }
   }, 2500);
 })();
