@@ -1,15 +1,17 @@
 //! Prompt-free bounded ring buffer of live proxy traffic events.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_EVENTS: usize = 200;
 
 /// Observed native Antigravity model discovered from catalog responses or live generation traffic.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObservedNativeModel {
     pub id: String,
@@ -57,13 +59,42 @@ struct Inner {
     native_models: BTreeMap<String, ObservedNativeModel>,
 }
 
-/// Thread-safe bounded telemetry store.
+/// Thread-safe bounded telemetry store with optional persistence for observed native models.
 #[derive(Default)]
 pub struct TrafficLog {
     inner: RwLock<Inner>,
+    native_cache_path: Option<PathBuf>,
 }
 
 impl TrafficLog {
+    /// Create a telemetry store backed by a JSON cache file for observed native models.
+    #[must_use]
+    pub fn with_native_cache(path: PathBuf) -> Self {
+        let mut inner = Inner::default();
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(saved) = serde_json::from_str::<Vec<ObservedNativeModel>>(&raw)
+        {
+            for item in saved {
+                inner.native_models.insert(item.id.clone(), item);
+            }
+        }
+        Self {
+            inner: RwLock::new(inner),
+            native_cache_path: Some(path),
+        }
+    }
+
+    fn persist_native_models(&self, list: &[ObservedNativeModel]) {
+        let Some(ref path) = self.native_cache_path else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string_pretty(list) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, format!("{json}\n")).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
     /// Record a completed request without retaining any sensitive payload.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
@@ -136,27 +167,31 @@ impl TrafficLog {
     /// Record native models advertised by Antigravity's upstream `/v1internal:fetchAvailableModels`.
     pub fn record_native_catalog(&self, models: &[(String, String, bool)]) {
         let now_ms = current_time_ms();
-        let Ok(mut guard) = self.inner.write() else {
-            return;
+        let snapshot = {
+            let Ok(mut guard) = self.inner.write() else {
+                return;
+            };
+            for (id, display, in_picker) in models {
+                let category = if *in_picker { "picker" } else { "background" };
+                guard
+                    .native_models
+                    .entry(id.clone())
+                    .and_modify(|existing| {
+                        existing.display_name.clone_from(display);
+                        existing.category = category.to_owned();
+                        existing.last_seen_ms = now_ms;
+                    })
+                    .or_insert_with(|| ObservedNativeModel {
+                        id: id.clone(),
+                        display_name: display.clone(),
+                        category: category.to_owned(),
+                        hits: 0,
+                        last_seen_ms: now_ms,
+                    });
+            }
+            guard.native_models.values().cloned().collect::<Vec<_>>()
         };
-        for (id, display, in_picker) in models {
-            let category = if *in_picker { "picker" } else { "background" };
-            guard
-                .native_models
-                .entry(id.clone())
-                .and_modify(|existing| {
-                    existing.display_name.clone_from(display);
-                    existing.category = category.to_owned();
-                    existing.last_seen_ms = now_ms;
-                })
-                .or_insert_with(|| ObservedNativeModel {
-                    id: id.clone(),
-                    display_name: display.clone(),
-                    category: category.to_owned(),
-                    hits: 0,
-                    last_seen_ms: now_ms,
-                });
-        }
+        self.persist_native_models(&snapshot);
     }
 
     /// Record a live generation request for a native model (captures hidden background models too).
@@ -166,23 +201,34 @@ impl TrafficLog {
             return;
         }
         let now_ms = current_time_ms();
-        let Ok(mut guard) = self.inner.write() else {
-            return;
+        let inserted_new = {
+            let Ok(mut guard) = self.inner.write() else {
+                return;
+            };
+            let is_new = !guard.native_models.contains_key(clean);
+            guard
+                .native_models
+                .entry(clean.to_owned())
+                .and_modify(|existing| {
+                    existing.hits += 1;
+                    existing.last_seen_ms = now_ms;
+                })
+                .or_insert_with(|| ObservedNativeModel {
+                    id: clean.to_owned(),
+                    display_name: clean.to_owned(),
+                    category: if is_background { "background" } else { "picker" }.to_owned(),
+                    hits: 1,
+                    last_seen_ms: now_ms,
+                });
+            if is_new {
+                Some(guard.native_models.values().cloned().collect::<Vec<_>>())
+            } else {
+                None
+            }
         };
-        guard
-            .native_models
-            .entry(clean.to_owned())
-            .and_modify(|existing| {
-                existing.hits += 1;
-                existing.last_seen_ms = now_ms;
-            })
-            .or_insert_with(|| ObservedNativeModel {
-                id: clean.to_owned(),
-                display_name: clean.to_owned(),
-                category: if is_background { "background" } else { "picker" }.to_owned(),
-                hits: 1,
-                last_seen_ms: now_ms,
-            });
+        if let Some(snapshot) = inserted_new {
+            self.persist_native_models(&snapshot);
+        }
     }
 
     /// Return all observed native models sorted with active/background models first.

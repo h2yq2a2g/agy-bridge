@@ -50,6 +50,9 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
 
 /// Launch Antigravity Desktop with 0-patch environment variables pointing to `proxy_url`.
 ///
+/// Stops any existing Electron/language-server process from the same installation first so
+/// Electron's single-instance lock does not drop the injected `CLOUD_CODE_URL` environment.
+///
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
@@ -58,6 +61,10 @@ pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> R
             "Antigravity Desktop executable not found; set antigravityResources in config".to_owned(),
         ));
     };
+
+    if let Some(install_dir) = exe.parent() {
+        stop_existing_desktop_instances(install_dir);
+    }
 
     let mut cmd = Command::new(&exe);
     cmd.env("CLOUD_CODE_URL", proxy_url)
@@ -68,6 +75,27 @@ pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> R
         .map_err(|e| BridgeError::Antigravity(format!("failed to launch {}: {e}", exe.display())))?;
 
     Ok(exe.display().to_string())
+}
+
+fn stop_existing_desktop_instances(install_dir: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dir_str = install_dir.display().to_string().replace('\'', "''");
+        let ps_script = format!(
+            "$p = '{dir_str}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+    }
 }
 
 fn locate_antigravity(explicit_resources: Option<&str>) -> Option<(PathBuf, PathBuf, Option<String>)> {

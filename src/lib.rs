@@ -56,6 +56,7 @@ impl AppState {
             .build()
             .map_err(|e| error::BridgeError::Upstream(format!("http client init failed: {e}")))?;
 
+        let native_cache = store.data_dir().join("native_models.json");
         Ok(Self {
             store,
             config: RwLock::new(cfg),
@@ -65,7 +66,7 @@ impl AppState {
             bound_port: AtomicU16::new(port),
             require_auth,
             http,
-            traffic: TrafficLog::default(),
+            traffic: TrafficLog::with_native_cache(native_cache),
         })
     }
 
