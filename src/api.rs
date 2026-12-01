@@ -14,10 +14,12 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::antigravity::{detect_status, launch_with_proxy};
+use crate::catalog::is_background_model;
 use crate::config::{
     AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
 };
 use crate::proxy::is_loopback_host;
+use crate::routing::{RouteDecision, resolve_route};
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -293,6 +295,45 @@ pub async fn test_remote(
         Ok(models) => Json(json!({ "ok": true, "modelCount": models.len() })).into_response(),
         Err(err) => Json(json!({ "ok": false, "error": err })).into_response(),
     }
+}
+
+/// `GET /api/native-models` — list native Antigravity models observed from catalog & traffic
+/// along with their live resolved routing target (`Account` vs `Remote` + exact matched model).
+pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    let observed = state.traffic.native_models_snapshot();
+    let rows: Vec<Value> = observed
+        .into_iter()
+        .map(|item| {
+            let decision = resolve_route(&cfg, &item.id, false);
+            let (resolved_target, resolved_model, matched_rule) = match decision {
+                RouteDecision::Account { matched_rule } => {
+                    ("account", "google_account".to_owned(), matched_rule)
+                }
+                RouteDecision::Remote { chain, matched_rule } => {
+                    let label = chain
+                        .first()
+                        .map(|c| format!("{}/{}", c.remote.id, c.model.upstream_model))
+                        .unwrap_or_else(|| "remote".to_owned());
+                    ("remote", label, matched_rule)
+                }
+            };
+            json!({
+                "id": item.id,
+                "displayName": item.display_name,
+                "category": item.category,
+                "isBackground": is_background_model(&item.id) || item.category == "background",
+                "hits": item.hits,
+                "resolvedTarget": resolved_target,
+                "resolvedModel": resolved_model,
+                "matchedRule": matched_rule
+            })
+        })
+        .collect();
+    Json(json!({ "models": rows })).into_response()
 }
 
 /// `GET /api/traffic` — return aggregate counters and recent prompt-free request events.

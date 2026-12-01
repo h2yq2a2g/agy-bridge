@@ -172,6 +172,59 @@ pub fn allocate_placeholders(
     assigned
 }
 
+/// Return `true` for internal/background helper models that should not clutter the main chat picker.
+#[must_use]
+pub fn is_background_model(model_id: &str) -> bool {
+    let id = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    id.contains("flash-lite")
+        || id.starts_with("tab_")
+        || id.ends_with("-sonar")
+        || id.contains("embedding")
+        || id == "gemini-2.5-flash"
+        || id == "gemini-2.5-flash-thinking"
+        || id == "gemini-3-flash"
+}
+
+/// Extract native model entries `(id, display_name, is_in_picker_sorts)` from an upstream catalog response.
+#[must_use]
+pub fn extract_native_catalog_models(doc: &Value) -> Vec<(String, String, bool)> {
+    let mut sort_ids = HashSet::new();
+    if let Some(sorts) = doc.get("agentModelSorts").and_then(Value::as_array) {
+        for sort in sorts {
+            if let Some(groups) = sort.get("groups").and_then(Value::as_array) {
+                for g in groups {
+                    if let Some(ids) = g.get("modelIds").and_then(Value::as_array) {
+                        for id in ids.iter().filter_map(Value::as_str) {
+                            sort_ids.insert(id.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(models_obj) = doc.get("models").and_then(Value::as_object) {
+        for (id, entry) in models_obj {
+            if id.starts_with("custom-") {
+                continue;
+            }
+            let display = entry
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_owned();
+            let in_picker = sort_ids.contains(&id.to_ascii_lowercase()) && !is_background_model(id);
+            out.push((id.clone(), display, in_picker));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Inject enabled picker models and optional `groupedModels` submenus into `/v1internal:fetchAvailableModels`.
 pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
     let Some(root) = doc.as_object_mut() else {
@@ -187,7 +240,9 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
 
     let mut used_slots = HashSet::new();
     let mut used_labels = HashSet::new();
-    for entry in models_obj.values() {
+    let mut native_model_ids = HashSet::new();
+    for (key, entry) in models_obj.iter() {
+        native_model_ids.insert(key.trim().trim_start_matches("models/").to_ascii_lowercase());
         if let Some(slot) = entry.get("model").and_then(Value::as_str) {
             used_slots.insert(slot.to_owned());
         }
@@ -205,7 +260,25 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
     let picker_models: Vec<&CustomModelConfig> = cfg
         .models
         .iter()
-        .filter(|m| m.enabled && m.show_in_picker && enabled_remotes.contains(m.remote_id.as_str()))
+        .filter(|m| {
+            if !m.enabled || !m.show_in_picker || !enabled_remotes.contains(m.remote_id.as_str()) {
+                return false;
+            }
+            if cfg.hide_background_in_picker && is_background_model(&m.upstream_model) {
+                return false;
+            }
+            if cfg.hide_mapped_duplicates_in_picker && cfg.auto_map_native {
+                let norm = m
+                    .upstream_model
+                    .trim()
+                    .trim_start_matches("models/")
+                    .to_ascii_lowercase();
+                if native_model_ids.contains(&norm) {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
     if picker_models.is_empty() {
         return;
@@ -623,7 +696,8 @@ mod tests {
 
     #[test]
     fn merges_catalog_and_groups_thinking_levels() {
-        let cfg = sample_cfg();
+        let mut cfg = sample_cfg();
+        cfg.hide_mapped_duplicates_in_picker = false;
         let mut upstream = json!({
             "models": {
                 "claude-opus-5-5-high": { "model": "MODEL_PLACEHOLDER_M1", "displayName": "Claude Opus 5.5 (High)" }
@@ -673,5 +747,35 @@ mod tests {
         let orch = parsed["orchestrators"].as_array().expect("orch");
         assert!(orch.contains(&json!("custom-cpa-claude-opus-5-5-high")));
         assert!(orch.contains(&json!("custom-cpa-claude-opus-5-5")));
+    }
+
+    #[test]
+    fn hides_background_and_auto_mapped_duplicates_from_picker() {
+        let mut cfg = sample_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.5-flash-lite".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.5-flash-lite".to_owned(),
+            display_name: "Gemini 3.5 Flash Lite".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        let mut upstream = json!({
+            "models": {
+                "claude-opus-5-5-high": { "model": "MODEL_PLACEHOLDER_M1", "displayName": "Claude Opus 5.5 (High)" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": ["claude-opus-5-5-high"] }] }]
+        });
+        merge_catalog(&mut upstream, &cfg);
+        assert!(upstream["models"].get("custom-cpa-gemini-3-5-flash-lite").is_none());
+        assert!(upstream["models"].get("custom-cpa-claude-opus-5-5-high").is_none());
+        assert!(upstream["models"].get("custom-cpa-claude-opus-5-5-low").is_some());
     }
 }

@@ -67,10 +67,27 @@
         </div>
       </div>
 
+      <div class="card form-card" style="margin-top:0;margin-bottom:20px">
+        <div class="inline-actions" style="justify-content:space-between;gap:16px">
+          <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled remote model">
+            <input type="checkbox" id="chk-auto-map" />
+            <span><strong>Auto-Map Native &rarr; Remote (1:1 exact)</strong></span>
+          </label>
+          <label class="check-inline" title="Hide *flash-lite*, tab_*, *-sonar, gemini-2.5-flash* from the picker while keeping them active for background routing">
+            <input type="checkbox" id="chk-hide-bg" />
+            <span>Hide background models from picker</span>
+          </label>
+          <label class="check-inline" title="Hide duplicate (Remote) entries in the picker when Auto-Map already routes the native model to Remote">
+            <input type="checkbox" id="chk-hide-dups" />
+            <span>Hide native duplicates from picker</span>
+          </label>
+        </div>
+      </div>
+
       <div class="section-head">
         <div>
           <h1>Native Intercept &amp; Quota Switches</h1>
-          <p class="muted">Flip any native model, background Flash/Tab task, or Web Search call between your logged-in Google Account and a Remote Gemini model. Applies instantly without restarting Antigravity.</p>
+          <p class="muted">Flip any native model, background Flash/Tab task, or Web Search call between your logged-in Google Account and a Remote Gemini model. Specific rules override Auto-Map.</p>
         </div>
         <button type="button" class="btn btn-secondary" id="btn-add-rule">Add Rule</button>
       </div>
@@ -125,6 +142,29 @@
           <button type="submit" class="btn btn-primary">Save Rule</button>
         </div>
       </form>
+
+      <div class="section-head spacer-top">
+        <div>
+          <h2>Detected Antigravity Native Models</h2>
+          <p class="muted">Automatically discovered from Antigravity's live catalog and background requests. Shows exact 1:1 Auto-Map status with a 1-click override switch.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native">Refresh</button>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Native Model ID</th>
+              <th style="width:105px">Type</th>
+              <th style="width:64px">Hits</th>
+              <th>Active Route</th>
+              <th style="width:186px">Quick Override</th>
+            </tr>
+          </thead>
+          <tbody id="native-models-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- TAB 2: REMOTES & MODELS -->

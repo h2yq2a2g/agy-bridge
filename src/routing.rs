@@ -57,23 +57,60 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
         return apply_rule(cfg, rule);
     }
 
-    // 4. Native model pattern rules ranked by specificity: exact (3) > specific wildcard (2) > catch-all * (1).
-    let mut best: Option<(u8, &crate::config::InterceptRule)> = None;
+    // 4. Explicit native model pattern rules ranked by specificity: exact (3) > specific wildcard (2) > catch-all * (1).
+    let mut best_specific: Option<(u8, &crate::config::InterceptRule)> = None;
+    let mut catch_all: Option<&crate::config::InterceptRule> = None;
     for rule in &cfg.rules {
         if !rule.enabled || rule.kind != RuleKind::ModelPattern {
             continue;
         }
         let rank = rule_specificity(normalized, &rule.pattern);
-        if rank > 0 && best.is_none_or(|(best_rank, _)| rank > best_rank) {
-            best = Some((rank, rule));
+        if rank >= 2 && best_specific.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best_specific = Some((rank, rule));
+        } else if rank == 1 && catch_all.is_none() {
+            catch_all = Some(rule);
         }
     }
 
-    if let Some((_, rule)) = best {
+    if let Some((_, rule)) = best_specific {
+        return apply_rule(cfg, rule);
+    }
+
+    // 5. Auto-Map Native -> Remote: 1:1 exact match against enabled remote models' upstream_model.
+    if cfg.auto_map_native
+        && !normalized.is_empty()
+        && !normalized.to_ascii_lowercase().starts_with("custom-")
+        && let Some(model) = match_auto_map_remote(cfg, normalized)
+    {
+        let chain = build_fallback_chain(cfg, model);
+        if !chain.is_empty() {
+            return RouteDecision::Remote {
+                chain,
+                matched_rule: Some("auto-map".to_owned()),
+            };
+        }
+    }
+
+    // 6. Catch-all `*` rule applies to remaining native models that had no exact auto-map match.
+    if let Some(rule) = catch_all {
         return apply_rule(cfg, rule);
     }
 
     RouteDecision::Account { matched_rule: None }
+}
+
+fn match_auto_map_remote<'a>(cfg: &'a BridgeConfig, normalized_native: &str) -> Option<&'a CustomModelConfig> {
+    let target = normalized_native.to_ascii_lowercase();
+    cfg.models.iter().find(|m| {
+        if !m.enabled {
+            return false;
+        }
+        let upstream = strip_models_prefix(&m.upstream_model).to_ascii_lowercase();
+        if upstream != target {
+            return false;
+        }
+        cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+    })
 }
 
 fn apply_rule(cfg: &BridgeConfig, rule: &crate::config::InterceptRule) -> RouteDecision {
@@ -339,6 +376,34 @@ mod tests {
                 assert_eq!(chain[1].model.id, "cpa/hydrogen-low");
             }
             RouteDecision::Account { .. } => panic!("direct custom model should still route"),
+        }
+    }
+
+    #[test]
+    fn auto_maps_exact_native_model_before_catch_all_and_respects_account_override() {
+        let mut cfg = test_cfg();
+        match resolve_route(&cfg, "claude-opus-5-5-high", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/opus-high");
+                assert_eq!(matched_rule.as_deref(), Some("auto-map"));
+            }
+            RouteDecision::Account { .. } => panic!("expected auto-map remote"),
+        }
+
+        cfg.rules.push(InterceptRule {
+            id: "keep-opus-account".to_owned(),
+            label: "Keep Opus on Account".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "claude-opus-5-5-high".to_owned(),
+            target: RouteTarget::Account,
+            target_model_id: None,
+        });
+        match resolve_route(&cfg, "claude-opus-5-5-high", false) {
+            RouteDecision::Account { matched_rule } => {
+                assert_eq!(matched_rule.as_deref(), Some("Keep Opus on Account"));
+            }
+            RouteDecision::Remote { .. } => panic!("explicit account rule should win over auto-map"),
         }
     }
 }

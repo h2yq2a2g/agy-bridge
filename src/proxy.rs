@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::AppState;
-use crate::catalog::{merge_catalog, merge_orchestrator_roles};
+use crate::catalog::{
+    extract_native_catalog_models, is_background_model, merge_catalog, merge_orchestrator_roles,
+};
 use crate::config::{AuthStyle, BridgeConfig, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route};
 
@@ -193,6 +195,8 @@ async fn handle_cloud_code_catalog(
         Ok(v) => v,
         Err(_) => return build_passthrough_response(status, &resp_headers, raw, true),
     };
+    let native_entries = extract_native_catalog_models(&doc);
+    state.traffic.record_native_catalog(&native_entries);
     merge_catalog(&mut doc, &cfg);
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
@@ -295,6 +299,9 @@ async fn handle_cloud_code_generation(
         .to_owned();
 
     let is_web_search = detect_web_search(&parsed);
+    state
+        .traffic
+        .record_native_hit(&requested_model, is_background_model(&requested_model));
     let cfg = state.config_snapshot();
     let decision = resolve_route(&cfg, &requested_model, is_web_search);
 

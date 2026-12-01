@@ -168,6 +168,15 @@ pub struct BridgeConfig {
     pub schema_version: u32,
     pub server: ServerConfig,
     pub master_mode: MasterMode,
+    /// Automatically map any native Antigravity model ID 1:1 to a matching enabled remote model.
+    #[serde(default = "default_true")]
+    pub auto_map_native: bool,
+    /// Hide background/internal models (`*flash-lite*`, `tab_*`, `*-sonar`, etc.) from the native picker.
+    #[serde(default = "default_true")]
+    pub hide_background_in_picker: bool,
+    /// Hide remote models from the picker when they duplicate a native catalog model that auto-maps to them.
+    #[serde(default = "default_true")]
+    pub hide_mapped_duplicates_in_picker: bool,
     /// Group custom effort variants (`-low/-medium/-high/-xhigh/-max`) into native `groupedModels` submenus.
     pub group_thinking_levels: bool,
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
@@ -184,6 +193,9 @@ impl Default for BridgeConfig {
             schema_version: 1,
             server: ServerConfig::default(),
             master_mode: MasterMode::Remote,
+            auto_map_native: true,
+            hide_background_in_picker: true,
+            hide_mapped_duplicates_in_picker: true,
             group_thinking_levels: true,
             antigravity_resources: None,
             remotes: vec![RemoteConfig {

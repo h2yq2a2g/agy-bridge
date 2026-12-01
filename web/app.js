@@ -49,7 +49,7 @@
     renderRemotes();
     renderModels();
     renderSettings();
-    await Promise.all([refreshTraffic(), refreshAntigravity()]);
+    await Promise.all([refreshTraffic(), refreshAntigravity(), refreshNativeModels()]);
   }
 
   async function saveConfig(next, notice = 'Saved') {
@@ -59,6 +59,7 @@
     renderRemotes();
     renderModels();
     renderSettings();
+    refreshNativeModels();
     showToast(notice);
   }
 
@@ -81,6 +82,9 @@
   }
 
   function renderRules() {
+    if ($('chk-auto-map')) $('chk-auto-map').checked = config?.autoMapNative !== false;
+    if ($('chk-hide-bg')) $('chk-hide-bg').checked = config?.hideBackgroundInPicker !== false;
+    if ($('chk-hide-dups')) $('chk-hide-dups').checked = config?.hideMappedDuplicatesInPicker !== false;
     const tbody = $('rules-tbody');
     const rules = config?.rules || [];
     if (!rules.length) {
@@ -256,6 +260,11 @@
     );
   }
 
+  function isBgModel(id) {
+    const s = String(id || '').toLowerCase();
+    return s.includes('flash-lite') || s.startsWith('tab_') || s.endsWith('-sonar') || s.includes('embedding') || s === 'gemini-2.5-flash' || s === 'gemini-2.5-flash-thinking' || s === 'gemini-3-flash';
+  }
+
   function renderModels() {
     $('chk-group-thinking').checked = !!config?.groupThinkingLevels;
     const tbody = $('models-tbody');
@@ -285,7 +294,10 @@
         <tr data-model-id="${esc(m.id)}">
           <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''} aria-label="Enable ${esc(m.displayName)}" /></td>
           <td>
-            <div><strong>${esc(m.displayName)}</strong></div>
+            <div>
+              <strong>${esc(m.displayName)}</strong>
+              ${isBgModel(m.upstreamModel) ? '<span class="badge badge-neutral mono" style="margin-left:6px">background</span>' : ''}
+            </div>
             <div class="muted mono" style="margin:0;font-size:11.5px">${esc(m.id)}</div>
           </td>
           <td class="mono">${esc(m.remoteId)} / ${esc(m.upstreamModel)}</td>
@@ -357,6 +369,82 @@
     });
 
     $('nm-fallback').innerHTML = modelOptionsHtml('');
+  }
+
+  async function refreshNativeModels() {
+    try {
+      const data = await api('/api/native-models');
+      const rows = data.models || [];
+      const tbody = $('native-models-tbody');
+      if (!tbody) return;
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty-row">Launch Antigravity once to detect all native chat &amp; background models automatically.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map((m) => {
+        const isRemote = m.resolvedTarget === 'remote';
+        const routeBadge = isRemote
+          ? `<span class="badge badge-remote mono">${esc(m.resolvedModel)}</span>`
+          : '<span class="badge badge-account">Account Quota</span>';
+        const via = m.matchedRule ? `<span class="muted" style="margin-left:6px">(${esc(m.matchedRule)})</span>` : '';
+        const typeBadge = m.isBackground
+          ? '<span class="badge badge-neutral">background</span>'
+          : '<span class="badge badge-neutral">picker</span>';
+        return `
+          <tr data-native-id="${esc(m.id)}">
+            <td>
+              <div class="mono"><strong>${esc(m.id)}</strong></div>
+              ${m.displayName && m.displayName !== m.id ? `<div class="muted" style="margin:0;font-size:11.5px">${esc(m.displayName)}</div>` : ''}
+            </td>
+            <td>${typeBadge}</td>
+            <td class="mono muted">${m.hits}</td>
+            <td>${routeBadge}${via}</td>
+            <td>
+              <div class="segmented">
+                <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">Account</button>
+                <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">Remote</button>
+              </div>
+            </td>
+          </tr>`;
+      }).join('');
+
+      tbody.querySelectorAll('tr[data-native-id]').forEach((row) => {
+        const nativeId = row.dataset.nativeId;
+        row.querySelectorAll('.nm-ovr').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const src = btn.dataset.src;
+            const next = structuredClone(config);
+            const exact = next.rules.find(
+              (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
+            );
+            const matchedRemote = next.models.find(
+              (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
+            ) || next.models.find((m) => m.enabled);
+            if (src === 'remote' && !matchedRemote) {
+              showToast('Sync remote models first before routing to Remote');
+              return;
+            }
+            if (exact) {
+              exact.enabled = true;
+              exact.target = src;
+              if (src === 'remote' && !exact.targetModelId) exact.targetModelId = matchedRemote.id;
+            } else {
+              next.rules.unshift({
+                id: `rule-native-${Date.now()}`,
+                label: `Native: ${nativeId}`,
+                enabled: true,
+                kind: 'model_pattern',
+                pattern: nativeId,
+                target: src,
+                targetModelId: src === 'remote' ? matchedRemote.id : null,
+              });
+            }
+            try { await saveConfig(next, `${nativeId} → ${src === 'remote' ? 'Remote' : 'Account Quota'}`); }
+            catch (err) { showToast(err.message); }
+          });
+        });
+      });
+    } catch { /* ignore */ }
   }
 
   async function refreshTraffic() {
@@ -446,6 +534,26 @@
   }
   $('btn-launch').addEventListener('click', triggerLaunch);
   $('btn-launch-2').addEventListener('click', triggerLaunch);
+
+  $('chk-auto-map').addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.autoMapNative = e.target.checked;
+    try { await saveConfig(next, next.autoMapNative ? 'Auto-Map Native ON' : 'Auto-Map Native OFF'); }
+    catch (err) { showToast(err.message); }
+  });
+  $('chk-hide-bg').addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.hideBackgroundInPicker = e.target.checked;
+    try { await saveConfig(next, 'Background picker visibility updated'); }
+    catch (err) { showToast(err.message); }
+  });
+  $('chk-hide-dups').addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.hideMappedDuplicatesInPicker = e.target.checked;
+    try { await saveConfig(next, 'Duplicate picker hiding updated'); }
+    catch (err) { showToast(err.message); }
+  });
+  $('btn-refresh-native').addEventListener('click', refreshNativeModels);
 
   $('btn-add-rule').addEventListener('click', () => $('new-rule-form').classList.toggle('hidden'));
   $('btn-cancel-rule').addEventListener('click', () => $('new-rule-form').classList.add('hidden'));
@@ -586,6 +694,9 @@
 
   loadAll().catch((err) => showToast(err.message));
   setInterval(() => {
-    if (document.visibilityState === 'visible') refreshTraffic();
+    if (document.visibilityState === 'visible') {
+      refreshTraffic();
+      if (activeTab === 'routing') refreshNativeModels();
+    }
   }, 2500);
 })();
