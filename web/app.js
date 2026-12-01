@@ -371,14 +371,15 @@
     $('nm-fallback').innerHTML = modelOptionsHtml('');
   }
 
-  async function refreshNativeModels() {
+  async function refreshNativeModels(force = false) {
     try {
-      const data = await api('/api/native-models');
-      const rows = data.models || [];
       const tbody = $('native-models-tbody');
       if (!tbody) return;
+      if (!force && document.activeElement && tbody.contains(document.activeElement)) return;
+      const data = await api('/api/native-models');
+      const rows = data.models || [];
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-row">Launch Antigravity once to detect all native chat &amp; background models automatically.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-row">Launch Antigravity once to detect all native chat &amp; background models automatically.</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map((m) => {
@@ -400,48 +401,74 @@
             <td class="mono muted">${m.hits}</td>
             <td>${routeBadge}${via}</td>
             <td>
-              <div class="segmented">
+              <div class="segmented" role="group" aria-label="Quota source for ${esc(m.id)}">
                 <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">Account</button>
                 <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">Remote</button>
               </div>
             </td>
+            <td>
+              <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote replacement for ${esc(m.id)}">
+                ${modelOptionsHtml(isRemote ? (m.resolvedModelId || '') : '')}
+              </select>
+            </td>
           </tr>`;
       }).join('');
 
+      async function upsertNativeRule(nativeId, target, chosenModelId) {
+        const next = structuredClone(config);
+        const exact = next.rules.find(
+          (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
+        );
+        const fallbackModel = next.models.find(
+          (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
+        ) || next.models.find((m) => m.enabled);
+        const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
+        if (target === 'remote' && !resolvedId) {
+          showToast('Sync remote models first before routing to Remote');
+          return;
+        }
+        if (exact) {
+          exact.enabled = true;
+          exact.target = target;
+          exact.targetModelId = resolvedId;
+        } else {
+          next.rules.unshift({
+            id: `rule-native-${Date.now()}`,
+            label: `Native: ${nativeId}`,
+            enabled: true,
+            kind: 'model_pattern',
+            pattern: nativeId,
+            target,
+            targetModelId: resolvedId,
+          });
+        }
+        await saveConfig(next, target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → Account Quota`);
+        await refreshNativeModels(true);
+      }
+
       tbody.querySelectorAll('tr[data-native-id]').forEach((row) => {
         const nativeId = row.dataset.nativeId;
+        const selectEl = row.querySelector('.nm-model');
+
         row.querySelectorAll('.nm-ovr').forEach((btn) => {
           btn.addEventListener('click', async () => {
-            const src = btn.dataset.src;
-            const next = structuredClone(config);
-            const exact = next.rules.find(
-              (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
-            );
-            const matchedRemote = next.models.find(
-              (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
-            ) || next.models.find((m) => m.enabled);
-            if (src === 'remote' && !matchedRemote) {
-              showToast('Sync remote models first before routing to Remote');
-              return;
+            try {
+              await upsertNativeRule(nativeId, btn.dataset.src, selectEl.value || null);
+            } catch (err) {
+              showToast(err.message);
             }
-            if (exact) {
-              exact.enabled = true;
-              exact.target = src;
-              if (src === 'remote' && !exact.targetModelId) exact.targetModelId = matchedRemote.id;
-            } else {
-              next.rules.unshift({
-                id: `rule-native-${Date.now()}`,
-                label: `Native: ${nativeId}`,
-                enabled: true,
-                kind: 'model_pattern',
-                pattern: nativeId,
-                target: src,
-                targetModelId: src === 'remote' ? matchedRemote.id : null,
-              });
-            }
-            try { await saveConfig(next, `${nativeId} → ${src === 'remote' ? 'Remote' : 'Account Quota'}`); }
-            catch (err) { showToast(err.message); }
           });
+        });
+
+        selectEl.addEventListener('change', async (e) => {
+          const chosen = e.target.value;
+          if (!chosen) return;
+          try {
+            await upsertNativeRule(nativeId, 'remote', chosen);
+          } catch (err) {
+            showToast(err.message);
+            refreshNativeModels(true);
+          }
         });
       });
     } catch { /* ignore */ }
@@ -553,7 +580,7 @@
     try { await saveConfig(next, 'Duplicate picker hiding updated'); }
     catch (err) { showToast(err.message); }
   });
-  $('btn-refresh-native').addEventListener('click', refreshNativeModels);
+  $('btn-refresh-native').addEventListener('click', () => refreshNativeModels(true));
 
   $('btn-add-rule').addEventListener('click', () => $('new-rule-form').classList.toggle('hidden'));
   $('btn-cancel-rule').addEventListener('click', () => $('new-rule-form').classList.add('hidden'));

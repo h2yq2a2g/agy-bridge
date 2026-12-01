@@ -385,6 +385,25 @@ input:focus, select:focus, button:focus-visible {
   outline-offset: 1px;
 }
 
+select:disabled, input:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  background: var(--surface);
+  color: var(--ink-muted);
+}
+
+select.select-remote-active:not(:disabled) {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.06);
+  color: var(--ink);
+  width: 100%;
+}
+
+select.nm-model {
+  width: 100%;
+  transition: border-color 140ms ease, background 140ms ease, opacity 140ms ease;
+}
+
 .form-actions {
   display: flex;
   justify-content: flex-end;

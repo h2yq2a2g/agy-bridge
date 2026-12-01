@@ -309,16 +309,17 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
         .into_iter()
         .map(|item| {
             let decision = resolve_route(&cfg, &item.id, false);
-            let (resolved_target, resolved_model, matched_rule) = match decision {
+            let (resolved_target, resolved_model, resolved_model_id, matched_rule) = match decision {
                 RouteDecision::Account { matched_rule } => {
-                    ("account", "google_account".to_owned(), matched_rule)
+                    ("account", "google_account".to_owned(), None, matched_rule)
                 }
                 RouteDecision::Remote { chain, matched_rule } => {
-                    let label = chain
-                        .first()
+                    let first = chain.first();
+                    let label = first
                         .map(|c| format!("{}/{}", c.remote.id, c.model.upstream_model))
                         .unwrap_or_else(|| "remote".to_owned());
-                    ("remote", label, matched_rule)
+                    let model_id = first.map(|c| c.model.id.clone());
+                    ("remote", label, model_id, matched_rule)
                 }
             };
             json!({
@@ -329,6 +330,7 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
                 "hits": item.hits,
                 "resolvedTarget": resolved_target,
                 "resolvedModel": resolved_model,
+                "resolvedModelId": resolved_model_id,
                 "matchedRule": matched_rule
             })
         })
