@@ -1,0 +1,64 @@
+[package]
+name = "agy-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Local Gemini-wire proxy bridge and embedded web control plane for Google Antigravity Desktop"
+license = "MIT"
+repository = "https://github.com/h2yq2a2g/agy-bridge"
+
+[lib]
+name = "agy_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-bridge"
+path = "src/main.rs"
+
+[features]
+default = ["tray"]
+tray = ["dep:tray-icon"]
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = { version = "0.8", features = ["json", "http1"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+mime_guess = "2"
+open = "5"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "json"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "fs", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = { version = "0.21", optional = true }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

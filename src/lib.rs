@@ -1,0 +1,338 @@
+//! `agy-bridge` — local Gemini-wire proxy bridge and embedded web control plane for Antigravity Desktop.
+
+pub mod antigravity;
+pub mod api;
+pub mod catalog;
+pub mod config;
+pub mod error;
+pub mod proxy;
+pub mod routing;
+pub mod telemetry;
+pub mod tray;
+pub mod vault;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::routing::{get, post};
+use rand::RngCore;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+use crate::config::{BridgeConfig, ConfigStore};
+use crate::error::Result;
+use crate::telemetry::TrafficLog;
+
+const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
+const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
+
+/// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
+pub struct AppState {
+    store: ConfigStore,
+    config: RwLock<BridgeConfig>,
+    preferred_cloud_code: RwLock<String>,
+    login_codes: RwLock<HashMap<String, Instant>>,
+    sessions: RwLock<HashMap<String, Instant>>,
+    bound_port: AtomicU16,
+    require_auth: bool,
+    pub http: reqwest::Client,
+    pub traffic: TrafficLog,
+}
+
+impl AppState {
+    /// Initialize shared state from a [`ConfigStore`].
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError`] if configuration loading or HTTP client init fails.
+    pub fn new(store: ConfigStore, require_auth: bool) -> Result<Self> {
+        let cfg = store.load()?;
+        let port = cfg.server.port;
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| error::BridgeError::Upstream(format!("http client init failed: {e}")))?;
+
+        Ok(Self {
+            store,
+            config: RwLock::new(cfg),
+            preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
+            login_codes: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashMap::new()),
+            bound_port: AtomicU16::new(port),
+            require_auth,
+            http,
+            traffic: TrafficLog::default(),
+        })
+    }
+
+    /// Snapshot current in-memory configuration without holding a lock across `.await`.
+    #[must_use]
+    pub fn config_snapshot(&self) -> BridgeConfig {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Persist and hot-reload a validated configuration.
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError`] if validation or atomic disk save fails.
+    pub fn update_config(&self, cfg: BridgeConfig) -> Result<()> {
+        self.store.save(&cfg)?;
+        if let Ok(mut guard) = self.config.write() {
+            *guard = cfg;
+        }
+        Ok(())
+    }
+
+    /// Record the actual TCP port the HTTP server bound to.
+    pub fn set_bound_port(&self, port: u16) {
+        self.bound_port.store(port, Ordering::Relaxed);
+    }
+
+    /// Currently bound local HTTP port.
+    #[must_use]
+    pub fn bound_port(&self) -> u16 {
+        self.bound_port.load(Ordering::Relaxed)
+    }
+
+    /// Local proxy base URL (`http://127.0.0.1:<port>`).
+    #[must_use]
+    pub fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.bound_port())
+    }
+
+    /// Whether `/api/*` enforces the local session cookie.
+    #[must_use]
+    pub fn require_auth(&self) -> bool {
+        self.require_auth
+    }
+
+    /// Ordered Cloud Code upstream origins, preferring the last successful tier.
+    #[must_use]
+    pub fn cloud_code_upstreams(&self) -> Vec<String> {
+        let pref = self
+            .preferred_cloud_code
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| CLOUD_CODE_DAILY.to_owned());
+        if pref == CLOUD_CODE_PROD {
+            vec![CLOUD_CODE_PROD.to_owned(), CLOUD_CODE_DAILY.to_owned()]
+        } else {
+            vec![CLOUD_CODE_DAILY.to_owned(), CLOUD_CODE_PROD.to_owned()]
+        }
+    }
+
+    /// Remember which Cloud Code origin succeeded for this account.
+    pub fn set_preferred_cloud_code(&self, origin: String) {
+        if let Ok(mut guard) = self.preferred_cloud_code.write() {
+            *guard = origin;
+        }
+    }
+
+    /// Generate a short-lived one-time URL for opening the authenticated Web UI in the default browser.
+    #[must_use]
+    pub fn issue_auth_url(&self) -> String {
+        let code = random_hex(24);
+        if let Ok(mut guard) = self.login_codes.write() {
+            let now = Instant::now();
+            guard.retain(|_, exp| *exp > now);
+            guard.insert(code.clone(), now + Duration::from_secs(120));
+        }
+        format!("{}/auth?code={code}", self.proxy_url())
+    }
+
+    /// Consume a one-time login code and return a new session token.
+    pub fn exchange_login_code(&self, code: &str) -> Option<String> {
+        let valid = {
+            let mut guard = self.login_codes.write().ok()?;
+            let now = Instant::now();
+            guard.retain(|_, exp| *exp > now);
+            guard.remove(code).is_some()
+        };
+        if !valid {
+            return None;
+        }
+        let session = random_hex(32);
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.insert(session.clone(), Instant::now() + Duration::from_secs(60 * 60 * 24));
+        }
+        Some(session)
+    }
+
+    /// Check whether a cookie session token is currently active.
+    #[must_use]
+    pub fn verify_session(&self, token: &str) -> bool {
+        let Ok(guard) = self.sessions.read() else {
+            return false;
+        };
+        guard
+            .get(token)
+            .is_some_and(|exp| *exp > Instant::now())
+    }
+}
+
+/// Construct the Axum router combining control-plane `/api/*`, embedded `/ui/*`, and Gemini proxy fallback.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(api::root_redirect))
+        .route("/healthz", get(api::healthz))
+        .route("/auth", get(api::auth_exchange))
+        .route("/ui", get(api::serve_ui))
+        .route("/ui/", get(api::serve_ui))
+        .route("/ui/{*path}", get(api::serve_ui))
+        .route("/api/config", get(api::get_config).put(api::put_config))
+        .route("/api/mode", post(api::set_mode))
+        .route("/api/rules/{id}/target", post(api::set_rule_target))
+        .route("/api/remotes/{id}/fetch", post(api::fetch_remote_models))
+        .route("/api/remotes/{id}/test", post(api::test_remote))
+        .route("/api/traffic", get(api::get_traffic).delete(api::clear_traffic))
+        .route("/api/antigravity", get(api::get_antigravity))
+        .route("/api/antigravity/launch", post(api::launch_antigravity))
+        .route("/api/export", get(api::export_config))
+        .fallback(proxy::handle_proxy)
+        .with_state(state)
+}
+
+/// Bind and serve `agy-bridge` until `shutdown` or Ctrl+C fires.
+///
+/// # Errors
+/// Returns an error if binding the TCP socket or serving HTTP fails.
+pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<()> {
+    let cfg = state.config_snapshot();
+    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port).parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    let actual_port = listener.local_addr()?.port();
+    state.set_bound_port(actual_port);
+
+    tracing::info!(
+        url = %state.proxy_url(),
+        config = %state.store.config_path().display(),
+        "agy-bridge listening"
+    );
+
+    let router = build_router(state);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown.notified() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::config::{AuthStyle, CustomModelConfig, InterceptRule, RemoteConfig, RouteTarget, RuleKind};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn end_to_end_intercepts_flash_and_toggles_to_account_live() {
+        // Spin up a mock CPA Gemini endpoint
+        let cpa_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cpa");
+        let cpa_port = cpa_listener.local_addr().expect("addr").port();
+        let cpa_app = Router::new().route(
+            "/v1beta/models/{action}",
+            post(|axum::extract::Path(action): axum::extract::Path<String>| async move {
+                axum::Json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": format!("from-cpa:{action}") }] },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": { "totalTokenCount": 42 }
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(cpa_listener, cpa_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let cfg = BridgeConfig {
+            remotes: vec![RemoteConfig {
+                id: "cpa".to_owned(),
+                name: "CPA".to_owned(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{cpa_port}/v1beta"),
+                auth_style: AuthStyle::GoogApiKey,
+                api_key: "sk-local".to_owned(),
+                custom_headers: BTreeMap::new(),
+            }],
+            models: vec![CustomModelConfig {
+                id: "cpa/hydrogen-low".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-hydrogen-low".to_owned(),
+                display_name: "Gemini 4 Hydrogen (Low)".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            rules: vec![InterceptRule {
+                id: "flash".to_owned(),
+                label: "Background Flash".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "*flash*".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: Some("cpa/hydrogen-low".to_owned()),
+            }],
+            ..BridgeConfig::default()
+        };
+        store.save(&cfg).expect("save");
+
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bridge");
+        let bridge_port = bridge_listener.local_addr().expect("addr").port();
+        state.set_bound_port(bridge_port);
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(bridge_listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp: Value = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:generateContent"))
+            .json(&json!({
+                "model": "gemini-3.5-flash-lite",
+                "request": { "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }] }
+            }))
+            .send()
+            .await
+            .expect("send")
+            .json()
+            .await
+            .expect("json");
+
+        assert_eq!(
+            resp["response"]["candidates"][0]["content"]["parts"][0]["text"],
+            "from-cpa:gemini-4-hydrogen-low:generateContent"
+        );
+        assert_eq!(resp["response"]["usageMetadata"]["totalTokenCount"], 42);
+
+        let (stats, events) = state.traffic.snapshot();
+        assert_eq!(stats.remote_requests, 1);
+        assert_eq!(events[0].matched_rule.as_deref(), Some("Background Flash"));
+    }
+}
