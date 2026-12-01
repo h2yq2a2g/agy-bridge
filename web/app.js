@@ -2,8 +2,6 @@
   'use strict';
 
   let config = null;
-  let discovered = [];
-  let discoverRemoteId = null;
   let activeTab = 'routing';
   let toastTimer = null;
 
@@ -196,11 +194,22 @@
         </div>
         <div class="inline-actions">
           <button type="button" class="btn btn-secondary btn-sm rem-test">Test</button>
-          <button type="button" class="btn btn-primary btn-sm rem-fetch">Fetch Models</button>
+          <button type="button" class="btn btn-primary btn-sm rem-sync">Sync Models</button>
           <button type="button" class="btn-icon rem-del" title="Remove remote">&times;</button>
         </div>
       </div>
     `).join('');
+
+    async function syncRemote(id) {
+      const res = await api(`/api/remotes/${encodeURIComponent(id)}/sync`, { method: 'POST' });
+      config = res.config;
+      renderHeader();
+      renderRules();
+      renderRemotes();
+      renderModels();
+      renderSettings();
+      showToast(`Synced ${res.total} model(s) from ${id} (+${res.added} new)`);
+    }
 
     list.querySelectorAll('.remote-card').forEach((card) => {
       const id = card.dataset.remoteId;
@@ -209,7 +218,13 @@
         const rem = next.remotes.find((r) => r.id === id);
         rem.baseUrl = card.querySelector('.rem-edit-url').value.trim();
         rem.apiKey = card.querySelector('.rem-edit-key').value.trim();
-        try { await saveConfig(next, `Saved ${rem.name}`); } catch (err) { showToast(err.message); }
+        const hadModels = next.models.some((m) => m.remoteId === id);
+        try {
+          await saveConfig(next, `Saved ${rem.name}`);
+          if (!hadModels && rem.baseUrl) {
+            await syncRemote(id);
+          }
+        } catch (err) { showToast(err.message); }
       });
 
       card.querySelector('.rem-test').addEventListener('click', async () => {
@@ -219,16 +234,8 @@
         } catch (err) { showToast(err.message); }
       });
 
-      card.querySelector('.rem-fetch').addEventListener('click', async () => {
-        try {
-          const res = await api(`/api/remotes/${encodeURIComponent(id)}/fetch`, { method: 'POST' });
-          discovered = res.models || [];
-          discoverRemoteId = id;
-          $('discover-title').textContent = `Discovered from ${id} (${discovered.length})`;
-          $('discover-filter').value = '';
-          renderDiscovered();
-          $('discover-card').classList.remove('hidden');
-        } catch (err) { showToast(err.message); }
+      card.querySelector('.rem-sync').addEventListener('click', async () => {
+        try { await syncRemote(id); } catch (err) { showToast(err.message); }
       });
 
       card.querySelector('.rem-del').addEventListener('click', async () => {
@@ -242,27 +249,30 @@
     $('nm-remote').innerHTML = remotes.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('');
   }
 
-  function renderDiscovered() {
-    const q = $('discover-filter').value.trim().toLowerCase();
-    const existing = new Set((config?.models || []).map((m) => `${m.remoteId}:${m.upstreamModel}`));
-    const items = discovered.filter((m) => !q || m.id.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q));
-    $('discover-list').innerHTML = items.map((m) => {
-      const has = existing.has(`${discoverRemoteId}:${m.id}`);
-      return `
-        <label class="discover-item">
-          <input type="checkbox" value="${esc(m.id)}" data-display="${esc(m.displayName)}" ${has ? 'disabled' : ''} />
-          <span class="mono">${esc(m.id)}${has ? ' (added)' : ''}</span>
-        </label>`;
-    }).join('') || '<div class="muted">No matching models.</div>';
+  function visibleModels() {
+    const q = ($('models-filter')?.value || '').trim().toLowerCase();
+    return (config?.models || []).filter(
+      (m) => !q || m.displayName.toLowerCase().includes(q) || m.upstreamModel.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+    );
   }
 
   function renderModels() {
     $('chk-group-thinking').checked = !!config?.groupThinkingLevels;
     const tbody = $('models-tbody');
-    const models = config?.models || [];
-    if (!models.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No models yet. Click <strong>Fetch Models</strong> on a remote above.</td></tr>';
+    const allModels = config?.models || [];
+    const models = visibleModels();
+    const toggleAll = $('chk-toggle-all-models');
+    if (toggleAll) {
+      toggleAll.checked = models.length > 0 && models.every((m) => m.enabled);
+      toggleAll.indeterminate = models.some((m) => m.enabled) && !toggleAll.checked;
+    }
+    if (!allModels.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No models yet. Click <strong>Sync Models</strong> on a remote above to import all models automatically.</td></tr>';
       $('nm-fallback').innerHTML = modelOptionsHtml('');
+      return;
+    }
+    if (!models.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No models match the current filter.</td></tr>';
       return;
     }
 
@@ -469,8 +479,9 @@
   $('new-remote-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const next = structuredClone(config);
+    const newRemoteId = $('rem-id').value.trim();
     next.remotes.push({
-      id: $('rem-id').value.trim(),
+      id: newRemoteId,
       name: $('rem-name').value.trim(),
       enabled: true,
       baseUrl: $('rem-url').value.trim(),
@@ -482,38 +493,32 @@
       await saveConfig(next, 'Remote added');
       $('new-remote-form').reset();
       $('new-remote-form').classList.add('hidden');
+      try {
+        const res = await api(`/api/remotes/${encodeURIComponent(newRemoteId)}/sync`, { method: 'POST' });
+        config = res.config;
+        renderRules();
+        renderModels();
+        showToast(`Auto-synced ${res.total} model(s) from ${newRemoteId}`);
+      } catch { /* remote may need auth/url adjustments first */ }
     } catch (err) { showToast(err.message); }
   });
 
-  $('discover-filter').addEventListener('input', renderDiscovered);
-  $('btn-close-discover').addEventListener('click', () => $('discover-card').classList.add('hidden'));
-  $('btn-import-discovered').addEventListener('click', async () => {
-    const checked = [...$('discover-list').querySelectorAll('input[type="checkbox"]:checked')];
-    if (!checked.length) return;
+  async function setVisibleModelsEnabled(enabled) {
+    const ids = new Set(visibleModels().map((m) => m.id));
+    if (!ids.size) return;
     const next = structuredClone(config);
-    for (const box of checked) {
-      const upstream = box.value;
-      const display = box.dataset.display || upstream;
-      next.models.push({
-        id: `${discoverRemoteId}/${upstream}`,
-        remoteId: discoverRemoteId,
-        upstreamModel: upstream,
-        displayName: display,
-        enabled: true,
-        showInPicker: true,
-        nativeRoles: [],
-        fallbackModels: [],
-        contextWindow: 200000,
-        maxOutputTokens: 65536,
-        supportsImages: true,
-        supportsThinking: true,
-      });
+    for (const m of next.models) {
+      if (ids.has(m.id)) m.enabled = enabled;
     }
     try {
-      await saveConfig(next, `Added ${checked.length} model(s)`);
-      $('discover-card').classList.add('hidden');
+      await saveConfig(next, `${enabled ? 'Enabled' : 'Disabled'} ${ids.size} model(s)`);
     } catch (err) { showToast(err.message); }
-  });
+  }
+
+  $('models-filter').addEventListener('input', renderModels);
+  $('btn-enable-all').addEventListener('click', () => setVisibleModelsEnabled(true));
+  $('btn-disable-all').addEventListener('click', () => setVisibleModelsEnabled(false));
+  $('chk-toggle-all-models').addEventListener('change', (e) => setVisibleModelsEnabled(e.target.checked));
 
   $('chk-group-thinking').addEventListener('change', async (e) => {
     const next = structuredClone(config);

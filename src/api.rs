@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::antigravity::{detect_status, launch_with_proxy};
-use crate::config::{AuthStyle, BridgeConfig, ConfigStore, MasterMode, RemoteConfig, RouteTarget};
+use crate::config::{
+    AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
+};
 use crate::proxy::is_loopback_host;
 
 #[derive(RustEmbed)]
@@ -209,6 +211,69 @@ pub async fn fetch_remote_models(
         Ok(models) => Json(json!({ "models": models })).into_response(),
         Err(err) => api_error(StatusCode::BAD_GATEWAY, &err),
     }
+}
+
+/// `POST /api/remotes/{id}/sync` — fetch all remote models and merge them directly into config,
+/// preserving existing enabled/picker/role/fallback settings for already-saved models.
+pub async fn sync_remote_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(remote_id): Path<String>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
+        return api_error(StatusCode::NOT_FOUND, "remote not found");
+    };
+
+    let discovered = match query_remote_models(&state.http, &remote).await {
+        Ok(models) => models,
+        Err(err) => return api_error(StatusCode::BAD_GATEWAY, &err),
+    };
+
+    let mut next = state.config_snapshot();
+    let existing: std::collections::HashSet<String> = next
+        .models
+        .iter()
+        .filter(|m| m.remote_id == remote_id)
+        .map(|m| m.upstream_model.clone())
+        .collect();
+
+    let mut added = 0usize;
+    for item in &discovered {
+        if existing.contains(&item.id) {
+            continue;
+        }
+        next.models.push(CustomModelConfig {
+            id: format!("{remote_id}/{}", item.id),
+            remote_id: remote_id.clone(),
+            upstream_model: item.id.clone(),
+            display_name: item.display_name.clone(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: Vec::new(),
+            fallback_models: Vec::new(),
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        added += 1;
+    }
+
+    if let Err(err) = state.update_config(next) {
+        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    let saved = state.config_snapshot();
+    Json(json!({
+        "config": saved.redacted(),
+        "added": added,
+        "total": discovered.len()
+    }))
+    .into_response()
 }
 
 /// `POST /api/remotes/{id}/test` — test connectivity and authentication against a remote.

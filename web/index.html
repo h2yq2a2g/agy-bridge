@@ -171,32 +171,20 @@
         </div>
       </form>
 
-      <div id="discover-card" class="card form-card hidden">
-        <div class="discover-head">
-          <div>
-            <h3 id="discover-title">Discovered Models</h3>
-            <p class="muted" id="discover-sub">Select models to add into Antigravity.</p>
-          </div>
-          <div class="inline-actions">
-            <input type="search" id="discover-filter" placeholder="Filter models..." />
-            <button type="button" class="btn btn-primary" id="btn-import-discovered">Add Selected</button>
-            <button type="button" class="btn btn-ghost" id="btn-close-discover">Close</button>
-          </div>
-        </div>
-        <div id="discover-list" class="discover-grid"></div>
-      </div>
-
       <div class="section-head spacer-top">
         <div>
           <h2>Models, Thinking Groups &amp; Orchestrator Roles</h2>
-          <p class="muted">Variants ending in <code>-low</code>, <code>-medium</code>, <code>-high</code>, <code>-xhigh</code>, <code>-max</code> automatically collapse into native <code>&gt;</code> thinking submenus.</p>
+          <p class="muted">Sync pulls all models from your remote automatically — toggle off any model you do not want. Variants ending in <code>-low</code>/<code>-medium</code>/<code>-high</code>/<code>-xhigh</code>/<code>-max</code> collapse into native <code>&gt;</code> thinking submenus.</p>
         </div>
         <div class="inline-actions">
+          <input type="search" id="models-filter" placeholder="Filter models..." style="width:170px" />
           <label class="check-inline">
             <input type="checkbox" id="chk-group-thinking" />
-            <span>Group thinking levels</span>
+            <span>Group thinking</span>
           </label>
-          <button type="button" class="btn btn-secondary" id="btn-add-model">Add Model</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all">Enable All</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all">Disable All</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-add-model">Add Model</button>
         </div>
       </div>
 
@@ -229,7 +217,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:44px">On</th>
+              <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th>Model</th>
               <th>Remote / Upstream</th>
               <th style="width:110px">Picker</th>

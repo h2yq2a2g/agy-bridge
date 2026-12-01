@@ -190,6 +190,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mode", post(api::set_mode))
         .route("/api/rules/{id}/target", post(api::set_rule_target))
         .route("/api/remotes/{id}/fetch", post(api::fetch_remote_models))
+        .route("/api/remotes/{id}/sync", post(api::sync_remote_models))
         .route("/api/remotes/{id}/test", post(api::test_remote))
         .route("/api/traffic", get(api::get_traffic).delete(api::clear_traffic))
         .route("/api/antigravity", get(api::get_antigravity))
