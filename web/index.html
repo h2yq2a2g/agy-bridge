@@ -3,109 +3,138 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="description" content="Local Gemini-wire proxy bridge and control plane for Google Antigravity Desktop." />
+  <meta name="description" content="Local bridge and control panel for Google Antigravity Desktop." />
   <meta name="theme-color" content="#0a0a0a" />
-  <title>agy-bridge — Antigravity Gemini Control Plane</title>
+  <title>agy-bridge — Antigravity Control Panel</title>
   <link rel="icon" type="image/svg+xml" href="/ui/icon.svg" />
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="wrap topbar-inner">
-      <a class="skip-link" href="#main-content">Skip to content</a>
+      <a class="skip-link" href="#main-content" data-i18n="skip">Skip to content</a>
       <div class="brand">
         <img class="brand-mark" src="/ui/icon.svg" width="28" height="28" alt="" aria-hidden="true" />
         <div class="brand-text">
           <span class="brand-name">agy-bridge</span>
           <span class="mono badge badge-neutral" id="proxy-addr">127.0.0.1:24190</span>
-          <span class="mono badge badge-neutral" id="route-badge">route: —</span>
+          <span class="mono badge badge-neutral hidden" id="route-badge"></span>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="segmented" role="group" aria-label="Master routing mode">
-          <button type="button" class="seg-btn" id="mode-remote" data-mode="remote">Remote</button>
-          <button type="button" class="seg-btn" id="mode-account" data-mode="account">Account Quota</button>
+        <div class="segmented" role="group" aria-label="Language">
+          <button type="button" class="seg-btn lang-btn is-remote" data-lang="en">EN</button>
+          <button type="button" class="seg-btn lang-btn" data-lang="vi">VI</button>
         </div>
-        <button type="button" class="btn btn-primary" id="btn-launch">Launch Antigravity</button>
+        <div class="segmented" role="group" aria-label="Default routing mode" id="master-mode-group">
+          <button type="button" class="seg-btn" id="mode-remote" data-mode="remote" data-i18n="mode.remote">Remote</button>
+          <button type="button" class="seg-btn" id="mode-account" data-mode="account" data-i18n="mode.account">Account</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-launch" data-i18n="action.launch">Launch Antigravity</button>
       </div>
     </div>
   </header>
 
-  <nav class="subnav" aria-label="Control sections">
+  <nav class="subnav" aria-label="Main sections">
     <div class="wrap subnav-inner" role="tablist">
-      <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="native">Native Models</button>
-      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="external">External Models</button>
-      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="orchestrator">Orchestrator &amp; Worker</button>
-      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="traffic">Live Traffic</button>
-      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="antigravity">Antigravity &amp; Config</button>
+      <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="routing" data-i18n="tab.routing">Routing</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="providers" data-i18n="tab.providers">Providers &amp; Models</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="activity" data-i18n="tab.activity">Activity &amp; Logs</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="settings" data-i18n="tab.settings">Settings</button>
       <span class="tab-indicator" id="tab-indicator" aria-hidden="true"></span>
     </div>
   </nav>
 
   <main id="main-content" class="wrap main-content">
-    <div id="auth-banner" class="notice notice-warn hidden" role="alert">
-      Session not authenticated. Open the config panel from the system tray or run <code>agy-bridge</code> to get a fresh loopback sign-in link.
+    <div id="auth-banner" class="notice notice-warn hidden" role="alert" data-i18n="banner.auth">
+      Session expired. Open the panel from the system tray icon to sign in again.
     </div>
+
     <div id="update-banner" class="notice notice-update hidden" role="status">
       <div class="notice-row">
-        <span id="update-banner-text">A new version of agy-bridge is available.</span>
+        <span id="update-banner-text"></span>
         <div class="inline-actions">
-          <a id="update-banner-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer">Release Notes</a>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-update">Update &amp; Restart</button>
+          <a id="update-banner-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update.notes">Release Notes</a>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-update" data-i18n="update.install">Update &amp; Restart</button>
         </div>
       </div>
     </div>
 
-    <!-- TAB 1: ANTIGRAVITY NATIVE MODELS -->
-    <section class="panel" id="tab-native">
+    <!-- TAB 1: ROUTING -->
+    <section class="panel" id="tab-routing">
+      <!-- Guided 3-step onboarding (auto-hides once ready) -->
+      <div id="setup-guide" class="setup-strip hidden">
+        <div class="setup-head">
+          <div>
+            <strong data-i18n="setup.title">Quick Setup</strong>
+            <span class="muted" data-i18n="setup.desc">Complete these 3 steps once to route Antigravity through your external models.</span>
+          </div>
+          <button type="button" class="btn-icon" id="btn-dismiss-setup" title="Dismiss" aria-label="Dismiss setup guide">&times;</button>
+        </div>
+        <div class="setup-steps">
+          <div class="setup-step" id="step-provider">
+            <span class="step-num mono">1</span>
+            <div class="step-body">
+              <div class="step-title" data-i18n="setup.s1.title">Connect a provider</div>
+              <div class="step-sub" data-i18n="setup.s1.sub">Add your API URL and key</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-step-provider" data-i18n="setup.s1.btn">Set up</button>
+          </div>
+          <div class="setup-step" id="step-models">
+            <span class="step-num mono">2</span>
+            <div class="step-body">
+              <div class="step-title" data-i18n="setup.s2.title">Sync models</div>
+              <div class="step-sub" data-i18n="setup.s2.sub">Pull available remote models</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-step-models" data-i18n="setup.s2.btn">Sync now</button>
+          </div>
+          <div class="setup-step" id="step-launch">
+            <span class="step-num mono">3</span>
+            <div class="step-body">
+              <div class="step-title" data-i18n="setup.s3.title">Open Antigravity</div>
+              <div class="step-sub" data-i18n="setup.s3.sub">Start with bridge connected</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-step-launch" data-i18n="action.launch">Launch Antigravity</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- KPI summary strip -->
       <div class="kpi-grid">
         <div class="kpi">
-          <div class="kpi-label">Total Requests</div>
+          <div class="kpi-label" data-i18n="kpi.total">Total Requests</div>
           <div class="kpi-val mono" id="kpi-total">0</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Routed to Remote</div>
+          <div class="kpi-label" data-i18n="kpi.remote">Using Remote</div>
           <div class="kpi-val mono text-remote" id="kpi-remote">0</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Account Quota</div>
+          <div class="kpi-label" data-i18n="kpi.account">Using Account</div>
           <div class="kpi-val mono text-account" id="kpi-account">0</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Errors</div>
+          <div class="kpi-label" data-i18n="kpi.failed">Errors</div>
           <div class="kpi-val mono text-danger" id="kpi-failed">0</div>
         </div>
       </div>
 
-      <div class="toggle-strip">
-        <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled external model">
-          <input type="checkbox" id="chk-auto-map" />
-          <span><strong>Auto-Map Native &rarr; Remote (1:1 exact)</strong></span>
-        </label>
-        <label class="check-inline" title="Hide *flash-lite*, tab_*, *-sonar, gemini-2.5-flash* from the picker while keeping them active for background routing">
-          <input type="checkbox" id="chk-hide-bg" />
-          <span>Hide background models from picker</span>
-        </label>
-        <label class="check-inline" title="Hide duplicate (Remote) entries in the picker when Auto-Map already routes the native model to Remote">
-          <input type="checkbox" id="chk-hide-dups" />
-          <span>Hide native duplicates from picker</span>
-        </label>
-      </div>
-
+      <!-- Primary Model Routing -->
       <div class="section-head">
         <div>
-          <h1>Antigravity Native Models</h1>
-          <p class="muted">Detected live from Antigravity's catalog and background calls. Switch any model to <strong>Remote</strong> to unlock its replacement selector.</p>
+          <h1 data-i18n="routing.title">Model Routing</h1>
+          <p class="muted" data-i18n="routing.desc">Choose whether each Antigravity model uses your Account quota or a Remote model.</p>
         </div>
         <div class="inline-actions">
-          <input type="search" id="native-filter" placeholder="Filter native models..." style="width:190px" />
-          <select id="native-type-filter" aria-label="Filter by native model type">
-            <option value="all">All types</option>
-            <option value="picker">Picker only</option>
-            <option value="background">Background only</option>
-          </select>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native">Refresh</button>
+          <div class="segmented" role="group" aria-label="Filter model group">
+            <button type="button" class="seg-btn native-cat-btn is-remote" data-cat="chat" data-i18n="cat.chat">Chat</button>
+            <button type="button" class="seg-btn native-cat-btn" data-cat="agent" data-i18n="cat.agent">Orchestrator &amp; Worker</button>
+            <button type="button" class="seg-btn native-cat-btn" data-cat="background" data-i18n="cat.bg">Background</button>
+            <button type="button" class="seg-btn native-cat-btn" data-cat="all" data-i18n="cat.all">All</button>
+          </div>
+          <input type="search" id="native-filter" data-i18n-placeholder="ph.searchModels" placeholder="Search models..." style="width:180px" />
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native" data-i18n="action.refresh">Refresh</button>
         </div>
       </div>
 
@@ -113,86 +142,112 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th>Native Model ID</th>
-              <th style="width:98px">Type</th>
-              <th style="width:54px">Hits</th>
-              <th>Active Route</th>
-              <th style="width:176px">Quota Source</th>
-              <th style="width:260px">Remote Replacement Model</th>
+              <th data-i18n="col.model">Model</th>
+              <th data-i18n="col.activeRoute">Current Route</th>
+              <th style="width:176px" data-i18n="col.routeVia">Use</th>
+              <th style="width:270px" data-i18n="col.remoteModel">Remote Model</th>
             </tr>
           </thead>
           <tbody id="native-models-tbody"></tbody>
         </table>
       </div>
 
-      <div class="section-head spacer-top">
-        <div>
-          <h2>Wildcard &amp; Web Search Rules</h2>
-          <p class="muted">Pattern rules (<code>*flash*, tab_*</code>, <code>*</code>) and <strong>Web Search</strong> overrides. Specific rules take priority over Auto-Map.</p>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-rule">Add Rule</button>
-      </div>
+      <!-- Progressive Disclosure: Advanced Options & Custom Rules -->
+      <details class="disclosure spacer-top" id="advanced-routing-details">
+        <summary class="disclosure-summary">
+          <div class="disclosure-title">
+            <span data-i18n="adv.title">Advanced Routing &amp; Menu Options</span>
+            <span class="badge badge-neutral mono" id="adv-summary-badge"></span>
+          </div>
+          <span class="disclosure-chevron" aria-hidden="true"></span>
+        </summary>
 
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:44px">On</th>
-              <th>Rule</th>
-              <th>Match</th>
-              <th style="width:196px">Quota Source</th>
-              <th>Remote Model Target</th>
-              <th style="width:52px"></th>
-            </tr>
-          </thead>
-          <tbody id="rules-tbody"></tbody>
-        </table>
-      </div>
+        <div class="disclosure-body">
+          <div class="toggle-strip">
+            <label class="check-inline">
+              <input type="checkbox" id="chk-auto-map" />
+              <span data-i18n="opt.autoMap">Auto-match models with the same name to Remote</span>
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="chk-hide-bg" />
+              <span data-i18n="opt.hideBg">Hide background utility models from picker</span>
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="chk-hide-dups" />
+              <span data-i18n="opt.hideDups">Hide duplicate Remote items when auto-matched</span>
+            </label>
+          </div>
 
-      <form id="new-rule-form" class="card form-card hidden">
-        <div class="form-grid">
-          <label class="field">
-            <span>Rule Label</span>
-            <input type="text" id="nr-label" placeholder="Override Background Flash" required />
-          </label>
-          <label class="field">
-            <span>Kind</span>
-            <select id="nr-kind">
-              <option value="model_pattern">Native Model Pattern</option>
-              <option value="web_search">Web Search (Grounding)</option>
-            </select>
-          </label>
-          <label class="field" id="nr-pattern-wrap">
-            <span>Pattern (comma-separated, supports *)</span>
-            <input type="text" id="nr-pattern" class="mono" placeholder="*flash*, tab_*" />
-          </label>
-          <label class="field">
-            <span>Initial Source</span>
-            <select id="nr-target">
-              <option value="remote">Remote</option>
-              <option value="account">Account Quota</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Remote Target Model</span>
-            <select id="nr-model"></select>
-          </label>
+          <div class="section-head">
+            <div>
+              <h2 data-i18n="rules.title">Pattern &amp; Web Search Rules</h2>
+              <p class="muted" data-i18n="rules.desc">Route groups of models (like <code>*flash*</code>) or Web Search requests with one rule.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-add-rule" data-i18n="rules.add">Add Rule</button>
+          </div>
+
+          <div class="card table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width:44px" data-i18n="col.on">On</th>
+                  <th data-i18n="col.rule">Rule</th>
+                  <th data-i18n="col.match">Matches</th>
+                  <th style="width:184px" data-i18n="col.routeVia">Use</th>
+                  <th data-i18n="col.remoteModel">Remote Model</th>
+                  <th style="width:48px"></th>
+                </tr>
+              </thead>
+              <tbody id="rules-tbody"></tbody>
+            </table>
+          </div>
+
+          <form id="new-rule-form" class="card form-card hidden">
+            <div class="form-grid">
+              <label class="field">
+                <span data-i18n="rules.f.name">Rule Name</span>
+                <input type="text" id="nr-label" placeholder="Route Flash models" required />
+              </label>
+              <label class="field">
+                <span data-i18n="rules.f.type">Applies To</span>
+                <select id="nr-kind">
+                  <option value="model_pattern" data-i18n="rules.kind.pattern">Model Name Pattern</option>
+                  <option value="web_search" data-i18n="rules.kind.search">Web Search</option>
+                </select>
+              </label>
+              <label class="field" id="nr-pattern-wrap">
+                <span data-i18n="rules.f.pattern">Pattern (comma-separated, * allowed)</span>
+                <input type="text" id="nr-pattern" class="mono" placeholder="*flash*, tab_*" />
+              </label>
+              <label class="field">
+                <span data-i18n="col.routeVia">Use</span>
+                <select id="nr-target">
+                  <option value="remote" data-i18n="mode.remote">Remote</option>
+                  <option value="account" data-i18n="mode.account">Account</option>
+                </select>
+              </label>
+              <label class="field">
+                <span data-i18n="col.remoteModel">Remote Model</span>
+                <select id="nr-model"></select>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-ghost" id="btn-cancel-rule" data-i18n="action.cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary" data-i18n="rules.save">Save Rule</button>
+            </div>
+          </form>
         </div>
-        <div class="form-actions">
-          <button type="button" class="btn btn-ghost" id="btn-cancel-rule">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Rule</button>
-        </div>
-      </form>
+      </details>
     </section>
 
-    <!-- TAB 2: EXTERNAL MODELS -->
-    <section class="panel hidden" id="tab-external">
+    <!-- TAB 2: PROVIDERS & MODELS -->
+    <section class="panel hidden" id="tab-providers">
       <div class="section-head">
         <div>
-          <h1>Gemini Remotes</h1>
-          <p class="muted">Connect CLIProxyAPI (<code>/v1beta</code>) or any Gemini-compatible endpoint. API keys are encrypted locally with AES-256-GCM.</p>
+          <h1 data-i18n="prov.title">Remote Providers</h1>
+          <p class="muted" data-i18n="prov.desc">Connect CLIProxyAPI or any Gemini-compatible server. Keys are stored encrypted on this device.</p>
         </div>
-        <button type="button" class="btn btn-secondary" id="btn-add-remote">Add Remote</button>
+        <button type="button" class="btn btn-secondary" id="btn-add-remote" data-i18n="prov.add">Add Provider</button>
       </div>
 
       <div id="remotes-list" class="stack"></div>
@@ -200,87 +255,97 @@
       <form id="new-remote-form" class="card form-card hidden">
         <div class="form-grid">
           <label class="field">
-            <span>ID</span>
-            <input type="text" id="rem-id" class="mono" placeholder="cpa-backup" required />
+            <span data-i18n="prov.f.id">Short ID</span>
+            <input type="text" id="rem-id" class="mono" placeholder="local-proxy" required />
           </label>
           <label class="field">
-            <span>Name</span>
-            <input type="text" id="rem-name" placeholder="CLIProxyAPI Backup" required />
+            <span data-i18n="prov.f.name">Display Name</span>
+            <input type="text" id="rem-name" placeholder="CLIProxyAPI" required />
           </label>
           <label class="field">
-            <span>Base URL (/v1beta)</span>
+            <span data-i18n="prov.f.url">Server URL</span>
             <input type="url" id="rem-url" class="mono" placeholder="http://127.0.0.1:8317/v1beta" required />
           </label>
           <label class="field">
-            <span>Auth Header</span>
+            <span data-i18n="prov.f.auth">Auth Header</span>
             <select id="rem-auth">
               <option value="goog_api_key">x-goog-api-key</option>
               <option value="bearer">Authorization: Bearer</option>
             </select>
           </label>
           <label class="field">
-            <span>API Key</span>
+            <span data-i18n="prov.f.key">API Key</span>
             <input type="password" id="rem-key" class="mono" placeholder="sk-..." />
           </label>
         </div>
         <div class="form-actions">
-          <button type="button" class="btn btn-ghost" id="btn-cancel-remote">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Remote</button>
+          <button type="button" class="btn btn-ghost" id="btn-cancel-remote" data-i18n="action.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" data-i18n="prov.save">Save Provider</button>
         </div>
       </form>
 
       <div class="section-head spacer-top">
         <div>
-          <h2>External Models</h2>
-          <p class="muted">Sync pulls all models from your remote automatically — uncheck any model to disable it. Variants ending in <code>-low</code>/<code>-medium</code>/<code>-high</code>/<code>-xhigh</code>/<code>-max</code> collapse into native <code>&gt;</code> thinking submenus.</p>
+          <h2 data-i18n="ext.title">Synced Models</h2>
+          <p class="muted" data-i18n="ext.desc">Enable models to use them in Routing, show them in Antigravity's menu, or assign them as Orchestrator / Worker.</p>
         </div>
         <div class="inline-actions">
-          <input type="search" id="models-filter" placeholder="Filter models..." style="width:170px" />
+          <input type="search" id="models-filter" data-i18n-placeholder="ph.searchModels" placeholder="Search models..." style="width:180px" />
           <label class="check-inline">
             <input type="checkbox" id="chk-group-thinking" />
-            <span>Group thinking</span>
+            <span data-i18n="ext.groupThinking">Group thinking levels</span>
           </label>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all">Enable All</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all">Disable All</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-add-model">Add Model</button>
+          <label class="check-inline">
+            <input type="checkbox" id="chk-ext-advanced" />
+            <span data-i18n="ext.advanced">Advanced columns</span>
+          </label>
         </div>
       </div>
 
-      <form id="new-model-form" class="card form-card hidden">
+      <div id="ext-advanced-bar" class="toggle-strip hidden">
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all" data-i18n="ext.enableAll">Enable All Visible</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all" data-i18n="ext.disableAll">Disable All Visible</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-roles" data-i18n="ext.clearRoles">Clear All Roles</button>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model Manually</button>
+      </div>
+
+      <form id="new-model-form" class="card form-card hidden" style="margin-bottom:16px">
         <div class="form-grid">
           <label class="field">
-            <span>Remote</span>
+            <span data-i18n="ext.f.provider">Provider</span>
             <select id="nm-remote" required></select>
           </label>
           <label class="field">
-            <span>Upstream Model ID</span>
+            <span data-i18n="ext.f.modelId">Model ID</span>
             <input type="text" id="nm-upstream" class="mono" placeholder="claude-opus-5-5-high" required />
           </label>
           <label class="field">
-            <span>Display Name</span>
+            <span data-i18n="ext.f.display">Display Name</span>
             <input type="text" id="nm-display" placeholder="Claude Opus 5.5 (High)" required />
           </label>
           <label class="field">
-            <span>Fallback Model (optional)</span>
+            <span data-i18n="ext.f.fallback">Backup Model (optional)</span>
             <select id="nm-fallback"></select>
           </label>
         </div>
         <div class="form-actions">
-          <button type="button" class="btn btn-ghost" id="btn-cancel-model">Cancel</button>
-          <button type="submit" class="btn btn-primary">Add Model</button>
+          <button type="button" class="btn btn-ghost" id="btn-cancel-model" data-i18n="action.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" data-i18n="ext.addBtn">Add Model</button>
         </div>
       </form>
 
       <div class="card table-wrap">
-        <table class="data-table">
+        <table class="data-table" id="models-table">
           <thead>
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
-              <th>Model</th>
-              <th>Remote / Upstream</th>
-              <th style="width:105px">Picker</th>
-              <th>Fallback</th>
-              <th style="width:52px"></th>
+              <th data-i18n="col.model">Model</th>
+              <th style="width:110px" data-i18n="col.inMenu">In Menu</th>
+              <th style="width:220px" data-i18n="col.agentRoles">Agent Roles</th>
+              <th class="col-adv hidden" style="width:220px" data-i18n="col.fallback">Backup Model</th>
+              <th class="col-adv hidden" style="width:48px"></th>
             </tr>
           </thead>
           <tbody id="models-tbody"></tbody>
@@ -288,85 +353,34 @@
       </div>
     </section>
 
-    <!-- TAB 3: ORCHESTRATOR & WORKER -->
-    <section class="panel hidden" id="tab-orchestrator">
+    <!-- TAB 3: ACTIVITY & LOGS -->
+    <section class="panel hidden" id="tab-activity">
       <div class="section-head">
         <div>
-          <h1>Built-in Orchestrator &amp; Worker Routing</h1>
-          <p class="muted">Map Antigravity's native orchestrator and worker models (<code>gemini-pro-orchestrator*</code>, <code>gemini-flash-worker-agy</code>) between Account Quota and your Remote models.</p>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-orch-native">Refresh</button>
-      </div>
-
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Built-in Model</th>
-              <th style="width:110px">Slot</th>
-              <th>Active Route</th>
-              <th style="width:176px">Quota Source</th>
-              <th style="width:260px">Remote Replacement Model</th>
-            </tr>
-          </thead>
-          <tbody id="orch-native-tbody"></tbody>
-        </table>
-      </div>
-
-      <div class="section-head spacer-top">
-        <div>
-          <h2>External Models in Orchestrator / Worker Dropdowns</h2>
-          <p class="muted">Choose which external models appear inside Antigravity's native <strong>Orchestrator Model</strong> and <strong>Worker / Executor Model</strong> dropdowns (works on both Cloud Code and AICode accounts; restart Antigravity after changing).</p>
+          <h1 data-i18n="act.title">Activity &amp; Logs</h1>
+          <p class="muted" data-i18n="act.desc">Live list of model requests passing through the bridge. Message content is never stored.</p>
         </div>
         <div class="inline-actions">
-          <input type="search" id="orch-filter" placeholder="Filter external models..." style="width:180px" />
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-roles">Clear All Roles</button>
-        </div>
-      </div>
-
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>External Model</th>
-              <th>Remote / Upstream</th>
-              <th style="width:140px">Orchestrator</th>
-              <th style="width:140px">Worker (Executor)</th>
-            </tr>
-          </thead>
-          <tbody id="orch-external-tbody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- TAB 4: LIVE TRAFFIC -->
-    <section class="panel hidden" id="tab-traffic">
-      <div class="section-head">
-        <div>
-          <h1>Live Proxy Traffic</h1>
-          <p class="muted">Prompt-free request ledger showing model routing, matched rules, HTTP status, and latency.</p>
-        </div>
-        <div class="inline-actions">
-          <button type="button" class="btn btn-primary" id="btn-toggle-logs" aria-expanded="false" aria-controls="detailed-logs-panel">View Detailed Logs</button>
-          <button type="button" class="btn btn-secondary" id="btn-refresh-traffic">Refresh</button>
-          <button type="button" class="btn btn-ghost" id="btn-clear-traffic">Clear</button>
+          <button type="button" class="btn btn-primary" id="btn-toggle-logs" aria-expanded="false" aria-controls="detailed-logs-panel" data-i18n="logs.open">View Detailed Logs</button>
+          <button type="button" class="btn btn-secondary" id="btn-refresh-traffic" data-i18n="action.refresh">Refresh</button>
+          <button type="button" class="btn btn-ghost" id="btn-clear-traffic" data-i18n="action.clear">Clear</button>
         </div>
       </div>
 
       <div id="detailed-logs-panel" class="card log-drawer hidden">
         <div class="log-drawer-head">
           <div class="inline-actions">
-            <h3>Runtime Console Logs</h3>
+            <h3 data-i18n="logs.title">Runtime Console Logs</h3>
             <div class="segmented" role="group" aria-label="Filter log source">
-              <button type="button" class="seg-btn log-src-btn is-remote" data-log-src="all">All</button>
+              <button type="button" class="seg-btn log-src-btn is-remote" data-log-src="all" data-i18n="cat.all">All</button>
               <button type="button" class="seg-btn log-src-btn" data-log-src="antigravity">Antigravity</button>
               <button type="button" class="seg-btn log-src-btn" data-log-src="bridge">Bridge</button>
             </div>
           </div>
           <div class="inline-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-logs">Copy</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-logs">Clear Logs</button>
-            <button type="button" class="btn-icon" id="btn-close-logs" title="Hide logs" aria-label="Hide logs">&times;</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-logs" data-i18n="action.copy">Copy</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-logs" data-i18n="logs.clear">Clear Logs</button>
+            <button type="button" class="btn-icon" id="btn-close-logs" title="Close logs" aria-label="Close logs">&times;</button>
           </div>
         </div>
         <div id="logs-output" class="log-console mono" role="log" aria-live="polite"></div>
@@ -376,13 +390,13 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:86px">Time</th>
-              <th>Requested</th>
-              <th style="width:104px">Source</th>
-              <th>Routed To</th>
-              <th>Rule</th>
-              <th style="width:74px">Status</th>
-              <th style="width:82px">Latency</th>
+              <th style="width:86px" data-i18n="col.time">Time</th>
+              <th data-i18n="col.requested">Requested</th>
+              <th style="width:110px" data-i18n="col.routeVia">Use</th>
+              <th data-i18n="col.sentTo">Sent To</th>
+              <th data-i18n="col.rule">Rule</th>
+              <th style="width:78px" data-i18n="col.status">Status</th>
+              <th style="width:86px" data-i18n="col.speed">Speed</th>
             </tr>
           </thead>
           <tbody id="traffic-tbody"></tbody>
@@ -390,63 +404,63 @@
       </div>
     </section>
 
-    <!-- TAB 5: ANTIGRAVITY & CONFIG -->
-    <section class="panel hidden" id="tab-antigravity">
+    <!-- TAB 4: SETTINGS -->
+    <section class="panel hidden" id="tab-settings">
       <div class="section-head">
         <div>
-          <h1>Antigravity Desktop Integration</h1>
-          <p class="muted">Zero-patch launch via environment variables (<code>CLOUD_CODE_URL</code>, <code>AICODE_ENDPOINT_URL</code>, <code>GOOGLE_GEMINI_BASE_URL</code>).</p>
+          <h1 data-i18n="set.agyTitle">Antigravity App</h1>
+          <p class="muted" data-i18n="set.agyDesc">Launch Antigravity connected to this bridge without modifying its app files.</p>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary" id="btn-export-config">Export Safe JSON</button>
-          <button type="button" class="btn btn-primary" id="btn-launch-2">Launch Antigravity</button>
+          <button type="button" class="btn btn-secondary" id="btn-export-config" data-i18n="set.export">Export Config</button>
+          <button type="button" class="btn btn-primary" id="btn-launch-2" data-i18n="action.launch">Launch Antigravity</button>
         </div>
       </div>
 
       <div class="card kv-card" id="agy-status-card">
-        <div class="kv-row"><span>Status</span><span class="mono" id="st-found">—</span></div>
-        <div class="kv-row"><span>Version</span><span class="mono" id="st-version">—</span></div>
-        <div class="kv-row"><span>Executable</span><span class="mono" id="st-exe">—</span></div>
-        <div class="kv-row"><span>Detected Account Route</span><span class="mono" id="st-route">—</span></div>
-        <div class="kv-row"><span>Local Bridge URL</span><span class="mono" id="st-proxy">—</span></div>
+        <div class="kv-row"><span data-i18n="set.status">Status</span><span class="mono" id="st-found">—</span></div>
+        <div class="kv-row"><span data-i18n="set.version">Version</span><span class="mono" id="st-version">—</span></div>
+        <div class="kv-row"><span data-i18n="set.exe">App Path</span><span class="mono" id="st-exe">—</span></div>
+        <div class="kv-row"><span data-i18n="set.route">Account Route</span><span class="mono" id="st-route">—</span></div>
+        <div class="kv-row"><span data-i18n="set.bridgeUrl">Bridge Address</span><span class="mono" id="st-proxy">—</span></div>
       </div>
 
       <div class="section-head spacer-top">
         <div>
-          <h2>Software Updates</h2>
-          <p class="muted">Checks GitHub Releases (<code>h2yq2a2g/agy-bridge</code>) and installs upgrades silently without losing configuration.</p>
+          <h2 data-i18n="update.title">Software Updates</h2>
+          <p class="muted" data-i18n="update.desc">Checks GitHub Releases and installs updates automatically while keeping your settings.</p>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary" id="btn-check-update">Check for Updates</button>
-          <button type="button" class="btn btn-primary hidden" id="btn-install-update">Update &amp; Restart</button>
+          <button type="button" class="btn btn-secondary" id="btn-check-update" data-i18n="update.check">Check for Updates</button>
+          <button type="button" class="btn btn-primary hidden" id="btn-install-update" data-i18n="update.install">Update &amp; Restart</button>
         </div>
       </div>
 
       <div class="card kv-card" id="update-card">
-        <div class="kv-row"><span>Current Version</span><span class="mono" id="upd-current">—</span></div>
-        <div class="kv-row"><span>Latest Release</span><span class="mono" id="upd-latest">—</span></div>
-        <div class="kv-row"><span>Status</span><span class="mono" id="upd-state">—</span></div>
-        <div class="kv-row hidden" id="upd-notes-row"><span>Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
+        <div class="kv-row"><span data-i18n="update.current">Current Version</span><span class="mono" id="upd-current">—</span></div>
+        <div class="kv-row"><span data-i18n="update.latest">Latest Release</span><span class="mono" id="upd-latest">—</span></div>
+        <div class="kv-row"><span data-i18n="set.status">Status</span><span class="mono" id="upd-state">—</span></div>
+        <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
       </div>
 
       <form id="settings-form" class="card form-card spacer-top">
-        <h3>Bridge Settings</h3>
+        <h3 data-i18n="set.bridgeTitle">Bridge Settings</h3>
         <div class="form-grid">
           <label class="field">
-            <span>Listen Port (restart required)</span>
+            <span data-i18n="set.port">Local Port (restart required)</span>
             <input type="number" id="cfg-port" min="1024" max="65535" class="mono" />
           </label>
           <label class="field">
-            <span>Upstream Timeout (seconds)</span>
+            <span data-i18n="set.timeout">Request Timeout (seconds)</span>
             <input type="number" id="cfg-timeout" min="15" max="600" class="mono" />
           </label>
           <label class="field">
-            <span>Explicit Antigravity Path (optional)</span>
+            <span data-i18n="set.agyFolder">Custom Antigravity Folder (optional)</span>
             <input type="text" id="cfg-agy-path" class="mono" placeholder="C:\Users\...\Programs\Antigravity" />
           </label>
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">Save Settings</button>
+          <button type="submit" class="btn btn-primary" data-i18n="set.save">Save Settings</button>
         </div>
       </form>
     </section>
