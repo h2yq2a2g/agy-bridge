@@ -377,4 +377,199 @@ mod integration_tests {
         assert_eq!(stats.remote_requests, 1);
         assert_eq!(events[0].matched_rule.as_deref(), Some("Background Flash"));
     }
+
+    #[tokio::test]
+    async fn end_to_end_orchestrator_and_worker_catalog_experiments_and_routing() {
+        use crate::catalog::{merge_catalog, merge_orchestrator_roles};
+        use crate::config::NativeRole;
+
+        let cpa_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cpa");
+        let cpa_port = cpa_listener.local_addr().expect("addr").port();
+        let cpa_app = Router::new().route(
+            "/v1beta/models/{action}",
+            post(|axum::extract::Path(action): axum::extract::Path<String>| async move {
+                if action.contains("streamGenerateContent") {
+                    let body = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "candidates": [{ "content": { "role": "model", "parts": [{ "text": format!("sse:{action}") }] }, "finishReason": "STOP" }]
+                        })
+                    );
+                    (StatusCode::OK, [("content-type", "text/event-stream")], body).into_response()
+                } else {
+                    axum::Json(json!({
+                        "candidates": [{ "content": { "role": "model", "parts": [{ "text": format!("json:{action}") }] }, "finishReason": "STOP" }]
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        tokio::spawn(async move {
+            let _ = axum::serve(cpa_listener, cpa_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let cfg = BridgeConfig {
+            auto_map_native: true,
+            remotes: vec![RemoteConfig {
+                id: "cpa".to_owned(),
+                name: "CPA".to_owned(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{cpa_port}/v1beta"),
+                auth_style: AuthStyle::GoogApiKey,
+                api_key: "sk-local".to_owned(),
+                custom_headers: BTreeMap::new(),
+            }],
+            models: vec![
+                CustomModelConfig {
+                    id: "cpa/gemini-4-neon".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-4-neon".to_owned(),
+                    display_name: "Gemini 4 Neon".to_owned(),
+                    enabled: true,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/gemini-4-hydrogen-xhigh".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-4-hydrogen-xhigh".to_owned(),
+                    display_name: "Gemini 4 Hydrogen".to_owned(),
+                    enabled: true,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![NativeRole::Executor, NativeRole::Orchestrator],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/gemini-pro-orchestrator-neon".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-pro-orchestrator-neon".to_owned(),
+                    display_name: "Orchestrator (Neon)".to_owned(),
+                    enabled: true,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+            ],
+            rules: vec![
+                InterceptRule {
+                    id: "orch".to_owned(),
+                    label: "Native: gemini-pro-orchestrator".to_owned(),
+                    enabled: true,
+                    kind: RuleKind::ModelPattern,
+                    pattern: "gemini-pro-orchestrator".to_owned(),
+                    target: RouteTarget::Remote,
+                    target_model_id: Some("cpa/gemini-4-neon".to_owned()),
+                },
+                InterceptRule {
+                    id: "worker".to_owned(),
+                    label: "Native: gemini-flash-worker-agy".to_owned(),
+                    enabled: true,
+                    kind: RuleKind::ModelPattern,
+                    pattern: "gemini-flash-worker-agy".to_owned(),
+                    target: RouteTarget::Remote,
+                    target_model_id: Some("cpa/gemini-4-hydrogen-xhigh".to_owned()),
+                },
+            ],
+            ..BridgeConfig::default()
+        };
+        store.save(&cfg).expect("save");
+
+        let mut upstream_catalog = json!({
+            "models": {
+                "gemini-4-neon-disabled": { "model": "MODEL_PLACEHOLDER_M501", "displayName": "Gemini 4 Neon", "disabled": true },
+                "gemini-4-hydrogen-xhigh": { "model": "MODEL_PLACEHOLDER_M531", "displayName": "Gemini 4 Hydrogen (XHigh)" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": ["gemini-4-neon-disabled", "gemini-4-hydrogen-xhigh"] }] }]
+        });
+        merge_catalog(&mut upstream_catalog, &cfg);
+        assert!(upstream_catalog["models"].get("gemini-4-neon-disabled").is_none());
+        assert!(!upstream_catalog["agentModelSorts"][0]["groups"][0]["modelIds"]
+            .as_array()
+            .expect("modelIds")
+            .contains(&json!("gemini-4-neon-disabled")));
+        assert_eq!(upstream_catalog["models"]["gemini-pro-orchestrator"]["model"], "MODEL_PLACEHOLDER_M667");
+        assert_eq!(upstream_catalog["models"]["gemini-pro-orchestrator-neon"]["model"], "MODEL_PLACEHOLDER_M681");
+        assert_eq!(upstream_catalog["models"]["gemini-flash-worker-agy"]["model"], "MODEL_PLACEHOLDER_M669");
+
+        let mut cc_experiments = json!({ "flags": [] });
+        assert!(merge_orchestrator_roles(&mut cc_experiments, &cfg));
+        assert_eq!(
+            cc_experiments["flags"]
+                .as_array()
+                .expect("arr")
+                .iter()
+                .find(|f| f["name"] == "enable-orchestrator-model-selection")
+                .and_then(|f| f["boolValue"].as_bool()),
+            Some(true)
+        );
+
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bridge");
+        let bridge_port = bridge_listener.local_addr().expect("addr").port();
+        state.set_bound_port(bridge_port);
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(bridge_listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let orch_sse = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:streamGenerateContent?alt=sse"))
+            .json(&json!({ "model": "gemini-pro-orchestrator", "request": { "contents": [] } }))
+            .send()
+            .await
+            .expect("orch sse")
+            .text()
+            .await
+            .expect("text");
+        assert!(orch_sse.contains("sse:gemini-4-neon:streamGenerateContent"));
+
+        let worker_json: Value = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:generateContent"))
+            .json(&json!({ "model": "gemini-flash-worker-agy", "request": { "contents": [] } }))
+            .send()
+            .await
+            .expect("worker")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            worker_json["response"]["candidates"][0]["content"]["parts"][0]["text"],
+            "json:gemini-4-hydrogen-xhigh:generateContent"
+        );
+
+        let variant_json: Value = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:generateContent"))
+            .json(&json!({ "model": "gemini-pro-orchestrator-neon", "request": { "contents": [] } }))
+            .send()
+            .await
+            .expect("variant")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            variant_json["response"]["candidates"][0]["content"]["parts"][0]["text"],
+            "json:gemini-pro-orchestrator-neon:generateContent"
+        );
+    }
 }

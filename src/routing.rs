@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::catalog::{allocate_placeholders, catalog_slug};
+use crate::catalog::{allocate_placeholders, catalog_slug, is_native_orchestrator_id, is_native_worker_id};
 use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget, RuleKind};
 
 /// Resolved upstream candidate in a fallback chain.
@@ -76,8 +76,9 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
         return apply_rule(cfg, rule);
     }
 
-    // 5. Auto-Map Native -> Remote: 1:1 exact match against enabled remote models' upstream_model.
-    if cfg.auto_map_native
+    // 5. Auto-Map Native -> Remote: 1:1 exact match against enabled remote models' upstream_model
+    //    (also enabled for injected native Orchestrator/Worker entries when auto_map_native is off).
+    if (cfg.auto_map_native || is_native_orchestrator_id(normalized) || is_native_worker_id(normalized))
         && !normalized.is_empty()
         && !normalized.to_ascii_lowercase().starts_with("custom-")
         && let Some(model) = match_auto_map_remote(cfg, normalized)
@@ -404,6 +405,54 @@ mod tests {
                 assert_eq!(matched_rule.as_deref(), Some("Keep Opus on Account"));
             }
             RouteDecision::Remote { .. } => panic!("explicit account rule should win over auto-map"),
+        }
+    }
+
+    #[test]
+    fn routes_orchestrator_and_worker_via_rule_or_direct_fallback() {
+        let mut cfg = test_cfg();
+        cfg.auto_map_native = false;
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-pro-orchestrator-neon".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-pro-orchestrator-neon".to_owned(),
+            display_name: "Orchestrator (Neon)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules.push(InterceptRule {
+            id: "orch".to_owned(),
+            label: "Orch".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-pro-orchestrator".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/opus-high".to_owned()),
+        });
+
+        // Exact rule wins for gemini-pro-orchestrator.
+        match resolve_route(&cfg, "gemini-pro-orchestrator", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/opus-high");
+                assert_eq!(matched_rule.as_deref(), Some("Orch"));
+            }
+            RouteDecision::Account { .. } => panic!("expected orch rule match"),
+        }
+
+        // Orchestrator variant still maps to its remote model even when auto_map_native=false.
+        match resolve_route(&cfg, "gemini-pro-orchestrator-neon", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-pro-orchestrator-neon");
+                assert_eq!(matched_rule.as_deref(), Some("auto-map"));
+            }
+            RouteDecision::Account { .. } => panic!("expected orchestrator fallback auto-map"),
         }
     }
 }

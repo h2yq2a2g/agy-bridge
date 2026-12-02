@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{BridgeConfig, CustomModelConfig, NativeRole};
+use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, NativeRole, RouteTarget, RuleKind};
+use crate::routing::rule_specificity;
 
 const PLACEHOLDER_START: u32 = 334;
 const PLACEHOLDER_END: u32 = 365;
@@ -172,6 +173,118 @@ pub fn allocate_placeholders(
     assigned
 }
 
+/// Return `true` for placeholder model IDs ending in `-disabled`.
+#[must_use]
+pub fn is_disabled_model_id(model_id: &str) -> bool {
+    model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase()
+        .ends_with("-disabled")
+}
+
+/// Return `true` for native Antigravity Orchestrator catalog IDs recognized by the desktop UI.
+#[must_use]
+pub fn is_native_orchestrator_id(model_id: &str) -> bool {
+    let norm = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    norm == "gemini-pro-coordinator"
+        || norm == "gemini-pro-orchestrator"
+        || norm.starts_with("gemini-pro-orchestrator-")
+}
+
+/// Return `true` for the native Antigravity Worker/Executor catalog ID.
+#[must_use]
+pub fn is_native_worker_id(model_id: &str) -> bool {
+    model_id
+        .trim()
+        .trim_start_matches("models/")
+        .eq_ignore_ascii_case("gemini-flash-worker-agy")
+}
+
+fn preferred_native_slot(norm_id: &str) -> Option<&'static str> {
+    match norm_id {
+        "gemini-pro-orchestrator" => Some("MODEL_PLACEHOLDER_M667"),
+        "gemini-pro-orchestrator-argon" => Some("MODEL_PLACEHOLDER_M668"),
+        "gemini-flash-worker-agy" => Some("MODEL_PLACEHOLDER_M669"),
+        "gemini-pro-orchestrator-neon" => Some("MODEL_PLACEHOLDER_M681"),
+        _ => None,
+    }
+}
+
+fn is_entry_disabled(entry: &Value) -> bool {
+    entry
+        .get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn next_free_placeholder(used_slots: &mut HashSet<String>) -> Option<String> {
+    for n in PLACEHOLDER_START..=PLACEHOLDER_END {
+        let candidate = format!("MODEL_PLACEHOLDER_M{n}");
+        if used_slots.insert(candidate.clone()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn has_matching_remote_rule(cfg: &BridgeConfig, model_id: &str) -> bool {
+    cfg.master_mode == MasterMode::Remote
+        && cfg.rules.iter().any(|r| {
+            r.enabled
+                && r.kind == RuleKind::ModelPattern
+                && r.target == RouteTarget::Remote
+                && r.target_model_id.is_some()
+                && rule_specificity(model_id, &r.pattern) >= 2
+        })
+}
+
+fn has_enabled_role(cfg: &BridgeConfig, role: NativeRole) -> bool {
+    cfg.models.iter().any(|m| {
+        m.enabled
+            && m.native_roles.contains(&role)
+            && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+    })
+}
+
+fn build_synthetic_model_entry(
+    slot: &str,
+    display_name: &str,
+    recommended: bool,
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_images: bool,
+    supports_thinking: bool,
+) -> Value {
+    let mut mime_types = Map::new();
+    mime_types.insert("text/plain".to_owned(), Value::Bool(true));
+    if supports_images {
+        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+            mime_types.insert(mime.to_owned(), Value::Bool(true));
+        }
+    }
+
+    json!({
+        "model": slot,
+        "displayName": display_name,
+        "recommended": recommended,
+        "maxTokens": context_window,
+        "maxOutputTokens": max_output_tokens,
+        "supportsImages": supports_images,
+        "supportsThinking": supports_thinking,
+        "supportsThoughtCirculation": supports_thinking,
+        "supportsVideo": false,
+        "supportedMimeTypes": mime_types,
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "modelProvider": "MODEL_PROVIDER_GOOGLE",
+        "tokenizerType": "LLAMA_WITH_SPECIAL",
+        "quotaInfo": { "remainingFraction": 1.0 }
+    })
+}
+
 /// Return `true` for internal/background helper models that should not clutter the main chat picker.
 #[must_use]
 pub fn is_background_model(model_id: &str) -> bool {
@@ -186,6 +299,7 @@ pub fn is_background_model(model_id: &str) -> bool {
         || id == "gemini-2.5-flash"
         || id == "gemini-2.5-flash-thinking"
         || id == "gemini-3-flash"
+        || id == "gemini-flash-worker-agy"
 }
 
 /// Extract native model entries `(id, display_name, is_in_picker_sorts)` from an upstream catalog response.
@@ -209,7 +323,7 @@ pub fn extract_native_catalog_models(doc: &Value) -> Vec<(String, String, bool)>
     let mut out = Vec::new();
     if let Some(models_obj) = doc.get("models").and_then(Value::as_object) {
         for (id, entry) in models_obj {
-            if id.starts_with("custom-") {
+            if id.starts_with("custom-") || is_disabled_model_id(id) {
                 continue;
             }
             let display = entry
@@ -231,6 +345,8 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         return;
     };
 
+    strip_disabled_catalog_entries(root);
+
     let models_map = root
         .entry("models")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -242,14 +358,18 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
     let mut used_labels = HashSet::new();
     let mut native_model_keys: HashMap<String, String> = HashMap::new();
     for (key, entry) in models_obj.iter() {
-        native_model_keys.insert(
-            key.trim().trim_start_matches("models/").to_ascii_lowercase(),
-            key.clone(),
-        );
+        if !is_entry_disabled(entry) {
+            native_model_keys.insert(
+                key.trim().trim_start_matches("models/").to_ascii_lowercase(),
+                key.clone(),
+            );
+        }
         if let Some(slot) = entry.get("model").and_then(Value::as_str) {
             used_slots.insert(slot.to_owned());
         }
-        if let Some(name) = entry.get("displayName").and_then(Value::as_str) {
+        if !is_entry_disabled(entry)
+            && let Some(name) = entry.get("displayName").and_then(Value::as_str)
+        {
             used_labels.insert(name.trim().to_ascii_lowercase());
         }
     }
@@ -268,14 +388,18 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             continue;
         }
         let has_native_role = !m.native_roles.is_empty();
-        if !m.show_in_picker && !has_native_role {
-            continue;
-        }
         let norm = m
             .upstream_model
             .trim()
             .trim_start_matches("models/")
             .to_ascii_lowercase();
+        if is_disabled_model_id(&norm) || is_disabled_model_id(&m.id) {
+            continue;
+        }
+        let is_worker = is_native_worker_id(&norm);
+        if !m.show_in_picker && !has_native_role && !is_worker {
+            continue;
+        }
         if cfg.hide_mapped_duplicates_in_picker
             && cfg.auto_map_native
             && let Some(native_key) = native_model_keys.get(&norm)
@@ -287,7 +411,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             }
             continue;
         }
-        if !has_native_role && cfg.hide_background_in_picker && is_background_model(&m.upstream_model) {
+        if !has_native_role && !is_worker && cfg.hide_background_in_picker && is_background_model(&m.upstream_model) {
             continue;
         }
         picker_models.push(m);
@@ -299,63 +423,70 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         }
     }
 
-    if picker_models.is_empty() && promoted_native_keys.is_empty() {
-        return;
-    }
-
     let slots = allocate_placeholders(&cfg.models, &used_slots);
-    let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len());
+    let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len() + 2);
     added_slugs.extend(promoted_native_keys);
     let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(picker_models.len());
 
     for model in &picker_models {
-        let Some(slot) = slots.get(&model.id) else {
+        let norm = model
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        let is_orch = is_native_orchestrator_id(&norm);
+        let is_worker = is_native_worker_id(&norm);
+        let is_agent_native = is_orch || is_worker;
+
+        let slug = if is_agent_native {
+            norm.clone()
+        } else {
+            catalog_slug(model)
+        };
+        let slot = if is_agent_native
+            && let Some(pref) = preferred_native_slot(&norm)
+            && used_slots.insert(pref.to_owned())
+        {
+            pref.to_owned()
+        } else if let Some(s) = slots.get(&model.id) {
+            used_slots.insert(s.clone());
+            s.clone()
+        } else {
             continue;
         };
-        let slug = catalog_slug(model);
-        let parsed = parse_slug_effort(&slug).map(|(prefix, meta)| {
-            let group_key = model
-                .effort_group
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| prefix.to_owned(), |g| format!("custom-{}", sanitize_part(g)));
-            (group_key, meta)
-        });
+
+        let parsed = if is_agent_native {
+            None
+        } else {
+            parse_slug_effort(&slug).map(|(prefix, meta)| {
+                let group_key = model
+                    .effort_group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| prefix.to_owned(), |g| format!("custom-{}", sanitize_part(g)));
+                (group_key, meta)
+            })
+        };
 
         let mut display = model.display_name.trim().to_owned();
         if display.is_empty() {
             display.clone_from(&model.upstream_model);
         }
-        if used_labels.contains(&display.to_ascii_lowercase()) {
+        if !is_agent_native && used_labels.contains(&display.to_ascii_lowercase()) {
             display = format!("{display} (Remote)");
         }
         used_labels.insert(display.to_ascii_lowercase());
 
-        let mut mime_types = Map::new();
-        mime_types.insert("text/plain".to_owned(), Value::Bool(true));
-        if model.supports_images {
-            for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
-                mime_types.insert(mime.to_owned(), Value::Bool(true));
-            }
-        }
-
-        let mut entry = json!({
-            "model": slot,
-            "displayName": display,
-            "recommended": true,
-            "maxTokens": model.context_window,
-            "maxOutputTokens": model.max_output_tokens,
-            "supportsImages": model.supports_images,
-            "supportsThinking": model.supports_thinking,
-            "supportsThoughtCirculation": model.supports_thinking,
-            "supportsVideo": false,
-            "supportedMimeTypes": mime_types,
-            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
-            "modelProvider": "MODEL_PROVIDER_GOOGLE",
-            "tokenizerType": "LLAMA_WITH_SPECIAL",
-            "quotaInfo": { "remainingFraction": 1.0 }
-        });
+        let mut entry = build_synthetic_model_entry(
+            &slot,
+            &display,
+            !is_worker,
+            model.context_window,
+            model.max_output_tokens,
+            model.supports_images,
+            model.supports_thinking,
+        );
         if let Some((_, meta)) = &parsed
             && let Some(obj) = entry.as_object_mut()
         {
@@ -365,11 +496,65 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         }
 
         models_obj.insert(slug.clone(), entry);
-        added_slugs.push(slug);
+        if !is_worker || !model.native_roles.is_empty() {
+            added_slugs.push(slug);
+        }
         variant_meta.push(VariantEntry {
             model,
             group_and_effort: parsed,
         });
+    }
+
+    // Ensure native Orchestrator & Worker catalog entries exist when upstream omits them
+    // and the user configured Orchestrator/Worker rules or opted-in native roles.
+    let has_active_orch = models_obj
+        .iter()
+        .any(|(k, v)| is_native_orchestrator_id(k) && !is_entry_disabled(v));
+    let has_exact_orch = models_obj
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("gemini-pro-orchestrator") && !is_entry_disabled(v));
+    let orch_rule_active = has_matching_remote_rule(cfg, "gemini-pro-orchestrator");
+    let orch_role_active = has_enabled_role(cfg, NativeRole::Orchestrator);
+    let wants_orch = orch_rule_active || orch_role_active;
+
+    if ((wants_orch && !has_active_orch) || (orch_rule_active && !has_exact_orch))
+        && let Some(slot) = preferred_native_slot("gemini-pro-orchestrator")
+            .filter(|s| used_slots.insert((*s).to_owned()))
+            .map(ToOwned::to_owned)
+            .or_else(|| next_free_placeholder(&mut used_slots))
+    {
+        models_obj.insert(
+            "gemini-pro-orchestrator".to_owned(),
+            build_synthetic_model_entry(&slot, "Orchestrator (Carbon)", true, 200_000, 65_536, true, true),
+        );
+        added_slugs.insert(0, "gemini-pro-orchestrator".to_owned());
+    }
+
+    let has_active_worker = models_obj
+        .iter()
+        .any(|(k, v)| is_native_worker_id(k) && !is_entry_disabled(v));
+    let wants_worker = wants_orch
+        || has_matching_remote_rule(cfg, "gemini-flash-worker-agy")
+        || has_enabled_role(cfg, NativeRole::Executor);
+    if wants_worker
+        && !has_active_worker
+        && let Some(slot) = preferred_native_slot("gemini-flash-worker-agy")
+            .filter(|s| used_slots.insert((*s).to_owned()))
+            .map(ToOwned::to_owned)
+            .or_else(|| next_free_placeholder(&mut used_slots))
+    {
+        models_obj.insert(
+            "gemini-flash-worker-agy".to_owned(),
+            build_synthetic_model_entry(
+                &slot,
+                "Gemini 4 Hydrogen (Orchestrator)",
+                false,
+                200_000,
+                65_536,
+                true,
+                true,
+            ),
+        );
     }
 
     if added_slugs.is_empty() {
@@ -469,6 +654,27 @@ fn inject_grouped_models(root: &mut Map<String, Value>, variants: &[VariantEntry
     }
 }
 
+fn strip_disabled_catalog_entries(root: &mut Map<String, Value>) {
+    if let Some(models_obj) = root.get_mut("models").and_then(Value::as_object_mut) {
+        models_obj.retain(|id, _| !is_disabled_model_id(id));
+    }
+    if let Some(sorts) = root.get_mut("agentModelSorts").and_then(Value::as_array_mut) {
+        for sort in sorts {
+            let Some(groups) = sort.get_mut("groups").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for group in groups {
+                if let Some(ids) = group.get_mut("modelIds").and_then(Value::as_array_mut) {
+                    ids.retain(|id| id.as_str().is_none_or(|s| !is_disabled_model_id(s)));
+                }
+            }
+        }
+    }
+    if let Some(grouped) = root.get_mut("groupedModels").and_then(Value::as_object_mut) {
+        grouped.retain(|id, _| !is_disabled_model_id(id));
+    }
+}
+
 fn append_to_agent_model_sorts(root: &mut Map<String, Value>, slugs: &[String]) {
     let sorts = root
         .entry("agentModelSorts")
@@ -558,16 +764,53 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
         }
     }
 
+    if cfg.master_mode == MasterMode::Remote {
+        for rule in &cfg.rules {
+            if !rule.enabled || rule.kind != RuleKind::ModelPattern || rule.target != RouteTarget::Remote {
+                continue;
+            }
+            let Some(target_id) = rule.target_model_id.as_deref() else {
+                continue;
+            };
+            let Some(target_model) = cfg
+                .models
+                .iter()
+                .find(|m| m.enabled && m.id == target_id && enabled_remotes.contains(m.remote_id.as_str()))
+            else {
+                continue;
+            };
+            let slug = catalog_slug(target_model);
+            let native_id = target_model.upstream_model.trim().trim_start_matches("models/");
+            if rule_specificity("gemini-pro-orchestrator", &rule.pattern) >= 2 {
+                push_ids(&mut orch, &mut seen_orch, &slug);
+                if !native_id.is_empty() {
+                    push_ids(&mut orch, &mut seen_orch, native_id);
+                }
+            }
+            if rule_specificity("gemini-flash-worker-agy", &rule.pattern) >= 2 {
+                push_ids(&mut exec, &mut seen_exec, &slug);
+                if !native_id.is_empty() {
+                    push_ids(&mut exec, &mut seen_exec, native_id);
+                }
+            }
+        }
+    }
+
     (orch, exec)
 }
 
-/// Merge opted-in Orchestrator/Executor IDs into either Cloud Code `/v1internal:listExperiments`
-/// (`flags`) or AICode `:fetchConfig` (`experimentConfig.experimentFlags`).
+/// Merge opted-in Orchestrator/Executor IDs and enable orchestrator model selection in either
+/// Cloud Code `/v1internal:listExperiments` (`flags`) or AICode `:fetchConfig` (`experimentConfig.experimentFlags`).
 ///
 /// Returns `true` if `doc` was modified.
 pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
     let (orch, exec) = opted_in_role_ids(cfg);
-    if orch.is_empty() && exec.is_empty() {
+    let has_agent_models = cfg.models.iter().any(|m| {
+        m.enabled
+            && (is_native_orchestrator_id(&m.upstream_model) || is_native_worker_id(&m.upstream_model))
+            && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+    });
+    if orch.is_empty() && exec.is_empty() && !has_agent_models {
         return false;
     }
     let Some(root) = doc.as_object_mut() else {
@@ -575,61 +818,118 @@ pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
     };
 
     if let Some(flags) = root.get_mut("flags").and_then(Value::as_array_mut) {
-        return patch_flags_array(flags, &orch, &exec);
+        return patch_flags_array(flags, &orch, &exec, false);
     }
 
-    for (cfg_key, flags_key) in [
-        ("experimentConfig", "experimentFlags"),
-        ("experiment_config", "experiment_flags"),
+    for (cfg_key, flags_key, is_snake) in [
+        ("experimentConfig", "experimentFlags", false),
+        ("experiment_config", "experiment_flags", true),
     ] {
-        if let Some(flags) = root
-            .get_mut(cfg_key)
-            .and_then(Value::as_object_mut)
-            .and_then(|c| c.get_mut(flags_key))
-            .and_then(Value::as_array_mut)
+        if let Some(exp_obj) = root.get_mut(cfg_key).and_then(Value::as_object_mut)
+            && let Some(flags) = exp_obj
+                .entry(flags_key)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
         {
-            return patch_flags_array(flags, &orch, &exec);
+            return patch_flags_array(flags, &orch, &exec, is_snake);
         }
     }
 
     false
 }
 
-fn patch_flags_array(flags: &mut [Value], orch: &[String], exec: &[String]) -> bool {
+fn patch_flags_array(flags: &mut Vec<Value>, orch: &[String], exec: &[String], default_snake: bool) -> bool {
+    let mut changed = false;
+    let mut found_selection = false;
+    let mut found_roles = false;
+    let use_snake = default_snake
+        || flags.iter().any(|f| {
+            f.get("bool_value").is_some() || f.get("string_value").is_some()
+        });
+    let bool_key = if use_snake { "bool_value" } else { "boolValue" };
+    let str_key = if use_snake { "string_value" } else { "stringValue" };
+
     for flag in flags.iter_mut() {
         let Some(obj) = flag.as_object_mut() else {
             continue;
         };
-        if obj.get("name").and_then(Value::as_str) != Some("orchestrator-model-roles") {
-            continue;
-        }
-        let value_key = if obj.get("stringValue").and_then(Value::as_str).is_some() {
-            "stringValue"
-        } else if obj.get("string_value").and_then(Value::as_str).is_some() {
-            "string_value"
-        } else {
-            return false;
-        };
-        let Some(raw) = obj.get(value_key).and_then(Value::as_str) else {
-            return false;
-        };
-        let Ok(mut decoded) = serde_json::from_str::<Value>(raw) else {
-            return false;
-        };
-        let Some(role_map) = decoded.as_object_mut() else {
-            return false;
-        };
-        let changed_orch = append_unique_strings(role_map.get_mut("orchestrators"), orch);
-        let changed_exec = append_unique_strings(role_map.get_mut("executors"), exec);
-        if !changed_orch && !changed_exec {
-            return false;
-        }
-        if let Ok(serialized) = serde_json::to_string(&decoded) {
-            obj.insert(value_key.to_owned(), Value::String(serialized));
-            return true;
+        match obj.get("name").and_then(Value::as_str) {
+            Some("enable-orchestrator-model-selection") => {
+                found_selection = true;
+                let key = if obj.contains_key("bool_value") {
+                    "bool_value"
+                } else {
+                    "boolValue"
+                };
+                if obj.get(key).and_then(Value::as_bool) != Some(true) {
+                    obj.insert(key.to_owned(), Value::Bool(true));
+                    changed = true;
+                }
+            }
+            Some("orchestrator-model-roles") => {
+                found_roles = true;
+                let value_key = if obj.get("stringValue").and_then(Value::as_str).is_some() {
+                    "stringValue"
+                } else if obj.get("string_value").and_then(Value::as_str).is_some() {
+                    "string_value"
+                } else {
+                    continue;
+                };
+                let Some(raw) = obj.get(value_key).and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(mut decoded) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                let Some(role_map) = decoded.as_object_mut() else {
+                    continue;
+                };
+                if !role_map.contains_key("orchestrators") {
+                    role_map.insert("orchestrators".to_owned(), json!([]));
+                }
+                if !role_map.contains_key("executors") {
+                    role_map.insert("executors".to_owned(), json!([]));
+                }
+                let changed_orch = append_unique_strings(role_map.get_mut("orchestrators"), orch);
+                let changed_exec = append_unique_strings(role_map.get_mut("executors"), exec);
+                if (changed_orch || changed_exec)
+                    && let Ok(serialized) = serde_json::to_string(&decoded)
+                {
+                    obj.insert(value_key.to_owned(), Value::String(serialized));
+                    changed = true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+
+    if !found_selection {
+        flags.push(json!({
+            "name": "enable-orchestrator-model-selection",
+            bool_key: true
+        }));
+        changed = true;
+    }
+
+    if !found_roles {
+        let mut decoded = json!({
+            "orchestrators": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"],
+            "executors": ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"]
+        });
+        if let Some(role_map) = decoded.as_object_mut() {
+            append_unique_strings(role_map.get_mut("orchestrators"), orch);
+            append_unique_strings(role_map.get_mut("executors"), exec);
+        }
+        if let Ok(serialized) = serde_json::to_string(&decoded) {
+            flags.push(json!({
+                "name": "orchestrator-model-roles",
+                str_key: serialized
+            }));
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 fn append_unique_strings(target: Option<&mut Value>, additions: &[String]) -> bool {
@@ -843,5 +1143,121 @@ mod tests {
         let (_, exec) = opted_in_role_ids(&cfg);
         assert!(exec.contains(&"gemini-3.8-flash-tiered".to_owned()));
         assert!(exec.contains(&"custom-cpa-gemini-3-8-flash-tiered".to_owned()));
+    }
+
+    #[test]
+    fn injects_orchestrator_and_worker_models_and_selection_flags_when_upstream_omits_them() {
+        use crate::config::InterceptRule;
+
+        let mut cfg = sample_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-pro-orchestrator-neon".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-pro-orchestrator-neon".to_owned(),
+            display_name: "Orchestrator (Neon)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules.push(InterceptRule {
+            id: "orch".to_owned(),
+            label: "Native: gemini-pro-orchestrator".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-pro-orchestrator".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/claude-opus-5-5-high".to_owned()),
+        });
+        cfg.rules.push(InterceptRule {
+            id: "worker".to_owned(),
+            label: "Native: gemini-flash-worker-agy".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-flash-worker-agy".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/claude-opus-5-5-low".to_owned()),
+        });
+
+        let mut upstream = json!({
+            "models": {
+                "gemini-4-hydrogen-xhigh": { "model": "MODEL_PLACEHOLDER_M531", "displayName": "Gemini 4 Hydrogen (XHigh)" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": ["gemini-4-hydrogen-xhigh"] }] }]
+        });
+        merge_catalog(&mut upstream, &cfg);
+
+        // Native keys (no custom- prefix) are injected for Antigravity VW(modelId) matching.
+        assert_eq!(upstream["models"]["gemini-pro-orchestrator"]["model"], "MODEL_PLACEHOLDER_M667");
+        assert_eq!(upstream["models"]["gemini-pro-orchestrator-neon"]["model"], "MODEL_PLACEHOLDER_M681");
+        assert_eq!(upstream["models"]["gemini-flash-worker-agy"]["model"], "MODEL_PLACEHOLDER_M669");
+        assert!(upstream["models"].get("custom-cpa-gemini-pro-orchestrator-neon").is_none());
+
+        let sort_ids = upstream["agentModelSorts"][0]["groups"][0]["modelIds"]
+            .as_array()
+            .expect("modelIds");
+        assert!(sort_ids.contains(&json!("gemini-pro-orchestrator")));
+        assert!(sort_ids.contains(&json!("gemini-pro-orchestrator-neon")));
+        // Worker model stays hidden from the main chat picker.
+        assert!(!sort_ids.contains(&json!("gemini-flash-worker-agy")));
+
+        // Missing flags in AICode FetchConfig are synthesized with enable-orchestrator-model-selection=true
+        // and rule target IDs merged into orchestrators/executors.
+        let mut aicode = json!({ "experimentConfig": {} });
+        assert!(merge_orchestrator_roles(&mut aicode, &cfg));
+        let flags = aicode["experimentConfig"]["experimentFlags"]
+            .as_array()
+            .expect("experimentFlags");
+        let sel = flags
+            .iter()
+            .find(|f| f["name"] == "enable-orchestrator-model-selection")
+            .expect("selection flag");
+        assert_eq!(sel["boolValue"], true);
+        let roles_raw = flags
+            .iter()
+            .find(|f| f["name"] == "orchestrator-model-roles")
+            .and_then(|f| f["stringValue"].as_str())
+            .expect("roles flag");
+        let roles: Value = serde_json::from_str(roles_raw).expect("json");
+        assert!(roles["executors"].as_array().expect("exec").contains(&json!("custom-cpa-claude-opus-5-5-low")));
+    }
+
+    #[test]
+    fn hides_disabled_suffix_models_from_catalog_and_native_extraction() {
+        let mut upstream = json!({
+            "models": {
+                "claude-opus-5-5-disabled": { "model": "MODEL_PLACEHOLDER_M1", "displayName": "Claude Opus 5.5", "disabled": true },
+                "gemini-4-neon-disabled": { "model": "MODEL_PLACEHOLDER_M2", "displayName": "Gemini 4 Neon", "disabled": true },
+                "gemini-4-hydrogen-xhigh": { "model": "MODEL_PLACEHOLDER_M3", "displayName": "Gemini 4 Hydrogen (XHigh)" }
+            },
+            "groupedModels": {
+                "claude-opus-5-5-disabled": { "displayName": "Claude Opus 5.5" }
+            },
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [{
+                    "modelIds": ["claude-opus-5-5-disabled", "gemini-4-neon-disabled", "gemini-4-hydrogen-xhigh"]
+                }]
+            }]
+        });
+
+        let extracted = extract_native_catalog_models(&upstream);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "gemini-4-hydrogen-xhigh");
+
+        merge_catalog(&mut upstream, &BridgeConfig::default());
+        assert!(upstream["models"].get("claude-opus-5-5-disabled").is_none());
+        assert!(upstream["models"].get("gemini-4-neon-disabled").is_none());
+        assert!(upstream["models"].get("gemini-4-hydrogen-xhigh").is_some());
+        assert!(upstream["groupedModels"].get("claude-opus-5-5-disabled").is_none());
+        let sort_ids = upstream["agentModelSorts"][0]["groups"][0]["modelIds"]
+            .as_array()
+            .expect("modelIds");
+        assert_eq!(sort_ids, &vec![json!("gemini-4-hydrogen-xhigh")]);
     }
 }

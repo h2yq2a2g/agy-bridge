@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::is_disabled_model_id;
+
 const MAX_EVENTS: usize = 200;
 
 /// Observed native Antigravity model discovered from catalog responses or live generation traffic.
@@ -75,7 +77,9 @@ impl TrafficLog {
             && let Ok(saved) = serde_json::from_str::<Vec<ObservedNativeModel>>(&raw)
         {
             for item in saved {
-                inner.native_models.insert(item.id.clone(), item);
+                if !is_disabled_model_id(&item.id) {
+                    inner.native_models.insert(item.id.clone(), item);
+                }
             }
         }
         Self {
@@ -171,7 +175,11 @@ impl TrafficLog {
             let Ok(mut guard) = self.inner.write() else {
                 return;
             };
+            guard.native_models.retain(|id, _| !is_disabled_model_id(id));
             for (id, display, in_picker) in models {
+                if is_disabled_model_id(id) {
+                    continue;
+                }
                 let category = if *in_picker { "picker" } else { "background" };
                 guard
                     .native_models
@@ -197,7 +205,7 @@ impl TrafficLog {
     /// Record a live generation request for a native model (captures hidden background models too).
     pub fn record_native_hit(&self, model_id: &str, is_background: bool) {
         let clean = model_id.trim().trim_start_matches("models/");
-        if clean.is_empty() || clean.starts_with("custom-") || clean == "unknown" {
+        if clean.is_empty() || clean.starts_with("custom-") || clean == "unknown" || is_disabled_model_id(clean) {
             return;
         }
         let now_ms = current_time_ms();
@@ -237,7 +245,12 @@ impl TrafficLog {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
-        let mut list: Vec<ObservedNativeModel> = guard.native_models.values().cloned().collect();
+        let mut list: Vec<ObservedNativeModel> = guard
+            .native_models
+            .values()
+            .filter(|m| !is_disabled_model_id(&m.id))
+            .cloned()
+            .collect();
         list.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.id.cmp(&b.id)));
         list
     }
