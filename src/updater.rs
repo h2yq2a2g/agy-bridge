@@ -1,0 +1,472 @@
+//! Auto-updater backed by GitHub Releases (`h2yq2a2g/agy-bridge`).
+//!
+//! Checks the latest release tag against `CARGO_PKG_VERSION`, downloads the
+//! Windows Inno Setup installer from a verified GitHub host, and launches a
+//! silent in-place upgrade before signaling graceful server shutdown.
+
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+use url::Url;
+
+/// Upstream GitHub repository slug (`owner/repo`).
+pub const GITHUB_REPO: &str = "h2yq2a2g/agy-bridge";
+
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/h2yq2a2g/agy-bridge/releases/latest";
+
+/// Lifecycle state of the auto-updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Error,
+}
+
+/// Snapshot returned by `GET /api/update` and `POST /api/update/check`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub state: UpdateState,
+    pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub asset_name: Option<String>,
+    pub download_url: Option<String>,
+    pub error: Option<String>,
+    pub checked_at_ms: Option<u64>,
+}
+
+impl Default for UpdateStatus {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            latest_version: None,
+            update_available: false,
+            state: UpdateState::Idle,
+            release_url: None,
+            release_notes: None,
+            asset_name: None,
+            download_url: None,
+            error: None,
+            checked_at_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Shared auto-update state manager.
+pub struct Updater {
+    status: RwLock<UpdateStatus>,
+}
+
+impl Default for Updater {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Updater {
+    /// Create a new updater initialized to the compiled package version.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            status: RwLock::new(UpdateStatus::default()),
+        }
+    }
+
+    /// Return a cloned snapshot of current update state.
+    #[must_use]
+    pub fn snapshot(&self) -> UpdateStatus {
+        self.status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Query GitHub Releases for the latest version and update cached state.
+    pub async fn check_now(&self, http: &reqwest::Client) -> UpdateStatus {
+        {
+            if let Ok(mut guard) = self.status.write() {
+                if matches!(guard.state, UpdateState::Downloading | UpdateState::Installing) {
+                    return guard.clone();
+                }
+                guard.state = UpdateState::Checking;
+                guard.error = None;
+            }
+        }
+
+        let res = fetch_latest_release(http).await;
+        let now_ms = now_epoch_ms();
+
+        if let Ok(mut guard) = self.status.write() {
+            guard.checked_at_ms = Some(now_ms);
+            match res {
+                Ok(release) => {
+                    let latest = release.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+                    let available = is_newer_version(&guard.current_version, &latest);
+                    let asset = select_windows_installer(&release.assets);
+                    guard.latest_version = Some(latest);
+                    guard.update_available = available;
+                    guard.release_url = Some(release.html_url);
+                    guard.release_notes = release
+                        .body
+                        .map(|b| b.trim().to_owned())
+                        .filter(|b| !b.is_empty());
+                    guard.asset_name = asset.map(|a| a.name.clone());
+                    guard.download_url = asset.map(|a| a.browser_download_url.clone());
+                    guard.error = None;
+                    guard.state = if available {
+                        UpdateState::Available
+                    } else {
+                        UpdateState::UpToDate
+                    };
+                }
+                Err(err) => {
+                    guard.state = UpdateState::Error;
+                    guard.error = Some(err);
+                }
+            }
+            guard.clone()
+        } else {
+            UpdateStatus::default()
+        }
+    }
+
+    /// Download the Windows installer from GitHub and run a silent upgrade, then trigger shutdown.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if no installer asset is available, the download URL
+    /// fails trust validation, or download/spawn fails.
+    pub async fn install_latest(
+        &self,
+        http: &reqwest::Client,
+        shutdown: Arc<Notify>,
+    ) -> std::result::Result<UpdateStatus, String> {
+        let mut snap = self.snapshot();
+        if matches!(snap.state, UpdateState::Downloading | UpdateState::Installing) {
+            return Err("update already in progress".to_owned());
+        }
+        if !snap.update_available || snap.download_url.is_none() {
+            snap = self.check_now(http).await;
+        }
+        if !snap.update_available {
+            return Err(format!("already up to date (v{})", snap.current_version));
+        }
+        let Some(download_url) = snap.download_url.clone() else {
+            return Err("no Windows installer (.exe) found in the latest GitHub release".to_owned());
+        };
+        if !is_trusted_github_download(&download_url) {
+            return Err("refused untrusted update download host".to_owned());
+        }
+
+        if let Ok(mut guard) = self.status.write() {
+            guard.state = UpdateState::Downloading;
+            guard.error = None;
+        }
+
+        let version_tag = snap
+            .latest_version
+            .clone()
+            .unwrap_or_else(|| "latest".to_owned())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect::<String>();
+        let installer_path = std::env::temp_dir().join(format!("agy-bridge-setup-{version_tag}.exe"));
+
+        if let Err(err) = download_to_file(http, &download_url, &installer_path).await {
+            self.set_error(&err);
+            return Err(err);
+        }
+
+        if let Ok(mut guard) = self.status.write() {
+            guard.state = UpdateState::Installing;
+            guard.error = None;
+        }
+
+        if let Err(err) = spawn_silent_installer(&installer_path) {
+            self.set_error(&err);
+            return Err(err);
+        }
+
+        tracing::info!(
+            version = %version_tag,
+            installer = %installer_path.display(),
+            "launched silent installer; shutting down agy-bridge for upgrade"
+        );
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            shutdown.notify_waiters();
+        });
+
+        Ok(self.snapshot())
+    }
+
+    fn set_error(&self, err: &str) {
+        if let Ok(mut guard) = self.status.write() {
+            guard.state = UpdateState::Error;
+            guard.error = Some(err.to_owned());
+        }
+    }
+}
+
+/// Spawn periodic non-blocking background update checks (startup + every 6 hours).
+pub fn spawn_background_checks(updater: Arc<Updater>, http: reqwest::Client) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        loop {
+            let status = updater.check_now(&http).await;
+            if status.update_available {
+                tracing::info!(
+                    current = %status.current_version,
+                    latest = status.latest_version.as_deref().unwrap_or("unknown"),
+                    "new agy-bridge release available"
+                );
+            } else if let Some(err) = status.error.as_deref() {
+                tracing::debug!(error = %err, "background update check skipped");
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+        }
+    });
+}
+
+async fn fetch_latest_release(http: &reqwest::Client) -> std::result::Result<GitHubRelease, String> {
+    let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
+    let resp = http
+        .get(LATEST_RELEASE_API)
+        .header(reqwest::header::USER_AGENT, ua)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("failed to contact GitHub Releases: {e}"))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err("no GitHub release published yet".to_owned());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub API returned HTTP {}", status.as_u16()));
+    }
+    resp.json::<GitHubRelease>()
+        .await
+        .map_err(|e| format!("invalid GitHub release payload: {e}"))
+}
+
+async fn download_to_file(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &PathBuf,
+) -> std::result::Result<(), String> {
+    let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
+    let resp = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|e| format!("installer download failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("installer download returned HTTP {}", resp.status().as_u16()));
+    }
+    if !is_trusted_github_download(resp.url().as_str()) {
+        return Err("installer redirect pointed to untrusted host".to_owned());
+    }
+
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("failed to create installer file: {e}"))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("installer stream failed: {e}"))?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| format!("failed writing installer: {e}"))?;
+        written += u64::try_from(bytes.len()).unwrap_or(0);
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("failed flushing installer: {e}"))?;
+    if written < 64 * 1024 {
+        return Err("downloaded installer is unexpectedly small; aborted".to_owned());
+    }
+    Ok(())
+}
+
+fn spawn_silent_installer(installer_path: &PathBuf) -> std::result::Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        Command::new(installer_path)
+            .args([
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/FORCECLOSEAPPLICATIONS",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed to start installer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = installer_path;
+        Err("in-place installer auto-update is supported on Windows; download from GitHub Releases".to_owned())
+    }
+}
+
+fn select_windows_installer(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })
+}
+
+/// Validate that a download URL stays on official GitHub release hosts over HTTPS.
+#[must_use]
+pub fn is_trusted_github_download(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some(
+            "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+        )
+    )
+}
+
+/// Compare two semver strings (`0.1.0` vs `v0.2.0`) and return `true` when `latest > current`.
+#[must_use]
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let Some((c_core, c_pre)) = parse_semver(current) else {
+        return false;
+    };
+    let Some((l_core, l_pre)) = parse_semver(latest) else {
+        return false;
+    };
+    match l_core.cmp(&c_core) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => c_pre && !l_pre,
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?;
+    let (core, is_pre) = match without_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some(((major, minor, patch), is_pre))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_tags_and_prereleases() {
+        assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("0.1.0-beta.1", "0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("0.1.0", "0.1.0-rc.1"));
+    }
+
+    #[test]
+    fn download_host_validation_blocks_non_github() {
+        assert!(is_trusted_github_download(
+            "https://github.com/h2yq2a2g/agy-bridge/releases/download/v0.2.0/agy-bridge-setup-v0.2.0.exe"
+        ));
+        assert!(is_trusted_github_download(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_trusted_github_download(
+            "http://github.com/h2yq2a2g/agy-bridge/releases/download/v0.2.0/setup.exe"
+        ));
+        assert!(!is_trusted_github_download("https://evil.example/setup.exe"));
+    }
+
+    #[test]
+    fn installer_selection_prefers_setup_exe() {
+        let assets = vec![
+            GitHubAsset {
+                name: "agy-bridge.exe".to_owned(),
+                browser_download_url: "https://github.com/a/b".to_owned(),
+            },
+            GitHubAsset {
+                name: "agy-bridge-setup-v0.2.0.exe".to_owned(),
+                browser_download_url: "https://github.com/a/setup".to_owned(),
+            },
+        ];
+        assert_eq!(
+            select_windows_installer(&assets).map(|a| a.name.as_str()),
+            Some("agy-bridge-setup-v0.2.0.exe")
+        );
+    }
+}

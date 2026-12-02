@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::antigravity::{detect_status, launch_with_proxy};
+use crate::antigravity::{detect_status, launch_with_proxy_with_logs};
 use crate::catalog::is_background_model;
 use crate::config::{
     AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
@@ -94,6 +94,11 @@ pub async fn auth_exchange(
 /// Redirect `/` to `/ui/`.
 pub async fn root_redirect() -> Redirect {
     Redirect::to("/ui/")
+}
+
+/// Serve `/favicon.ico` directly from the embedded SVG icon so browser requests do not hit the proxy fallback.
+pub async fn serve_favicon(headers: HeaderMap) -> Response<Body> {
+    serve_ui(headers, Some(Path("icon.svg".to_owned()))).await
 }
 
 /// Serve embedded static files under `/ui/` and `/ui/{*path}`.
@@ -356,6 +361,76 @@ pub async fn clear_traffic(State(state): State<Arc<AppState>>, headers: HeaderMa
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Query params for `GET /api/logs`.
+#[derive(Debug, Deserialize)]
+pub struct LogsQuery {
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// `GET /api/logs` — return captured `agy-bridge` and `Antigravity` console log lines.
+pub async fn get_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let entries = state.logs.snapshot(query.source.as_deref());
+    Json(json!({ "entries": entries })).into_response()
+}
+
+/// `DELETE /api/logs` — clear captured runtime logs.
+pub async fn clear_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    state.logs.clear();
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// `GET /api/update` — return cached auto-update status.
+pub async fn get_update_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    Json(state.updater.snapshot()).into_response()
+}
+
+/// `POST /api/update/check` — query GitHub Releases immediately for a newer version.
+pub async fn check_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let status = state.updater.check_now(&state.http).await;
+    Json(status).into_response()
+}
+
+/// `POST /api/update/install` — download and run the silent installer, then shut down for upgrade.
+pub async fn install_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    match state
+        .updater
+        .install_latest(&state.http, state.shutdown_handle())
+        .await
+    {
+        Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
 /// `GET /api/antigravity` — inspect local Antigravity Desktop install and proxy URL.
 pub async fn get_antigravity(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
     if let Some(err) = verify_control_plane(&state, &headers) {
@@ -372,7 +447,11 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
         return err;
     }
     let cfg = state.config_snapshot();
-    match launch_with_proxy(cfg.antigravity_resources.as_deref(), &state.proxy_url()) {
+    match launch_with_proxy_with_logs(
+        cfg.antigravity_resources.as_deref(),
+        &state.proxy_url(),
+        Some(Arc::clone(&state.logs)),
+    ) {
         Ok(exe) => Json(json!({ "ok": true, "executable": exe })).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     }

@@ -4,6 +4,9 @@
   let config = null;
   let nativeModelsCache = [];
   let activeTab = 'native';
+  let logsOpen = false;
+  let logSourceFilter = 'all';
+  let latestLogEntries = [];
   let toastTimer = null;
 
   const $ = (id) => document.getElementById(id);
@@ -56,7 +59,7 @@
   async function loadAll() {
     config = await api('/api/config');
     renderAll();
-    await Promise.all([refreshTraffic(), refreshAntigravity(), refreshNativeModels(true)]);
+    await Promise.all([refreshTraffic(), refreshAntigravity(), refreshNativeModels(true), refreshUpdateStatus()]);
   }
 
   function renderAll() {
@@ -630,6 +633,118 @@
     } catch { /* ignore */ }
   }
 
+  async function refreshLogs() {
+    if (!logsOpen) return;
+    try {
+      const data = await api(`/api/logs?source=${encodeURIComponent(logSourceFilter)}`);
+      latestLogEntries = data.entries || [];
+      const el = $('logs-output');
+      const stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+      if (!latestLogEntries.length) {
+        el.innerHTML = '<div class="log-empty">No console logs captured yet. Launch Antigravity or send a request to inspect live output.</div>';
+        return;
+      }
+      el.innerHTML = latestLogEntries.map((entry) => {
+        const tag = entry.source === 'antigravity' ? 'AGY' : entry.level;
+        const lvlCls = entry.level === 'ERROR'
+          ? 'log-tag-error'
+          : entry.level === 'WARN'
+            ? 'log-tag-warn'
+            : '';
+        return `<div class="log-line"><span class="log-ts">${fmtTime(entry.timestampMs)}</span><span class="log-tag ${lvlCls}">${esc(tag)}</span><span class="log-msg">${esc(entry.message)}</span></div>`;
+      }).join('');
+      if (stickBottom) el.scrollTop = el.scrollHeight;
+    } catch { /* ignore transient poll failures */ }
+  }
+
+  function setLogsOpen(open) {
+    logsOpen = open;
+    $('detailed-logs-panel').classList.toggle('hidden', !open);
+    const btn = $('btn-toggle-logs');
+    btn.setAttribute('aria-expanded', String(open));
+    btn.textContent = open ? 'Hide Detailed Logs' : 'View Detailed Logs';
+    if (open) refreshLogs();
+  }
+
+  function renderUpdateStatus(st) {
+    if (!st) return;
+    $('upd-current').textContent = `v${st.currentVersion}`;
+    $('upd-latest').textContent = st.latestVersion ? `v${st.latestVersion}` : '—';
+
+    const stateLabels = {
+      idle: 'Not checked yet',
+      checking: 'Checking GitHub Releases...',
+      up_to_date: 'Up to date',
+      available: `Update available (v${st.latestVersion || ''})`,
+      downloading: 'Downloading installer...',
+      installing: 'Installing update & restarting...',
+      error: st.error || 'Check failed',
+    };
+    $('upd-state').textContent = stateLabels[st.state] || st.state;
+
+    const installBtn = $('btn-install-update');
+    const busy = st.state === 'downloading' || st.state === 'installing';
+    installBtn.classList.toggle('hidden', !st.updateAvailable);
+    installBtn.disabled = busy;
+    installBtn.textContent = busy ? (st.state === 'downloading' ? 'Downloading...' : 'Installing...') : 'Update & Restart';
+
+    const notesRow = $('upd-notes-row');
+    if (st.releaseNotes) {
+      notesRow.classList.remove('hidden');
+      $('upd-notes').textContent = st.releaseNotes.slice(0, 600);
+    } else {
+      notesRow.classList.add('hidden');
+    }
+
+    const banner = $('update-banner');
+    if (st.updateAvailable && st.latestVersion) {
+      banner.classList.remove('hidden');
+      $('update-banner-text').textContent = `agy-bridge v${st.latestVersion} is ready (current: v${st.currentVersion}).`;
+      const link = $('update-banner-link');
+      link.href = st.releaseUrl || 'https://github.com/h2yq2a2g/agy-bridge/releases';
+      const bannerBtn = $('btn-banner-update');
+      bannerBtn.disabled = busy;
+      bannerBtn.textContent = busy ? 'Updating...' : 'Update & Restart';
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  async function refreshUpdateStatus() {
+    try {
+      const st = await api('/api/update');
+      renderUpdateStatus(st);
+    } catch { /* ignore */ }
+  }
+
+  async function triggerUpdateCheck() {
+    const btn = $('btn-check-update');
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+    try {
+      const st = await api('/api/update/check', { method: 'POST' });
+      renderUpdateStatus(st);
+      showToast(st.updateAvailable ? `Update v${st.latestVersion} available` : (st.error || 'Already up to date'));
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Check for Updates';
+    }
+  }
+
+  async function triggerUpdateInstall() {
+    try {
+      showToast('Downloading installer from GitHub Releases...');
+      const res = await api('/api/update/install', { method: 'POST' });
+      if (res.status) renderUpdateStatus(res.status);
+      showToast('Installer started — agy-bridge will restart automatically');
+    } catch (err) {
+      showToast(err.message);
+      refreshUpdateStatus();
+    }
+  }
+
   function renderSettings() {
     if (!config) return;
     $('cfg-port').value = config.server.port;
@@ -638,16 +753,47 @@
   }
 
   // Event wiring
-  document.querySelectorAll('.tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      activeTab = tab.dataset.tab;
-      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('is-active', t === tab));
-      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
-      if (activeTab === 'native' || activeTab === 'orchestrator') refreshNativeModels(true);
-      if (activeTab === 'traffic') refreshTraffic();
-      if (activeTab === 'antigravity') refreshAntigravity();
+  function syncTabIndicator() {
+    const ind = $('tab-indicator');
+    const active = document.querySelector('.tab.is-active');
+    if (!ind || !active) return;
+    ind.style.transform = `translateX(${active.offsetLeft}px) scaleX(${active.offsetWidth})`;
+    ind.classList.add('is-ready');
+  }
+
+  function switchTab(tabName) {
+    const tab = document.querySelector(`.tab[data-tab="${tabName}"]`);
+    if (!tab) return;
+    activeTab = tabName;
+    document.querySelectorAll('.tab').forEach((t) => {
+      const on = t === tab;
+      t.classList.toggle('is-active', on);
+      t.setAttribute('aria-selected', String(on));
     });
+    syncTabIndicator();
+    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
+    if (activeTab === 'native' || activeTab === 'orchestrator') refreshNativeModels(true);
+    if (activeTab === 'traffic') {
+      refreshTraffic();
+      if (logsOpen) refreshLogs();
+    }
+    if (activeTab === 'antigravity') {
+      refreshAntigravity();
+      refreshUpdateStatus();
+    }
+  }
+
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });
+  window.addEventListener('resize', syncTabIndicator);
+  if (location.hash) {
+    const initial = location.hash.slice(1);
+    if (['native', 'external', 'orchestrator', 'traffic', 'antigravity'].includes(initial)) {
+      switchTab(initial);
+    }
+  }
+  requestAnimationFrame(syncTabIndicator);
 
   ['mode-remote', 'mode-account'].forEach((id) => {
     $(id).addEventListener('click', async () => {
@@ -811,12 +957,45 @@
     catch (err) { showToast(err.message); }
   });
 
-  $('btn-refresh-traffic').addEventListener('click', refreshTraffic);
+  $('btn-refresh-traffic').addEventListener('click', () => {
+    refreshTraffic();
+    if (logsOpen) refreshLogs();
+  });
   $('btn-clear-traffic').addEventListener('click', async () => {
     await api('/api/traffic', { method: 'DELETE' });
     refreshTraffic();
     showToast('Traffic cleared');
   });
+
+  $('btn-toggle-logs').addEventListener('click', () => setLogsOpen(!logsOpen));
+  $('btn-close-logs').addEventListener('click', () => setLogsOpen(false));
+  $('btn-clear-logs').addEventListener('click', async () => {
+    await api('/api/logs', { method: 'DELETE' });
+    refreshLogs();
+    showToast('Console logs cleared');
+  });
+  $('btn-copy-logs').addEventListener('click', async () => {
+    const text = latestLogEntries
+      .map((e) => `${fmtTime(e.timestampMs)} [${e.source === 'antigravity' ? 'AGY' : e.level}] ${e.message}`)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`Copied ${latestLogEntries.length} log line(s)`);
+    } catch {
+      showToast('Clipboard permission denied');
+    }
+  });
+  document.querySelectorAll('.log-src-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      logSourceFilter = btn.dataset.logSrc;
+      document.querySelectorAll('.log-src-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
+      refreshLogs();
+    });
+  });
+
+  $('btn-check-update').addEventListener('click', triggerUpdateCheck);
+  $('btn-install-update').addEventListener('click', triggerUpdateInstall);
+  $('btn-banner-update').addEventListener('click', triggerUpdateInstall);
 
   $('btn-export-config').addEventListener('click', async () => {
     try {
@@ -845,6 +1024,7 @@
     if (document.visibilityState === 'visible') {
       refreshTraffic();
       if (activeTab === 'native' || activeTab === 'orchestrator') refreshNativeModels();
+      if (activeTab === 'traffic' && logsOpen) refreshLogs();
     }
-  }, 2500);
+  }, 2000);
 })();

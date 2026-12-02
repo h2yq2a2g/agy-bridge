@@ -1,4 +1,4 @@
-# agy-bridge
+# <img src="web/icon.svg" width="30" height="30" align="absmiddle" alt="agy-bridge icon" /> agy-bridge
 
 Single-binary Rust local Gemini-wire proxy bridge and embedded web control plane for **Google Antigravity Desktop**.
 

@@ -1,14 +1,19 @@
-//! CLI entrypoint for `agy-bridge`.
+//! CLI and GUI-subsystem entrypoint for `agy-bridge`.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
-use agy_bridge::antigravity::{detect_status, launch_with_proxy};
+use agy_bridge::antigravity::{detect_status, launch_with_proxy, launch_with_proxy_with_logs};
 use agy_bridge::config::ConfigStore;
-use agy_bridge::{AppState, serve, tray};
+use agy_bridge::logs::{RuntimeLog, RuntimeLogLayer};
+use agy_bridge::{AppState, serve, tray, updater};
 
 #[derive(Debug, Parser)]
 #[command(name = "agy-bridge", version, about = "Local Gemini-wire proxy bridge and web control plane for Antigravity Desktop")]
@@ -37,11 +42,41 @@ enum Commands {
     Status,
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    // Only attach when invoked with explicit CLI flags/subcommands from an existing terminal;
+    // double-clicking or starting from Windows Startup never spawns a console window.
+    let wants_console = std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "status" | "launch" | "--help" | "-h" | "--version" | "-V" | "help"
+        )
+    });
+    if wants_console {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        #[expect(
+            unsafe_code,
+            reason = "AttachConsole attaches stdio to an existing parent terminal for CLI subcommands under windows_subsystem=windows"
+        )]
+        // SAFETY: ATTACH_PARENT_PROCESS is a standard Win32 sentinel; failure is benign when no parent console exists.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with_target(false)
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
+    let runtime_logs = Arc::new(RuntimeLog::new());
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(RuntimeLogLayer::new(Arc::clone(&runtime_logs)))
         .init();
 
     let cli = Cli::parse();
@@ -72,8 +107,15 @@ async fn main() -> anyhow::Result<()> {
             no_tray,
             launch,
         } => {
-            let state = Arc::new(AppState::new(store, true)?);
             let shutdown = Arc::new(Notify::new());
+            let state = Arc::new(AppState::with_runtime(
+                store,
+                true,
+                Arc::clone(&runtime_logs),
+                Arc::clone(&shutdown),
+            )?);
+
+            updater::spawn_background_checks(Arc::clone(&state.updater), state.http.clone());
 
             if !no_tray {
                 tray::spawn_tray(Arc::clone(&state), Arc::clone(&shutdown));
@@ -94,9 +136,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let cfg = launch_state.config_snapshot();
-                    if let Err(err) = launch_with_proxy(
+                    if let Err(err) = launch_with_proxy_with_logs(
                         cfg.antigravity_resources.as_deref(),
                         &launch_state.proxy_url(),
+                        Some(Arc::clone(&launch_state.logs)),
                     ) {
                         tracing::error!(error = %err, "auto-launch failed");
                     }

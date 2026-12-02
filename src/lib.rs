@@ -5,10 +5,12 @@ pub mod api;
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod logs;
 pub mod proxy;
 pub mod routing;
 pub mod telemetry;
 pub mod tray;
+pub mod updater;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -25,7 +27,9 @@ use tokio::sync::Notify;
 
 use crate::config::{BridgeConfig, ConfigStore};
 use crate::error::Result;
+use crate::logs::RuntimeLog;
 use crate::telemetry::TrafficLog;
+use crate::updater::Updater;
 
 const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
@@ -39,8 +43,11 @@ pub struct AppState {
     sessions: RwLock<HashMap<String, Instant>>,
     bound_port: AtomicU16,
     require_auth: bool,
+    shutdown: Arc<Notify>,
     pub http: reqwest::Client,
     pub traffic: TrafficLog,
+    pub logs: Arc<RuntimeLog>,
+    pub updater: Arc<Updater>,
 }
 
 impl AppState {
@@ -49,6 +56,24 @@ impl AppState {
     /// # Errors
     /// Returns [`error::BridgeError`] if configuration loading or HTTP client init fails.
     pub fn new(store: ConfigStore, require_auth: bool) -> Result<Self> {
+        Self::with_runtime(
+            store,
+            require_auth,
+            Arc::new(RuntimeLog::new()),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// Initialize shared state with an externally shared [`RuntimeLog`] and shutdown notifier.
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError`] if configuration loading or HTTP client init fails.
+    pub fn with_runtime(
+        store: ConfigStore,
+        require_auth: bool,
+        logs: Arc<RuntimeLog>,
+        shutdown: Arc<Notify>,
+    ) -> Result<Self> {
         let cfg = store.load()?;
         let port = cfg.server.port;
         let http = reqwest::Client::builder()
@@ -65,9 +90,18 @@ impl AppState {
             sessions: RwLock::new(HashMap::new()),
             bound_port: AtomicU16::new(port),
             require_auth,
+            shutdown,
             http,
             traffic: TrafficLog::with_native_cache(native_cache),
+            logs,
+            updater: Arc::new(Updater::new()),
         })
+    }
+
+    /// Shared shutdown notifier used by tray Quit and silent auto-updates.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.shutdown)
     }
 
     /// Snapshot current in-memory configuration without holding a lock across `.await`.
@@ -182,6 +216,7 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(api::root_redirect))
+        .route("/favicon.ico", get(api::serve_favicon))
         .route("/healthz", get(api::healthz))
         .route("/auth", get(api::auth_exchange))
         .route("/ui", get(api::serve_ui))
@@ -195,6 +230,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/remotes/{id}/test", post(api::test_remote))
         .route("/api/native-models", get(api::get_native_models))
         .route("/api/traffic", get(api::get_traffic).delete(api::clear_traffic))
+        .route("/api/logs", get(api::get_logs).delete(api::clear_logs))
+        .route("/api/update", get(api::get_update_status))
+        .route("/api/update/check", post(api::check_update))
+        .route("/api/update/install", post(api::install_update))
         .route("/api/antigravity", get(api::get_antigravity))
         .route("/api/antigravity/launch", post(api::launch_antigravity))
         .route("/api/export", get(api::export_config))

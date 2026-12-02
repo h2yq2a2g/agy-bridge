@@ -1,12 +1,15 @@
 //! Antigravity Desktop installation detection, 0-patch launcher, and log diagnostics.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::error::{BridgeError, Result};
+use crate::logs::RuntimeLog;
 
 /// Detected Antigravity Desktop installation details.
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +59,18 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
+    launch_with_proxy_with_logs(explicit_resources, proxy_url, None)
+}
+
+/// Launch Antigravity Desktop silently (no console window) and stream stdout/stderr into `logs`.
+///
+/// # Errors
+/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
+pub fn launch_with_proxy_with_logs(
+    explicit_resources: Option<&str>,
+    proxy_url: &str,
+    logs: Option<Arc<RuntimeLog>>,
+) -> Result<String> {
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
             "Antigravity Desktop executable not found; set antigravityResources in config".to_owned(),
@@ -69,10 +84,47 @@ pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> R
     let mut cmd = Command::new(&exe);
     cmd.env("CLOUD_CODE_URL", proxy_url)
         .env("AICODE_ENDPOINT_URL", proxy_url)
-        .env("GOOGLE_GEMINI_BASE_URL", proxy_url);
+        .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
+        .stdin(Stdio::null());
 
-    cmd.spawn()
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if logs.is_some() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| BridgeError::Antigravity(format!("failed to launch {}: {e}", exe.display())))?;
+
+    if let Some(log_buf) = logs {
+        log_buf.push("bridge", "INFO", &format!("launched {} -> {proxy_url}", exe.display()));
+        if let Some(stdout) = child.stdout.take() {
+            let out_logs = Arc::clone(&log_buf);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(std::result::Result::ok) {
+                    out_logs.push("antigravity", "OUT", &line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let err_logs = log_buf;
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(std::result::Result::ok) {
+                    err_logs.push("antigravity", "WARN", &line);
+                }
+            });
+        }
+    }
 
     Ok(exe.display().to_string())
 }

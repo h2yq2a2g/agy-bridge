@@ -2,19 +2,19 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="description" content="Local Gemini-wire proxy bridge and control plane for Google Antigravity Desktop." />
+  <meta name="theme-color" content="#0a0a0a" />
   <title>agy-bridge — Antigravity Gemini Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/icon.svg" />
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="wrap topbar-inner">
+      <a class="skip-link" href="#main-content">Skip to content</a>
       <div class="brand">
-        <svg class="brand-mark" width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden="true">
-          <rect x="1" y="1" width="20" height="20" rx="4" stroke="#2d3646" stroke-width="1.5" fill="#12161c"/>
-          <path d="M4.5 14.5V10.5C4.5 7.8 7.4 6 11 6C14.6 6 17.5 7.8 17.5 10.5V14.5" stroke="#10b981" stroke-width="1.8" stroke-linecap="square"/>
-          <path d="M4.5 14.5H17.5" stroke="#eef2f6" stroke-width="1.5" stroke-linecap="square"/>
-        </svg>
+        <img class="brand-mark" src="/ui/icon.svg" width="28" height="28" alt="" aria-hidden="true" />
         <div class="brand-text">
           <span class="brand-name">agy-bridge</span>
           <span class="mono badge badge-neutral" id="proxy-addr">127.0.0.1:24190</span>
@@ -33,18 +33,28 @@
   </header>
 
   <nav class="subnav" aria-label="Control sections">
-    <div class="wrap subnav-inner">
-      <button type="button" class="tab is-active" data-tab="native">Native Models</button>
-      <button type="button" class="tab" data-tab="external">External Models</button>
-      <button type="button" class="tab" data-tab="orchestrator">Orchestrator &amp; Worker</button>
-      <button type="button" class="tab" data-tab="traffic">Live Traffic</button>
-      <button type="button" class="tab" data-tab="antigravity">Antigravity &amp; Config</button>
+    <div class="wrap subnav-inner" role="tablist">
+      <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="native">Native Models</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="external">External Models</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="orchestrator">Orchestrator &amp; Worker</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="traffic">Live Traffic</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="antigravity">Antigravity &amp; Config</button>
+      <span class="tab-indicator" id="tab-indicator" aria-hidden="true"></span>
     </div>
   </nav>
 
-  <main class="wrap main-content">
+  <main id="main-content" class="wrap main-content">
     <div id="auth-banner" class="notice notice-warn hidden" role="alert">
       Session not authenticated. Open the config panel from the system tray or run <code>agy-bridge</code> to get a fresh loopback sign-in link.
+    </div>
+    <div id="update-banner" class="notice notice-update hidden" role="status">
+      <div class="notice-row">
+        <span id="update-banner-text">A new version of agy-bridge is available.</span>
+        <div class="inline-actions">
+          <a id="update-banner-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer">Release Notes</a>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-update">Update &amp; Restart</button>
+        </div>
+      </div>
     </div>
 
     <!-- TAB 1: ANTIGRAVITY NATIVE MODELS -->
@@ -68,21 +78,19 @@
         </div>
       </div>
 
-      <div class="card form-card" style="margin-top:0;margin-bottom:20px">
-        <div class="inline-actions" style="justify-content:space-between;gap:16px">
-          <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled external model">
-            <input type="checkbox" id="chk-auto-map" />
-            <span><strong>Auto-Map Native &rarr; Remote (1:1 exact)</strong></span>
-          </label>
-          <label class="check-inline" title="Hide *flash-lite*, tab_*, *-sonar, gemini-2.5-flash* from the picker while keeping them active for background routing">
-            <input type="checkbox" id="chk-hide-bg" />
-            <span>Hide background models from picker</span>
-          </label>
-          <label class="check-inline" title="Hide duplicate (Remote) entries in the picker when Auto-Map already routes the native model to Remote">
-            <input type="checkbox" id="chk-hide-dups" />
-            <span>Hide native duplicates from picker</span>
-          </label>
-        </div>
+      <div class="toggle-strip">
+        <label class="check-inline" title="Automatically route any native Antigravity model 1:1 to a matching enabled external model">
+          <input type="checkbox" id="chk-auto-map" />
+          <span><strong>Auto-Map Native &rarr; Remote (1:1 exact)</strong></span>
+        </label>
+        <label class="check-inline" title="Hide *flash-lite*, tab_*, *-sonar, gemini-2.5-flash* from the picker while keeping them active for background routing">
+          <input type="checkbox" id="chk-hide-bg" />
+          <span>Hide background models from picker</span>
+        </label>
+        <label class="check-inline" title="Hide duplicate (Remote) entries in the picker when Auto-Map already routes the native model to Remote">
+          <input type="checkbox" id="chk-hide-dups" />
+          <span>Hide native duplicates from picker</span>
+        </label>
       </div>
 
       <div class="section-head">
@@ -339,9 +347,29 @@
           <p class="muted">Prompt-free request ledger showing model routing, matched rules, HTTP status, and latency.</p>
         </div>
         <div class="inline-actions">
+          <button type="button" class="btn btn-primary" id="btn-toggle-logs" aria-expanded="false" aria-controls="detailed-logs-panel">View Detailed Logs</button>
           <button type="button" class="btn btn-secondary" id="btn-refresh-traffic">Refresh</button>
           <button type="button" class="btn btn-ghost" id="btn-clear-traffic">Clear</button>
         </div>
+      </div>
+
+      <div id="detailed-logs-panel" class="card log-drawer hidden">
+        <div class="log-drawer-head">
+          <div class="inline-actions">
+            <h3>Runtime Console Logs</h3>
+            <div class="segmented" role="group" aria-label="Filter log source">
+              <button type="button" class="seg-btn log-src-btn is-remote" data-log-src="all">All</button>
+              <button type="button" class="seg-btn log-src-btn" data-log-src="antigravity">Antigravity</button>
+              <button type="button" class="seg-btn log-src-btn" data-log-src="bridge">Bridge</button>
+            </div>
+          </div>
+          <div class="inline-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-logs">Copy</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-logs">Clear Logs</button>
+            <button type="button" class="btn-icon" id="btn-close-logs" title="Hide logs" aria-label="Hide logs">&times;</button>
+          </div>
+        </div>
+        <div id="logs-output" class="log-console mono" role="log" aria-live="polite"></div>
       </div>
 
       <div class="card table-wrap">
@@ -381,6 +409,24 @@
         <div class="kv-row"><span>Executable</span><span class="mono" id="st-exe">—</span></div>
         <div class="kv-row"><span>Detected Account Route</span><span class="mono" id="st-route">—</span></div>
         <div class="kv-row"><span>Local Bridge URL</span><span class="mono" id="st-proxy">—</span></div>
+      </div>
+
+      <div class="section-head spacer-top">
+        <div>
+          <h2>Software Updates</h2>
+          <p class="muted">Checks GitHub Releases (<code>h2yq2a2g/agy-bridge</code>) and installs upgrades silently without losing configuration.</p>
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary" id="btn-check-update">Check for Updates</button>
+          <button type="button" class="btn btn-primary hidden" id="btn-install-update">Update &amp; Restart</button>
+        </div>
+      </div>
+
+      <div class="card kv-card" id="update-card">
+        <div class="kv-row"><span>Current Version</span><span class="mono" id="upd-current">—</span></div>
+        <div class="kv-row"><span>Latest Release</span><span class="mono" id="upd-latest">—</span></div>
+        <div class="kv-row"><span>Status</span><span class="mono" id="upd-state">—</span></div>
+        <div class="kv-row hidden" id="upd-notes-row"><span>Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
       </div>
 
       <form id="settings-form" class="card form-card spacer-top">

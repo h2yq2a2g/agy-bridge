@@ -33,16 +33,18 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
     let item_open = MenuItem::new("Open Config (Browser)", true, None);
     let item_launch = MenuItem::new("Launch Antigravity", true, None);
     let item_toggle = MenuItem::new("Switch Mode: Remote ↔ Account", true, None);
+    let item_update = MenuItem::new("Check for Updates", true, None);
     let item_quit = MenuItem::new("Quit agy-bridge", true, None);
 
     menu.append(&item_open)?;
     menu.append(&item_launch)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_toggle)?;
+    menu.append(&item_update)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_quit)?;
 
-    let icon = Icon::from_rgba(build_icon_rgba(), 16, 16)?;
+    let icon = Icon::from_rgba(build_icon_rgba(), 32, 32)?;
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("agy-bridge — Antigravity Gemini Bridge")
@@ -52,6 +54,7 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
     let open_id = item_open.id().clone();
     let launch_id = item_launch.id().clone();
     let toggle_id = item_toggle.id().clone();
+    let update_id = item_update.id().clone();
     let quit_id = item_quit.id().clone();
 
     let rx = MenuEvent::receiver();
@@ -80,7 +83,16 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
                 }
             }
             if let Ok(event) = rx.try_recv()
-                && handle_menu_event(&event.id, &open_id, &launch_id, &toggle_id, &quit_id, &state, &shutdown)
+                && handle_menu_event(
+                    &event.id,
+                    &open_id,
+                    &launch_id,
+                    &toggle_id,
+                    &update_id,
+                    &quit_id,
+                    &state,
+                    &shutdown,
+                )
             {
                 break;
             }
@@ -91,7 +103,16 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
     #[cfg(not(windows))]
     {
         while let Ok(event) = rx.recv() {
-            if handle_menu_event(&event.id, &open_id, &launch_id, &toggle_id, &quit_id, &state, &shutdown) {
+            if handle_menu_event(
+                &event.id,
+                &open_id,
+                &launch_id,
+                &toggle_id,
+                &update_id,
+                &quit_id,
+                &state,
+                &shutdown,
+            ) {
                 break;
             }
         }
@@ -101,11 +122,13 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
 }
 
 #[cfg(feature = "tray")]
+#[allow(clippy::too_many_arguments)]
 fn handle_menu_event(
     clicked: &tray_icon::menu::MenuId,
     open_id: &tray_icon::menu::MenuId,
     launch_id: &tray_icon::menu::MenuId,
     toggle_id: &tray_icon::menu::MenuId,
+    update_id: &tray_icon::menu::MenuId,
     quit_id: &tray_icon::menu::MenuId,
     state: &Arc<AppState>,
     shutdown: &Arc<Notify>,
@@ -115,9 +138,10 @@ fn handle_menu_event(
         let _ = open::that(url);
     } else if clicked == launch_id {
         let cfg = state.config_snapshot();
-        if let Err(err) = crate::antigravity::launch_with_proxy(
+        if let Err(err) = crate::antigravity::launch_with_proxy_with_logs(
             cfg.antigravity_resources.as_deref(),
             &state.proxy_url(),
+            Some(Arc::clone(&state.logs)),
         ) {
             tracing::error!(error = %err, "tray launch failed");
         }
@@ -128,6 +152,9 @@ fn handle_menu_event(
             crate::config::MasterMode::Account => crate::config::MasterMode::Remote,
         };
         let _ = state.update_config(cfg);
+    } else if clicked == update_id {
+        let url = format!("{}#antigravity", state.issue_auth_url());
+        let _ = open::that(url);
     } else if clicked == quit_id {
         shutdown.notify_waiters();
         return true;
@@ -135,30 +162,8 @@ fn handle_menu_event(
     false
 }
 
-/// Generate a crisp 16x16 emerald-on-obsidian bridge glyph RGBA icon without external assets.
+/// Embedded 32x32 monochrome Antigravity Bridge RGBA icon matching `web/icon.svg`.
 #[cfg(feature = "tray")]
 fn build_icon_rgba() -> Vec<u8> {
-    let mut rgba = vec![0u8; 16 * 16 * 4];
-    for y in 0..16usize {
-        for x in 0..16usize {
-            let idx = (y * 16 + x) * 4;
-            let border = x == 0 || y == 0 || x == 15 || y == 15;
-            let arch = (y == 6 && (3..=12).contains(&x))
-                || (y == 7 && (2..=13).contains(&x))
-                || ((x == 4 || x == 11) && (7..=12).contains(&y))
-                || (y == 11 && (3..=12).contains(&x));
-            let (r, g, b, a) = if arch {
-                (16, 185, 129, 255) // emerald-500
-            } else if border {
-                (45, 52, 64, 255)
-            } else {
-                (15, 19, 25, 255) // obsidian
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-        }
-    }
-    rgba
+    include_bytes!("../assets/tray-32.rgba").to_vec()
 }
