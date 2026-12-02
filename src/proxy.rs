@@ -251,11 +251,25 @@ async fn handle_experiments_mutate(
         return build_passthrough_response(status, &resp_headers, raw, true);
     }
 
-    let out = if let Ok(mut doc) = serde_json::from_slice::<Value>(&raw)
-        && merge_orchestrator_roles(&mut doc, &cfg)
-    {
-        info!(path = %path_and_query, "injected orchestrator/executor roles into experiments");
-        serde_json::to_vec(&doc).unwrap_or(raw)
+    let out = if let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) {
+        if default_upstreams.len() == 1 {
+            if let Some(obj) = doc.as_object_mut()
+                && !obj.contains_key("experimentConfig")
+                && !obj.contains_key("experiment_config")
+            {
+                obj.insert("experimentConfig".to_owned(), json!({}));
+            }
+        } else if let Some(obj) = doc.as_object_mut()
+            && !obj.contains_key("flags")
+        {
+            obj.insert("flags".to_owned(), json!([]));
+        }
+        if merge_orchestrator_roles(&mut doc, &cfg) {
+            info!(path = %path_and_query, "injected orchestrator/executor roles into experiments");
+            serde_json::to_vec(&doc).unwrap_or(raw)
+        } else {
+            raw
+        }
     } else {
         raw
     };

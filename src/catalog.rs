@@ -818,7 +818,7 @@ pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
     };
 
     if let Some(flags) = root.get_mut("flags").and_then(Value::as_array_mut) {
-        return patch_flags_array(flags, &orch, &exec, false);
+        return patch_flags_array(flags, cfg, &orch, &exec, false);
     }
 
     for (cfg_key, flags_key, is_snake) in [
@@ -831,14 +831,20 @@ pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
                 .or_insert_with(|| Value::Array(Vec::new()))
                 .as_array_mut()
         {
-            return patch_flags_array(flags, &orch, &exec, is_snake);
+            return patch_flags_array(flags, cfg, &orch, &exec, is_snake);
         }
     }
 
     false
 }
 
-fn patch_flags_array(flags: &mut Vec<Value>, orch: &[String], exec: &[String], default_snake: bool) -> bool {
+fn patch_flags_array(
+    flags: &mut Vec<Value>,
+    cfg: &BridgeConfig,
+    orch: &[String],
+    exec: &[String],
+    default_snake: bool,
+) -> bool {
     let mut changed = false;
     let mut found_selection = false;
     let mut found_roles = false;
@@ -890,8 +896,10 @@ fn patch_flags_array(flags: &mut Vec<Value>, orch: &[String], exec: &[String], d
                 if !role_map.contains_key("executors") {
                     role_map.insert("executors".to_owned(), json!([]));
                 }
-                let changed_orch = append_unique_strings(role_map.get_mut("orchestrators"), orch);
-                let changed_exec = append_unique_strings(role_map.get_mut("executors"), exec);
+                let changed_orch = append_unique_strings(role_map.get_mut("orchestrators"), orch)
+                    | expand_role_list_with_remotes(role_map.get_mut("orchestrators"), cfg, true);
+                let changed_exec = append_unique_strings(role_map.get_mut("executors"), exec)
+                    | expand_role_list_with_remotes(role_map.get_mut("executors"), cfg, false);
                 if (changed_orch || changed_exec)
                     && let Ok(serialized) = serde_json::to_string(&decoded)
                 {
@@ -918,7 +926,9 @@ fn patch_flags_array(flags: &mut Vec<Value>, orch: &[String], exec: &[String], d
         });
         if let Some(role_map) = decoded.as_object_mut() {
             append_unique_strings(role_map.get_mut("orchestrators"), orch);
+            expand_role_list_with_remotes(role_map.get_mut("orchestrators"), cfg, true);
             append_unique_strings(role_map.get_mut("executors"), exec);
+            expand_role_list_with_remotes(role_map.get_mut("executors"), cfg, false);
         }
         if let Ok(serialized) = serde_json::to_string(&decoded) {
             flags.push(json!({
@@ -929,6 +939,91 @@ fn patch_flags_array(flags: &mut Vec<Value>, orch: &[String], exec: &[String], d
         }
     }
 
+    changed
+}
+
+fn expand_role_list_with_remotes(
+    target: Option<&mut Value>,
+    cfg: &BridgeConfig,
+    is_orchestrator: bool,
+) -> bool {
+    let Some(arr) = target.and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let existing_lower: HashSet<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let enabled_remotes: HashSet<&str> = cfg
+        .remotes
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+
+    let mut additions = Vec::new();
+    let mut non_agent_picker_slugs = Vec::new();
+    let mut matched_remote_count = 0usize;
+
+    for model in &cfg.models {
+        if !model.enabled
+            || !model.show_in_picker
+            || !enabled_remotes.contains(model.remote_id.as_str())
+        {
+            continue;
+        }
+        let native = model.upstream_model.trim().trim_start_matches("models/");
+        if native.is_empty()
+            || is_disabled_model_id(native)
+            || is_disabled_model_id(&model.id)
+            || is_native_orchestrator_id(native)
+            || is_native_worker_id(native)
+            || is_background_model(native)
+        {
+            continue;
+        }
+        let slug = catalog_slug(model);
+        let slug_base = parse_slug_effort(&slug).map_or(slug.as_str(), |(b, _)| b).to_owned();
+        if !non_agent_picker_slugs.contains(&slug_base) {
+            non_agent_picker_slugs.push(slug_base.clone());
+        }
+
+        let native_lower = native.to_ascii_lowercase();
+        let native_base = parse_slug_effort(&native_lower)
+            .map_or(native_lower.as_str(), |(b, _)| b)
+            .to_owned();
+        if existing_lower.contains(&native_lower) || existing_lower.contains(&native_base) {
+            matched_remote_count += 1;
+            additions.push(slug);
+            additions.push(slug_base);
+        }
+    }
+
+    // Ensure Antigravity UI ZW() always sees at least one selectable non-WW planner/executor model
+    // when upstream removed defaults (e.g. rule targets a gemini-pro-orchestrator* variant).
+    if matched_remote_count == 0 {
+        let has_non_ww_role = existing_lower.iter().any(|id| !is_native_orchestrator_id(id));
+        if is_orchestrator || !has_non_ww_role {
+            additions.extend(non_agent_picker_slugs.into_iter().take(4));
+            if is_orchestrator && !existing_lower.contains("gemini-4-hydrogen") {
+                additions.push("gemini-4-hydrogen".to_owned());
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut changed = false;
+    for item in additions {
+        if !item.is_empty() && seen.insert(item.clone()) {
+            arr.push(Value::String(item));
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -1224,7 +1319,85 @@ mod tests {
             .and_then(|f| f["stringValue"].as_str())
             .expect("roles flag");
         let roles: Value = serde_json::from_str(roles_raw).expect("json");
-        assert!(roles["executors"].as_array().expect("exec").contains(&json!("custom-cpa-claude-opus-5-5-low")));
+        let exec_roles = roles["executors"].as_array().expect("exec");
+        assert!(exec_roles.contains(&json!("custom-cpa-claude-opus-5-5-low")));
+        assert!(exec_roles.contains(&json!("gemini-4-hydrogen")));
+    }
+
+    #[test]
+    fn expands_upstream_orchestrator_roles_to_custom_remote_slugs_without_native_roles() {
+        use crate::config::InterceptRule;
+
+        let mut cfg = sample_cfg();
+        for m in &mut cfg.models {
+            m.native_roles.clear();
+        }
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-4-neon-high".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-4-neon-high".to_owned(),
+            display_name: "Gemini 4 Neon (High)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-pro-orchestrator-neon".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-pro-orchestrator-neon".to_owned(),
+            display_name: "Orchestrator (Neon)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules.push(InterceptRule {
+            id: "orch".to_owned(),
+            label: "Native: gemini-pro-orchestrator".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-pro-orchestrator".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/gemini-pro-orchestrator-neon".to_owned()),
+        });
+
+        let mut aicode = json!({
+            "experimentConfig": {
+                "experimentFlags": [{
+                    "name": "orchestrator-model-roles",
+                    "stringValue": "{\"orchestrators\":[\"gemini-4-neon\",\"claude-opus-5-5\"],\"executors\":[\"gemini-4-hydrogen\",\"gemini-4-neon\"]}"
+                }]
+            }
+        });
+        assert!(merge_orchestrator_roles(&mut aicode, &cfg));
+        let flags = aicode["experimentConfig"]["experimentFlags"].as_array().expect("arr");
+        assert_eq!(
+            flags
+                .iter()
+                .find(|f| f["name"] == "enable-orchestrator-model-selection")
+                .and_then(|f| f["boolValue"].as_bool()),
+            Some(true)
+        );
+        let raw = flags
+            .iter()
+            .find(|f| f["name"] == "orchestrator-model-roles")
+            .and_then(|f| f["stringValue"].as_str())
+            .expect("roles");
+        let roles: Value = serde_json::from_str(raw).expect("json");
+        let orch = roles["orchestrators"].as_array().expect("orch");
+        assert!(orch.contains(&json!("custom-cpa-gemini-4-neon")));
+        assert!(orch.contains(&json!("custom-cpa-claude-opus-5-5")));
     }
 
     #[test]
