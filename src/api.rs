@@ -1,5 +1,6 @@
 //! Embedded Web UI serving and local control-plane JSON API (`/api/*`).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,14 @@ pub struct RuleTargetPayload {
 pub struct DiscoveredModel {
     pub id: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_thinking: Option<bool>,
 }
 
 /// Lightweight health check endpoint (`GET /healthz`).
@@ -220,18 +229,60 @@ pub async fn fetch_remote_models(
     }
 }
 
-fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered: &[DiscoveredModel]) -> usize {
-    let mut existing: std::collections::HashSet<String> = next
-        .models
-        .iter()
-        .filter(|m| m.remote_id == remote_id)
-        .map(|m| m.upstream_model.trim().trim_start_matches("models/").to_ascii_lowercase())
-        .collect();
+fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered: &[DiscoveredModel]) -> (usize, usize) {
+    let mut existing_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, m) in next.models.iter().enumerate() {
+        if m.remote_id == remote_id {
+            let norm = m
+                .upstream_model
+                .trim()
+                .trim_start_matches("models/")
+                .to_ascii_lowercase();
+            existing_indices.entry(norm).or_default().push(idx);
+        }
+    }
 
+    let mut seen_in_batch = HashSet::new();
     let mut added = 0usize;
+    let mut updated = 0usize;
     for item in discovered {
         let clean_id = item.id.trim().trim_start_matches("models/");
-        if clean_id.is_empty() || !existing.insert(clean_id.to_ascii_lowercase()) {
+        let norm = clean_id.to_ascii_lowercase();
+        if clean_id.is_empty() || !seen_in_batch.insert(norm.clone()) {
+            continue;
+        }
+        if let Some(indices) = existing_indices.get(&norm) {
+            for &idx in indices {
+                let m = &mut next.models[idx];
+                let mut changed = false;
+                if let Some(cw) = item.context_window
+                    && m.context_window != cw
+                {
+                    m.context_window = cw;
+                    changed = true;
+                }
+                if let Some(max_out) = item.max_output_tokens
+                    && m.max_output_tokens != max_out
+                {
+                    m.max_output_tokens = max_out;
+                    changed = true;
+                }
+                if let Some(imgs) = item.supports_images
+                    && m.supports_images != imgs
+                {
+                    m.supports_images = imgs;
+                    changed = true;
+                }
+                if let Some(think) = item.supports_thinking
+                    && m.supports_thinking != think
+                {
+                    m.supports_thinking = think;
+                    changed = true;
+                }
+                if changed {
+                    updated += 1;
+                }
+            }
             continue;
         }
         next.models.push(CustomModelConfig {
@@ -244,18 +295,23 @@ fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered:
             effort_group: None,
             native_roles: Vec::new(),
             fallback_models: Vec::new(),
-            context_window: 200_000,
-            max_output_tokens: 65_536,
-            supports_images: true,
-            supports_thinking: true,
+            context_window: item.context_window.unwrap_or(200_000),
+            max_output_tokens: item.max_output_tokens.unwrap_or(65_536),
+            supports_images: item.supports_images.unwrap_or(true),
+            supports_thinking: item.supports_thinking.unwrap_or(true),
         });
         added += 1;
     }
-    added
+    (added, updated)
 }
 
-/// Fetch and merge models from all enabled remotes without overwriting existing model settings.
-pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
+/// Fetch and merge models from all enabled remotes using a custom request timeout,
+/// updating metadata on saved models without overwriting user settings.
+pub async fn sync_all_enabled_remotes_with_timeout(
+    state: &AppState,
+    reason: &str,
+    timeout: Duration,
+) -> (usize, usize) {
     let remotes: Vec<RemoteConfig> = state
         .config_snapshot()
         .remotes
@@ -263,12 +319,12 @@ pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
         .filter(|r| r.enabled && !r.base_url.trim().is_empty())
         .collect();
     if remotes.is_empty() {
-        return 0;
+        return (0, 0);
     }
 
     let mut batches = Vec::with_capacity(remotes.len());
     for remote in remotes {
-        match query_remote_models(&state.http, &remote).await {
+        match query_remote_models_with_timeout(&state.http, &remote, timeout).await {
             Ok(discovered) => batches.push((remote.id, discovered)),
             Err(err) => {
                 tracing::debug!(remote = %remote.id, reason, error = %err, "auto-sync remote failed");
@@ -276,22 +332,34 @@ pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
         }
     }
     if batches.is_empty() {
-        return 0;
+        return (0, 0);
     }
 
     let mut next = state.config_snapshot();
     let mut added = 0usize;
+    let mut updated = 0usize;
     for (remote_id, discovered) in &batches {
-        added += merge_discovered_models(&mut next, remote_id, discovered);
+        let (a, u) = merge_discovered_models(&mut next, remote_id, discovered);
+        added += a;
+        updated += u;
     }
 
-    if added > 0 && state.update_config(next).is_ok() {
-        tracing::info!(reason, added, "auto-synced remote models");
-        state
-            .logs
-            .push("bridge", "INFO", &format!("auto-sync ({reason}) added {added} remote model(s)"));
+    if (added > 0 || updated > 0) && state.update_config(next).is_ok() {
+        tracing::info!(reason, added, updated, "auto-synced remote models");
+        state.logs.push(
+            "bridge",
+            "INFO",
+            &format!("auto-sync ({reason}) added {added}, updated {updated} remote model(s)"),
+        );
     }
-    added
+    (added, updated)
+}
+
+/// Fetch and merge models from all enabled remotes without overwriting existing model settings.
+pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
+    sync_all_enabled_remotes_with_timeout(state, reason, Duration::from_secs(15))
+        .await
+        .0
 }
 
 /// `POST /api/remotes/{id}/sync` — fetch all remote models and merge them directly into config,
@@ -315,7 +383,7 @@ pub async fn sync_remote_models(
     };
 
     let mut next = state.config_snapshot();
-    let added = merge_discovered_models(&mut next, &remote_id, &discovered);
+    let (added, updated) = merge_discovered_models(&mut next, &remote_id, &discovered);
 
     if let Err(err) = state.update_config(next) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
@@ -324,6 +392,7 @@ pub async fn sync_remote_models(
     Json(json!({
         "config": saved.redacted(),
         "added": added,
+        "updated": updated,
         "total": discovered.len()
     }))
     .into_response()
@@ -498,7 +567,10 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
         &state.proxy_url(),
         Some(Arc::clone(&state.logs)),
     ) {
-        Ok(exe) => Json(json!({ "ok": true, "executable": exe })).into_response(),
+        Ok(exe) => {
+            state.reset_auto_sync_cooldown();
+            Json(json!({ "ok": true, "executable": exe })).into_response()
+        }
         Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
@@ -515,6 +587,14 @@ async fn query_remote_models(
     client: &reqwest::Client,
     remote: &RemoteConfig,
 ) -> std::result::Result<Vec<DiscoveredModel>, String> {
+    query_remote_models_with_timeout(client, remote, Duration::from_secs(15)).await
+}
+
+async fn query_remote_models_with_timeout(
+    client: &reqwest::Client,
+    remote: &RemoteConfig,
+    timeout: Duration,
+) -> std::result::Result<Vec<DiscoveredModel>, String> {
     let base = remote.base_url.trim().trim_end_matches('/');
     let list_url = if base.ends_with("/models") {
         base.to_owned()
@@ -524,7 +604,7 @@ async fn query_remote_models(
         format!("{base}/v1beta/models")
     };
 
-    let mut req = client.get(&list_url).timeout(Duration::from_secs(15));
+    let mut req = client.get(&list_url).timeout(timeout);
     if !remote.api_key.trim().is_empty() {
         match remote.auth_style {
             AuthStyle::GoogApiKey => req = req.header("x-goog-api-key", remote.api_key.trim()),
@@ -565,7 +645,33 @@ async fn query_remote_models(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_owned();
-                out.push(DiscoveredModel { id, display_name });
+                let context_window = item
+                    .get("inputTokenLimit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                let max_output_tokens = item
+                    .get("outputTokenLimit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                let supports_images = item
+                    .get("supportedInputModalities")
+                    .and_then(Value::as_array)
+                    .map(|mods| {
+                        mods.iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| s.eq_ignore_ascii_case("image"))
+                    });
+                let supports_thinking = item.get("thinking").and_then(Value::as_bool);
+                out.push(DiscoveredModel {
+                    id,
+                    display_name,
+                    context_window,
+                    max_output_tokens,
+                    supports_images,
+                    supports_thinking,
+                });
             }
         }
     } else if let Some(arr) = body.get("data").and_then(Value::as_array) {
@@ -574,6 +680,10 @@ async fn query_remote_models(
                 out.push(DiscoveredModel {
                     id: id.to_owned(),
                     display_name: id.to_owned(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    supports_images: None,
+                    supports_thinking: None,
                 });
             }
         }

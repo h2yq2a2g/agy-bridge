@@ -163,9 +163,17 @@ async fn handle_cloud_code_catalog(
     body: Bytes,
     started: Instant,
 ) -> Response<Body> {
-    let cfg = state.config_snapshot();
     let upstreams = state.cloud_code_upstreams();
-    let resp = match send_upstream(&state.http, &upstreams, method, path_and_query, headers, &body, false).await {
+    let (upstream_res, _) = tokio::join!(
+        send_upstream(&state.http, &upstreams, method, path_and_query, headers, &body, false),
+        state.sync_remotes_if_stale(
+            "antigravity-catalog",
+            crate::CATALOG_SYNC_COOLDOWN,
+            Duration::from_secs(4),
+        ),
+    );
+    let cfg = state.config_snapshot();
+    let resp = match upstream_res {
         Ok((resp, origin)) => {
             if resp.status().is_success() {
                 state.set_preferred_cloud_code(origin);
@@ -197,13 +205,6 @@ async fn handle_cloud_code_catalog(
     };
     let native_entries = extract_native_catalog_models(&doc);
     state.traffic.record_native_catalog(&native_entries);
-    if cfg.auto_map_native
-        && native_entries
-            .iter()
-            .any(|(id, _, _)| !has_synced_model_for_native(&cfg, id))
-    {
-        state.trigger_auto_sync("catalog-discovery");
-    }
     merge_catalog(&mut doc, &cfg);
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);

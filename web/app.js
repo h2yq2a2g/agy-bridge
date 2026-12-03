@@ -1043,7 +1043,8 @@
     config = res.config;
     renderAll();
     await refreshNativeModels(true);
-    showToast(`Synced ${res.total} model(s) (+${res.added})`);
+    const updatedPart = res.updated ? `, ~${res.updated}` : '';
+    showToast(`Synced ${res.total} model(s) (+${res.added}${updatedPart})`);
   }
 
   function renderRemotes() {

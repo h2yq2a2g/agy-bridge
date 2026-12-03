@@ -34,6 +34,15 @@ use crate::updater::Updater;
 const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
+pub const CATALOG_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct InFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
 pub struct AppState {
@@ -175,14 +184,53 @@ impl AppState {
         }
     }
 
-    /// Spawn a background sync of enabled remotes, debounced by cooldown and an in-flight guard.
-    pub fn trigger_auto_sync(self: &Arc<Self>, reason: &'static str) {
-        let cfg = self.config_snapshot();
-        if !cfg
+    /// Clear the auto-sync cooldown so the next catalog request refreshes remote models immediately.
+    pub fn reset_auto_sync_cooldown(&self) {
+        if let Ok(mut guard) = self.auto_sync_last.write() {
+            *guard = None;
+        }
+    }
+
+    fn has_enabled_remote(&self) -> bool {
+        self.config_snapshot()
             .remotes
             .iter()
             .any(|r| r.enabled && !r.base_url.trim().is_empty())
+    }
+
+    /// Synchronously refresh enabled remotes once when stale beyond `cooldown` using a bounded `timeout`.
+    pub async fn sync_remotes_if_stale(
+        &self,
+        reason: &'static str,
+        cooldown: Duration,
+        timeout: Duration,
+    ) -> bool {
+        if !self.has_enabled_remote() {
+            return false;
+        }
+        if let Ok(guard) = self.auto_sync_last.read()
+            && guard.is_some_and(|t| t.elapsed() < cooldown)
         {
+            return false;
+        }
+        if self
+            .auto_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _guard = InFlightGuard(&self.auto_sync_in_flight);
+        if let Ok(mut guard) = self.auto_sync_last.write() {
+            *guard = Some(Instant::now());
+        }
+        let _ = crate::api::sync_all_enabled_remotes_with_timeout(self, reason, timeout).await;
+        true
+    }
+
+    /// Spawn a background sync of enabled remotes, debounced by cooldown and an in-flight guard.
+    pub fn trigger_auto_sync(self: &Arc<Self>, reason: &'static str) {
+        if !self.has_enabled_remote() {
             return;
         }
         if let Ok(guard) = self.auto_sync_last.read()
@@ -202,8 +250,8 @@ impl AppState {
         }
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            let _guard = InFlightGuard(&state.auto_sync_in_flight);
             let _ = crate::api::sync_all_enabled_remotes(&state, reason).await;
-            state.auto_sync_in_flight.store(false, Ordering::Release);
         });
     }
 
@@ -620,8 +668,20 @@ mod integration_tests {
             get(|| async move {
                 axum::Json(json!({
                     "models": [
-                        { "name": "models/gemini-4-hydrogen-low", "displayName": "Overwrite Attempt" },
-                        { "name": "models/tab_flash_lite_preview", "displayName": "Tab Flash Lite" }
+                        {
+                            "name": "models/gemini-4-hydrogen-low",
+                            "displayName": "Overwrite Attempt",
+                            "inputTokenLimit": 1_048_576,
+                            "outputTokenLimit": 262_144,
+                            "supportedInputModalities": ["text", "image"]
+                        },
+                        {
+                            "name": "models/tab_flash_lite_preview",
+                            "displayName": "Tab Flash Lite",
+                            "inputTokenLimit": 16_384,
+                            "outputTokenLimit": 4_096,
+                            "supportedInputModalities": ["text"]
+                        }
                     ]
                 }))
             }),
@@ -674,6 +734,9 @@ mod integration_tests {
             .expect("existing model");
         assert!(!existing.show_in_picker);
         assert_eq!(existing.display_name, "Custom Label");
+        assert_eq!(existing.context_window, 1_048_576);
+        assert_eq!(existing.max_output_tokens, 262_144);
+        assert!(existing.supports_images);
 
         let new_model = updated
             .models
@@ -681,6 +744,10 @@ mod integration_tests {
             .find(|m| m.upstream_model == "tab_flash_lite_preview")
             .expect("new model");
         assert!(new_model.enabled);
+        assert_eq!(new_model.context_window, 16_384);
+        assert_eq!(new_model.max_output_tokens, 4_096);
+        assert!(!new_model.supports_images);
+        assert!(new_model.supports_thinking);
     }
 
     #[tokio::test]

@@ -341,11 +341,53 @@ pub fn extract_native_catalog_models(doc: &Value) -> Vec<(String, String, bool)>
     out
 }
 
+fn is_valid_thinking_level(val: &Value) -> bool {
+    if let Some(n) = val.as_u64() {
+        return n > 0;
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("UNSPECIFIED")
+            && !trimmed.eq_ignore_ascii_case("THINKING_LEVEL_UNSPECIFIED");
+    }
+    false
+}
+
+fn learn_google_thinking_levels(models_obj: &Map<String, Value>) -> HashMap<&'static str, Value> {
+    let mut learned: HashMap<&'static str, Value> = HashMap::new();
+    for pass_disabled in [false, true] {
+        for (key, entry) in models_obj {
+            if is_entry_disabled(entry) != pass_disabled {
+                continue;
+            }
+            let clean_key = key.trim().trim_start_matches("models/");
+            if clean_key.to_ascii_lowercase().starts_with("custom-") {
+                continue;
+            }
+            let Some((_, meta)) = parse_slug_effort(clean_key) else {
+                continue;
+            };
+            let Some(level) = entry.get("thinkingLevel").filter(|v| is_valid_thinking_level(v)) else {
+                continue;
+            };
+            learned.entry(meta.suffix).or_insert_with(|| level.clone());
+        }
+    }
+    learned
+}
+
 /// Inject enabled picker models and optional `groupedModels` submenus into `/v1internal:fetchAvailableModels`.
 pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
     let Some(root) = doc.as_object_mut() else {
         return;
     };
+
+    let learned_thinking_levels = root
+        .get("models")
+        .and_then(Value::as_object)
+        .map(learn_google_thinking_levels)
+        .unwrap_or_default();
 
     strip_disabled_catalog_entries(root);
 
@@ -492,7 +534,11 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         if let Some((_, meta)) = &parsed
             && let Some(obj) = entry.as_object_mut()
         {
-            obj.insert("thinkingLevel".to_owned(), json!(meta.thinking_level));
+            let level = learned_thinking_levels
+                .get(meta.suffix)
+                .cloned()
+                .unwrap_or_else(|| json!(meta.thinking_level));
+            obj.insert("thinkingLevel".to_owned(), level);
             obj.insert("supportsThinking".to_owned(), Value::Bool(true));
             obj.insert("supportsThoughtCirculation".to_owned(), Value::Bool(true));
         }
@@ -1476,5 +1522,42 @@ mod tests {
             .as_array()
             .expect("modelIds");
         assert_eq!(sort_ids, &vec![json!("gemini-4-hydrogen-xhigh")]);
+    }
+
+    #[test]
+    fn learns_thinking_levels_from_google_catalog_with_fallback() {
+        let mut upstream = json!({
+            "models": {
+                "gemini-4-hydrogen-xhigh": { "model": "MODEL_PLACEHOLDER_M1", "thinkingLevel": 9 },
+                "gemini-4-hydrogen-high": { "model": "MODEL_PLACEHOLDER_M2", "thinkingLevel": "HIGH" },
+                "gemini-4-hydrogen-max": { "model": "MODEL_PLACEHOLDER_M3", "thinkingLevel": 11, "disabled": true }
+            }
+        });
+        let mut cfg = sample_cfg();
+        cfg.models = ["minimal", "high", "xhigh", "max"]
+            .into_iter()
+            .map(|suffix| CustomModelConfig {
+                id: format!("cpa/gemini-4-neon-{suffix}"),
+                remote_id: "cpa".to_owned(),
+                upstream_model: format!("gemini-4-neon-{suffix}"),
+                display_name: format!("Gemini 4 Neon ({suffix})"),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            })
+            .collect();
+
+        merge_catalog(&mut upstream, &cfg);
+
+        assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-xhigh"]["thinkingLevel"], json!(9));
+        assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-high"]["thinkingLevel"], json!("HIGH"));
+        assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-max"]["thinkingLevel"], json!(11));
+        assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-minimal"]["thinkingLevel"], json!(4));
     }
 }
