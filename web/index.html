@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="description" content="Local bridge and control panel for Google Antigravity Desktop." />
-  <meta name="theme-color" content="#0a0a0a" />
+  <meta name="theme-color" content="#121316" />
   <title>agy-bridge — Antigravity Control Panel</title>
   <link rel="icon" type="image/svg+xml" href="/ui/icon.svg" />
   <link rel="stylesheet" href="/ui/styles.css" />
@@ -63,6 +63,13 @@
 
     <!-- TAB 1: ROUTING -->
     <section class="panel" id="tab-routing">
+      <div id="master-account-banner" class="notice notice-warn hidden" role="status">
+        <div class="notice-row">
+          <span data-i18n="banner.masterAccount">Master mode is set to Account — all per-model Remote rules below are paused.</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-switch-remote" data-i18n="action.switchRemote">Switch to Remote</button>
+        </div>
+      </div>
+
       <!-- Guided 3-step onboarding (auto-hides once ready) -->
       <div id="setup-guide" class="setup-strip hidden">
         <div class="setup-head">
@@ -138,12 +145,37 @@
         </div>
       </div>
 
+      <div id="routing-quickbar" class="toolbar-strip">
+        <div class="inline-actions">
+          <div class="quick-rule">
+            <span data-i18n="routing.webSearch">Web Search</span>
+            <div class="segmented" role="group" aria-label="Web Search route">
+              <button type="button" class="seg-btn seg-btn-xs" id="qr-search-acc" data-i18n="mode.account">Account</button>
+              <button type="button" class="seg-btn seg-btn-xs" id="qr-search-rem" data-i18n="mode.remote">Remote</button>
+            </div>
+            <select id="qr-search-model" class="qr-model hidden" aria-label="Web Search target model"></select>
+          </div>
+          <div class="quick-rule">
+            <span data-i18n="routing.bgFlash">Background (*flash*)</span>
+            <div class="segmented" role="group" aria-label="Background Flash route">
+              <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-acc" data-i18n="mode.account">Account</button>
+              <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-rem" data-i18n="mode.remote">Remote</button>
+            </div>
+            <select id="qr-bg-model" class="qr-model hidden" aria-label="Background Flash target model"></select>
+          </div>
+        </div>
+        <div class="inline-actions">
+          <span class="toolbar-label" data-i18n="routing.batch">Set visible:</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-batch-remote" data-i18n="routing.allRemote">All Remote</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-batch-account" data-i18n="routing.allAccount">All Account</button>
+        </div>
+      </div>
+
       <div class="card table-wrap">
         <table class="data-table">
           <thead>
             <tr>
               <th data-i18n="col.model">Model</th>
-              <th data-i18n="col.activeRoute">Current Route</th>
               <th style="width:176px" data-i18n="col.routeVia">Use</th>
               <th style="width:270px" data-i18n="col.remoteModel">Remote Model</th>
             </tr>
@@ -255,10 +287,6 @@
       <form id="new-remote-form" class="card form-card hidden">
         <div class="form-grid">
           <label class="field">
-            <span data-i18n="prov.f.id">Short ID</span>
-            <input type="text" id="rem-id" class="mono" placeholder="local-proxy" required />
-          </label>
-          <label class="field">
             <span data-i18n="prov.f.name">Display Name</span>
             <input type="text" id="rem-name" placeholder="CLIProxyAPI" required />
           </label>
@@ -302,13 +330,21 @@
         </div>
       </div>
 
-      <div id="ext-advanced-bar" class="toggle-strip hidden">
+      <div id="ext-quick-bar" class="toolbar-strip">
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all" data-i18n="ext.enableAll">Enable All Visible</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all" data-i18n="ext.disableAll">Disable All Visible</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-roles" data-i18n="ext.clearRoles">Clear All Roles</button>
+          <div class="segmented" role="group" aria-label="Filter model status">
+            <button type="button" class="seg-btn ext-state-btn is-remote" data-state="all" data-i18n="ext.filterAll">All</button>
+            <button type="button" class="seg-btn ext-state-btn" data-state="enabled" data-i18n="ext.filterEnabled">Enabled</button>
+            <button type="button" class="seg-btn ext-state-btn" data-state="roles" data-i18n="ext.filterRoles">Agent Roles</button>
+          </div>
+          <select id="ext-provider-filter" class="qr-model hidden" aria-label="Filter by provider"></select>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model Manually</button>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all" data-i18n="ext.enableAll">Enable Visible</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all" data-i18n="ext.disableAll">Disable Visible</button>
+          <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-roles" data-i18n="ext.clearRoles">Clear All Roles</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model</button>
+        </div>
       </div>
 
       <form id="new-model-form" class="card form-card hidden" style="margin-bottom:16px">
@@ -342,8 +378,8 @@
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th data-i18n="col.model">Model</th>
-              <th style="width:110px" data-i18n="col.inMenu">In Menu</th>
               <th style="width:220px" data-i18n="col.agentRoles">Agent Roles</th>
+              <th class="col-adv hidden" style="width:110px" data-i18n="col.inMenu">In Menu</th>
               <th class="col-adv hidden" style="width:220px" data-i18n="col.fallback">Backup Model</th>
               <th class="col-adv hidden" style="width:48px"></th>
             </tr>
