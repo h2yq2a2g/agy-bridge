@@ -29,13 +29,15 @@ pub struct EffortMeta {
     pub order: u8,
 }
 
+// Matches google.cloud.aiplatform.master.GenerationConfig.ThinkingConfig.ThinkingLevel used by v1internal:
+// 1=LOW, 2=MEDIUM, 3=HIGH, 4=MINIMAL, 5=EXTRA_HIGH, 6=MAX, 7=XHIGH.
 const EFFORT_LEVELS: &[(&str, EffortMeta)] = &[
     (
         "minimal",
         EffortMeta {
             suffix: "minimal",
             display_name: "Minimal",
-            thinking_level: 1,
+            thinking_level: 4,
             order: 0,
         },
     ),
@@ -71,7 +73,7 @@ const EFFORT_LEVELS: &[(&str, EffortMeta)] = &[
         EffortMeta {
             suffix: "xhigh",
             display_name: "Extra High",
-            thinking_level: 4,
+            thinking_level: 7,
             order: 4,
         },
     ),
@@ -80,7 +82,7 @@ const EFFORT_LEVELS: &[(&str, EffortMeta)] = &[
         EffortMeta {
             suffix: "max",
             display_name: "Max",
-            thinking_level: 5,
+            thinking_level: 6,
             order: 5,
         },
     ),
@@ -1148,6 +1150,48 @@ mod tests {
             upstream["models"]["custom-cpa-claude-opus-5-5-high"]["thinkingLevel"],
             3
         );
+    }
+
+    #[test]
+    fn maps_all_effort_suffixes_to_v1internal_thinking_level_enums() {
+        let mut cfg = sample_cfg();
+        cfg.hide_mapped_duplicates_in_picker = false;
+        cfg.models.clear();
+        for suffix in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            cfg.models.push(CustomModelConfig {
+                id: format!("cpa/gemini-4-neon-{suffix}"),
+                remote_id: "cpa".to_owned(),
+                upstream_model: format!("gemini-4-neon-{suffix}"),
+                display_name: "Gemini 4 Neon".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            });
+        }
+
+        let mut upstream = json!({ "models": {} });
+        merge_catalog(&mut upstream, &cfg);
+
+        for (suffix, expected) in [
+            ("minimal", 4),
+            ("low", 1),
+            ("medium", 2),
+            ("high", 3),
+            ("xhigh", 7),
+            ("max", 6),
+        ] {
+            let slug = format!("custom-cpa-gemini-4-neon-{suffix}");
+            assert_eq!(
+                upstream["models"][&slug]["thinkingLevel"], expected,
+                "unexpected thinkingLevel for {slug}"
+            );
+        }
     }
 
     #[test]
