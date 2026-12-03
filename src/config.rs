@@ -211,8 +211,8 @@ impl Default for BridgeConfig {
             rules: vec![
                 InterceptRule {
                     id: "rule-background-flash".to_owned(),
-                    label: "Background Flash / Tab models".to_owned(),
-                    enabled: true,
+                    label: "Background fallback (*flash*, tab_*)".to_owned(),
+                    enabled: false,
                     kind: RuleKind::ModelPattern,
                     pattern: "*flash*, tab_*".to_owned(),
                     target: RouteTarget::Account,
@@ -221,7 +221,7 @@ impl Default for BridgeConfig {
                 InterceptRule {
                     id: "rule-web-search".to_owned(),
                     label: "Web Search (Grounding)".to_owned(),
-                    enabled: true,
+                    enabled: false,
                     kind: RuleKind::WebSearch,
                     pattern: String::new(),
                     target: RouteTarget::Account,
@@ -302,19 +302,16 @@ impl BridgeConfig {
             if rule.id.trim().is_empty() {
                 return Err(BridgeError::InvalidConfig("rule id cannot be empty".to_owned()));
             }
-            if rule.enabled && rule.target == RouteTarget::Remote {
-                let Some(ref target_id) = rule.target_model_id else {
-                    return Err(BridgeError::InvalidConfig(format!(
-                        "rule '{}' is set to remote but has no targetModelId",
-                        rule.label
-                    )));
-                };
-                if !model_ids.contains(target_id.as_str()) {
-                    return Err(BridgeError::InvalidConfig(format!(
-                        "rule '{}' targets unknown model '{}'",
-                        rule.label, target_id
-                    )));
-                }
+            if rule.enabled
+                && rule.target == RouteTarget::Remote
+                && let Some(ref target_id) = rule.target_model_id
+                && !target_id.trim().is_empty()
+                && !model_ids.contains(target_id.as_str())
+            {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "rule '{}' targets unknown model '{}'",
+                    rule.label, target_id
+                )));
             }
         }
 

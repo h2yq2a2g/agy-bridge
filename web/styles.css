@@ -321,7 +321,7 @@ h3 {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--s-2) var(--s-4);
+  gap: var(--s-2) var(--s-3);
   padding: 9px 14px;
   margin-bottom: var(--s-3);
   background: var(--surface);
@@ -337,7 +337,7 @@ h3 {
 .quick-rule {
   display: inline-flex;
   align-items: center;
-  gap: var(--s-2);
+  gap: 6px;
   font-size: 12.5px;
   color: var(--ink-dim);
 }
@@ -351,7 +351,7 @@ select.qr-model {
   min-height: 28px;
   padding: 2px 26px 2px 8px;
   font-size: 12.5px;
-  max-width: 190px;
+  max-width: 160px;
 }
 
 /* Toggle Strip (Tab 1 quick switches) */
@@ -453,6 +453,13 @@ select.qr-model {
   background: #22252c;
   color: var(--ink);
   box-shadow: inset 0 0 0 1px #3e4452;
+}
+
+.seg-btn.is-auto {
+  background: var(--surface-alt);
+  color: var(--ink-strong);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  font-weight: 600;
 }
 
 /* Buttons — strict pair + quiet ghost, hover step + press scale */
@@ -626,37 +633,121 @@ select.qr-model {
   color: var(--tone-active-ink);
 }
 
-.role-pill {
-  appearance: none;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 5px 10px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--ink-muted);
-  cursor: pointer;
-  margin-right: 4px;
-  transition:
-    background var(--m-in) var(--ease),
-    color var(--m-in) var(--ease),
-    border-color var(--m-in) var(--ease),
-    transform var(--m-press) var(--ease);
-}
-
-.role-pill:hover {
+.rule-chip-override {
+  gap: 4px;
   border-color: var(--border-strong);
   color: var(--ink);
 }
 
-.role-pill:active { transform: scale(0.98); }
+.rule-chip-search {
+  margin-left: 6px;
+  vertical-align: middle;
+}
 
-.role-pill.is-on {
-  background: var(--tone-active-bg);
-  border-color: var(--tone-active-border);
-  color: var(--tone-active-ink);
+.chip-reset {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 2px;
+}
+
+.chip-reset:hover {
+  color: var(--ink-strong);
+  background: var(--surface-hover);
+}
+
+/* Compact Agent Role Picker Card */
+.role-card {
+  margin-top: var(--s-3);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.role-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+}
+
+.role-card-head strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--ink-strong);
+}
+
+.role-card-head .muted {
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+
+.role-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.role-row {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s-3);
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.role-row-label {
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.role-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 26px;
+}
+
+.agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 9px;
+  background: var(--tone-active-bg);
+  border: 1px solid var(--tone-active-border);
+  color: var(--tone-active-ink);
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.agent-chip-del {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-dim);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 2px;
+}
+
+.agent-chip-del:hover {
+  color: var(--ink-strong);
+  background: var(--surface-hover);
 }
 
 /* Custom Monochrome Checkboxes */
@@ -1014,9 +1105,10 @@ select.nm-model {
   padding-top: 18px;
 }
 
-.disclosure-body .toggle-strip {
+.disclosure-body .toggle-strip,
+.disclosure-body .toolbar-strip {
   background: var(--bg);
-  margin-bottom: var(--s-5);
+  margin-bottom: var(--s-4);
 }
 
 .model-sub {
@@ -1179,6 +1271,7 @@ select.nm-model {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .setup-steps { grid-template-columns: 1fr; }
   .remote-edit-drawer { grid-template-columns: 1fr; }
+  .role-row { grid-template-columns: 1fr; gap: var(--s-2); }
   .topbar-inner { height: auto; padding: 12px 0; flex-wrap: wrap; }
 }
 

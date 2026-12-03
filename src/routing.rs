@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::catalog::{allocate_placeholders, catalog_slug, is_native_orchestrator_id, is_native_worker_id};
-use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget, RuleKind};
+use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, NativeRole, RemoteConfig, RouteTarget, RuleKind};
 
 /// Resolved upstream candidate in a fallback chain.
 #[derive(Debug, Clone)]
@@ -54,30 +54,41 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
             .iter()
             .find(|r| r.enabled && r.kind == RuleKind::WebSearch)
     {
-        return apply_rule(cfg, rule);
+        return apply_rule(cfg, rule, normalized);
     }
 
-    // 4. Explicit native model pattern rules ranked by specificity: exact (3) > specific wildcard (2) > catch-all * (1).
-    let mut best_specific: Option<(u8, &crate::config::InterceptRule)> = None;
+    // 4. Bucket enabled native model pattern rules: exact (3), wildcard Account (2), wildcard Remote (2), catch-all * (1).
+    let mut exact_rule: Option<&crate::config::InterceptRule> = None;
+    let mut wildcard_account: Option<&crate::config::InterceptRule> = None;
+    let mut wildcard_remote: Option<&crate::config::InterceptRule> = None;
     let mut catch_all: Option<&crate::config::InterceptRule> = None;
     for rule in &cfg.rules {
         if !rule.enabled || rule.kind != RuleKind::ModelPattern {
             continue;
         }
-        let rank = rule_specificity(normalized, &rule.pattern);
-        if rank >= 2 && best_specific.is_none_or(|(best_rank, _)| rank > best_rank) {
-            best_specific = Some((rank, rule));
-        } else if rank == 1 && catch_all.is_none() {
-            catch_all = Some(rule);
+        match rule_specificity(normalized, &rule.pattern) {
+            3 if exact_rule.is_none() => exact_rule = Some(rule),
+            2 => match rule.target {
+                RouteTarget::Account if wildcard_account.is_none() => wildcard_account = Some(rule),
+                RouteTarget::Remote if wildcard_remote.is_none() => wildcard_remote = Some(rule),
+                _ => {}
+            },
+            1 if catch_all.is_none() => catch_all = Some(rule),
+            _ => {}
         }
     }
 
-    if let Some((_, rule)) = best_specific {
-        return apply_rule(cfg, rule);
+    if let Some(rule) = exact_rule {
+        return apply_rule(cfg, rule, normalized);
     }
 
-    // 5. Auto-Map Native -> Remote: 1:1 exact match against enabled remote models' upstream_model
-    //    (also enabled for injected native Orchestrator/Worker entries when auto_map_native is off).
+    // 5. Explicit group Account rules (e.g. `*flash*, tab_* -> Account`) win over 1:1 auto-map.
+    if let Some(rule) = wildcard_account {
+        return apply_rule(cfg, rule, normalized);
+    }
+
+    // 6. Auto-Map Native -> Remote: 1:1 exact match against enabled remote models' upstream_model
+    //    (runs before wildcard Remote fallback so models like tab_* / *flash* map 1:1 whenever remote has them).
     if (cfg.auto_map_native || is_native_orchestrator_id(normalized) || is_native_worker_id(normalized))
         && !normalized.is_empty()
         && !normalized.to_ascii_lowercase().starts_with("custom-")
@@ -92,9 +103,27 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
         }
     }
 
-    // 6. Catch-all `*` rule applies to remaining native models that had no exact auto-map match.
+    // 7. Role fallback for native Orchestrator/Worker aliases that lack an exact 1:1 remote model.
+    if cfg.auto_map_native
+        && let Some((model, rule_label)) = match_role_fallback(cfg, normalized)
+    {
+        let chain = build_fallback_chain(cfg, model);
+        if !chain.is_empty() {
+            return RouteDecision::Remote {
+                chain,
+                matched_rule: Some(rule_label.to_owned()),
+            };
+        }
+    }
+
+    // 8. Wildcard Remote rules act as fallback when 1:1 auto-map / role fallback found no match.
+    if let Some(rule) = wildcard_remote {
+        return apply_rule(cfg, rule, normalized);
+    }
+
+    // 9. Catch-all `*` rule applies to remaining native models.
     if let Some(rule) = catch_all {
-        return apply_rule(cfg, rule);
+        return apply_rule(cfg, rule, normalized);
     }
 
     RouteDecision::Account { matched_rule: None }
@@ -114,20 +143,57 @@ fn match_auto_map_remote<'a>(cfg: &'a BridgeConfig, normalized_native: &str) -> 
     })
 }
 
-fn apply_rule(cfg: &BridgeConfig, rule: &crate::config::InterceptRule) -> RouteDecision {
+fn match_role_fallback<'a>(
+    cfg: &'a BridgeConfig,
+    normalized_native: &str,
+) -> Option<(&'a CustomModelConfig, &'static str)> {
+    let (wanted_role, label) = if is_native_orchestrator_id(normalized_native) {
+        (NativeRole::Orchestrator, "role-fallback:orchestrator")
+    } else if is_native_worker_id(normalized_native) {
+        (NativeRole::Executor, "role-fallback:worker")
+    } else {
+        return None;
+    };
+    cfg.models
+        .iter()
+        .find(|m| {
+            m.enabled
+                && m.native_roles.contains(&wanted_role)
+                && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+        })
+        .map(|m| (m, label))
+}
+
+fn apply_rule(
+    cfg: &BridgeConfig,
+    rule: &crate::config::InterceptRule,
+    normalized_native: &str,
+) -> RouteDecision {
     match rule.target {
         RouteTarget::Account => RouteDecision::Account {
             matched_rule: Some(rule.label.clone()),
         },
         RouteTarget::Remote => {
-            let Some(target_id) = rule.target_model_id.as_deref() else {
-                return RouteDecision::Account {
-                    matched_rule: Some(format!("{} (no target)", rule.label)),
+            let explicit_id = rule
+                .target_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let model = if let Some(target_id) = explicit_id {
+                let Some(model) = cfg.models.iter().find(|m| m.enabled && m.id == target_id) else {
+                    return RouteDecision::Account {
+                        matched_rule: Some(format!("{} (target disabled)", rule.label)),
+                    };
                 };
-            };
-            let Some(model) = cfg.models.iter().find(|m| m.enabled && m.id == target_id) else {
+                model
+            } else if let Some(chosen) = match_auto_map_remote(cfg, normalized_native)
+                .or_else(|| match_role_fallback(cfg, normalized_native).map(|(m, _)| m))
+                .or_else(|| pick_auto_remote_fallback(cfg, normalized_native))
+            {
+                chosen
+            } else {
                 return RouteDecision::Account {
-                    matched_rule: Some(format!("{} (target disabled)", rule.label)),
+                    matched_rule: Some(format!("{} (no remote model)", rule.label)),
                 };
             };
             let chain = build_fallback_chain(cfg, model);
@@ -142,6 +208,50 @@ fn apply_rule(cfg: &BridgeConfig, rule: &crate::config::InterceptRule) -> RouteD
             }
         }
     }
+}
+
+fn is_non_text_model(upstream_lower: &str) -> bool {
+    ["image", "imagen", "tts", "audio", "embedding", "veo"]
+        .iter()
+        .any(|kw| upstream_lower.contains(kw))
+}
+
+fn find_text_candidate<'a>(
+    candidates: &[(&'a CustomModelConfig, String)],
+    pred: impl Fn(&str) -> bool,
+) -> Option<&'a CustomModelConfig> {
+    candidates
+        .iter()
+        .find(|(_, u)| !is_non_text_model(u) && !u.starts_with("tab_") && pred(u))
+        .map(|(m, _)| *m)
+}
+
+fn pick_auto_remote_fallback<'a>(
+    cfg: &'a BridgeConfig,
+    normalized_native: &str,
+) -> Option<&'a CustomModelConfig> {
+    let candidates: Vec<(&CustomModelConfig, String)> = cfg
+        .models
+        .iter()
+        .filter(|m| m.enabled && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id))
+        .map(|m| (m, strip_models_prefix(&m.upstream_model).to_ascii_lowercase()))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let native_lower = normalized_native.to_ascii_lowercase();
+    let wants_lite = native_lower.contains("lite") || native_lower.starts_with("tab_");
+
+    if wants_lite {
+        find_text_candidate(&candidates, |u| u.contains("flash-lite") || u.contains("flash_lite"))
+            .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash")))
+    } else {
+        find_text_candidate(&candidates, |u| u.contains("flash") && !u.contains("lite"))
+            .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash")))
+    }
+    .or_else(|| find_text_candidate(&candidates, |_| true))
+    .or_else(|| Some(candidates[0].0))
 }
 
 fn match_direct_custom_model<'a>(cfg: &'a BridgeConfig, normalized: &str) -> Option<&'a CustomModelConfig> {
@@ -453,6 +563,231 @@ mod tests {
                 assert_eq!(matched_rule.as_deref(), Some("auto-map"));
             }
             RouteDecision::Account { .. } => panic!("expected orchestrator fallback auto-map"),
+        }
+    }
+
+    #[test]
+    fn auto_maps_flash_and_tab_1_to_1_before_remote_wildcard_fallback() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/tab_flash_lite_preview".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "tab_flash_lite_preview".to_owned(),
+            display_name: "Tab Flash Lite".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        // Add `tab_*` alongside `*flash*` in the wildcard Remote fallback rule.
+        cfg.rules[0].pattern = "*flash*, tab_*".to_owned();
+
+        // Known 1:1 model maps directly via auto-map instead of wildcard fallback.
+        match resolve_route(&cfg, "tab_flash_lite_preview", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/tab_flash_lite_preview");
+                assert_eq!(matched_rule.as_deref(), Some("auto-map"));
+            }
+            RouteDecision::Account { .. } => panic!("expected 1:1 auto-map for tab_flash_lite_preview"),
+        }
+
+        // Brand new / unmatched tab model still falls back to wildcard Remote rule.
+        match resolve_route(&cfg, "tab_new_flash_v2", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/hydrogen-low");
+                assert_eq!(matched_rule.as_deref(), Some("Flash"));
+            }
+            RouteDecision::Account { .. } => panic!("expected wildcard remote fallback"),
+        }
+    }
+
+    #[test]
+    fn wildcard_account_rule_wins_over_auto_map_1_to_1() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/tab_flash_lite_preview".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "tab_flash_lite_preview".to_owned(),
+            display_name: "Tab Flash Lite".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules[0].pattern = "*flash*, tab_*".to_owned();
+        cfg.rules[0].target = RouteTarget::Account;
+        cfg.rules[0].target_model_id = None;
+
+        match resolve_route(&cfg, "tab_flash_lite_preview", false) {
+            RouteDecision::Account { matched_rule } => {
+                assert_eq!(matched_rule.as_deref(), Some("Flash"));
+            }
+            RouteDecision::Remote { .. } => panic!("wildcard Account rule should beat auto-map"),
+        }
+    }
+
+    #[test]
+    fn role_fallback_maps_orchestrator_and_worker_aliases() {
+        let mut cfg = test_cfg();
+        cfg.models[0].native_roles = vec![NativeRole::Executor];
+        cfg.models[1].native_roles = vec![NativeRole::Orchestrator];
+
+        match resolve_route(&cfg, "gemini-pro-orchestrator", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/opus-high");
+                assert_eq!(matched_rule.as_deref(), Some("role-fallback:orchestrator"));
+            }
+            RouteDecision::Account { .. } => panic!("expected orchestrator role fallback"),
+        }
+
+        match resolve_route(&cfg, "gemini-flash-worker-agy", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/hydrogen-low");
+                assert_eq!(matched_rule.as_deref(), Some("role-fallback:worker"));
+            }
+            RouteDecision::Account { .. } => panic!("expected worker role fallback"),
+        }
+    }
+
+    #[test]
+    fn disabled_web_search_rule_auto_maps_to_native_model() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.5-flash-lite".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.5-flash-lite".to_owned(),
+            display_name: "Gemini 3.5 Flash Lite".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules[1].enabled = false;
+
+        match resolve_route(&cfg, "gemini-3.5-flash-lite", true) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-3.5-flash-lite");
+                assert_eq!(matched_rule.as_deref(), Some("auto-map"));
+            }
+            RouteDecision::Account { .. } => panic!("expected 1:1 auto-map when web search rule is disabled"),
+        }
+    }
+
+    #[test]
+    fn auto_mount_web_search_remote_maps_1_to_1_and_skips_image_models_on_fallback() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.1-flash-image".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.1-flash-image".to_owned(),
+            display_name: "Gemini 3.1 Flash Image".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: false,
+        });
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-2.5-flash".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-2.5-flash".to_owned(),
+            display_name: "Gemini 2.5 Flash".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules[1].enabled = true;
+        cfg.rules[1].target = RouteTarget::Remote;
+        cfg.rules[1].target_model_id = None;
+
+        // Exact 1:1 model present on remote.
+        match resolve_route(&cfg, "gemini-2.5-flash", true) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-2.5-flash");
+                assert_eq!(matched_rule.as_deref(), Some("Web Search"));
+            }
+            RouteDecision::Account { .. } => panic!("expected 1:1 auto-mount for web search"),
+        }
+
+        // Unknown search model skips flash-image and chooses text flash model.
+        match resolve_route(&cfg, "gemini-4-search-new", true) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-2.5-flash");
+                assert_eq!(matched_rule.as_deref(), Some("Web Search"));
+            }
+            RouteDecision::Account { .. } => panic!("expected text flash fallback for web search"),
+        }
+    }
+
+    #[test]
+    fn auto_mount_background_remote_falls_back_to_flash_lite_for_unknown_tab_model() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.1-flash-image".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.1-flash-image".to_owned(),
+            display_name: "Gemini 3.1 Flash Image".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: false,
+        });
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.5-flash-lite".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.5-flash-lite".to_owned(),
+            display_name: "Gemini 3.5 Flash Lite".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules[0].enabled = true;
+        cfg.rules[0].pattern = "*flash*, tab_*".to_owned();
+        cfg.rules[0].target = RouteTarget::Remote;
+        cfg.rules[0].target_model_id = None;
+
+        match resolve_route(&cfg, "tab_jump_v2_preview", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-3.5-flash-lite");
+                assert_eq!(matched_rule.as_deref(), Some("Flash"));
+            }
+            RouteDecision::Account { .. } => panic!("expected flash-lite auto fallback for unknown tab_*"),
         }
     }
 }

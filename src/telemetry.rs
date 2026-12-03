@@ -39,6 +39,7 @@ pub struct TrafficEvent {
     pub status: u16,
     pub latency_ms: u64,
     pub stream: bool,
+    pub is_web_search: bool,
     pub error: Option<String>,
 }
 
@@ -112,6 +113,7 @@ impl TrafficLog {
         status: u16,
         latency_ms: u64,
         stream: bool,
+        is_web_search: bool,
         error: Option<String>,
     ) {
         let now_ms = SystemTime::now()
@@ -148,6 +150,7 @@ impl TrafficLog {
             status,
             latency_ms,
             stream,
+            is_web_search,
             error,
         });
     }

@@ -147,22 +147,7 @@
 
       <div id="routing-quickbar" class="toolbar-strip">
         <div class="inline-actions">
-          <div class="quick-rule">
-            <span data-i18n="routing.webSearch">Web Search</span>
-            <div class="segmented" role="group" aria-label="Web Search route">
-              <button type="button" class="seg-btn seg-btn-xs" id="qr-search-acc" data-i18n="mode.account">Account</button>
-              <button type="button" class="seg-btn seg-btn-xs" id="qr-search-rem" data-i18n="mode.remote">Remote</button>
-            </div>
-            <select id="qr-search-model" class="qr-model hidden" aria-label="Web Search target model"></select>
-          </div>
-          <div class="quick-rule">
-            <span data-i18n="routing.bgFlash">Background (*flash*)</span>
-            <div class="segmented" role="group" aria-label="Background Flash route">
-              <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-acc" data-i18n="mode.account">Account</button>
-              <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-rem" data-i18n="mode.remote">Remote</button>
-            </div>
-            <select id="qr-bg-model" class="qr-model hidden" aria-label="Background Flash target model"></select>
-          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-routing" data-i18n="routing.resetPreset">Default Preset</button>
         </div>
         <div class="inline-actions">
           <span class="toolbar-label" data-i18n="routing.batch">Set visible:</span>
@@ -182,6 +167,28 @@
           </thead>
           <tbody id="native-models-tbody"></tbody>
         </table>
+      </div>
+
+      <div id="agent-roles-card" class="card role-card hidden">
+        <div class="role-card-head">
+          <div>
+            <strong data-i18n="roles.cardTitle">Extra Models in Agent Pickers</strong>
+            <span class="muted" data-i18n="roles.cardDesc">Models routed above auto-appear in Antigravity. Add extra synced models here if needed.</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-roles" data-i18n="ext.clearRoles">Clear All Roles</button>
+        </div>
+        <div class="role-rows">
+          <div class="role-row">
+            <span class="role-row-label mono">Orchestrator</span>
+            <div class="role-chips" id="orch-role-chips"></div>
+            <select id="add-orch-role" class="qr-model" aria-label="Add model to Orchestrator picker"></select>
+          </div>
+          <div class="role-row">
+            <span class="role-row-label mono">Worker</span>
+            <div class="role-chips" id="exec-role-chips"></div>
+            <select id="add-exec-role" class="qr-model" aria-label="Add model to Worker picker"></select>
+          </div>
+        </div>
       </div>
 
       <!-- Progressive Disclosure: Advanced Options & Custom Rules -->
@@ -208,6 +215,27 @@
               <input type="checkbox" id="chk-hide-dups" />
               <span data-i18n="opt.hideDups">Hide duplicate Remote items when auto-matched</span>
             </label>
+          </div>
+
+          <div id="routing-quick-rules" class="toolbar-strip">
+            <div class="inline-actions">
+              <div class="quick-rule">
+                <span data-i18n="routing.webSearch">Web Search</span>
+                <div class="segmented" role="group" aria-label="Web Search route">
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-auto" data-i18n="mode.auto">Auto</button>
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-acc" data-i18n="mode.account">Account</button>
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-rem" data-i18n="mode.remote">Remote</button>
+                </div>
+              </div>
+              <div class="quick-rule">
+                <span data-i18n="routing.bgFlash">Background Fallback</span>
+                <div class="segmented" role="group" aria-label="Background Fallback route">
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-auto" data-i18n="mode.auto">Auto</button>
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-acc" data-i18n="mode.account">Account</button>
+                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-rem" data-i18n="mode.remote">Remote</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div class="section-head">
@@ -335,14 +363,12 @@
           <div class="segmented" role="group" aria-label="Filter model status">
             <button type="button" class="seg-btn ext-state-btn is-remote" data-state="all" data-i18n="ext.filterAll">All</button>
             <button type="button" class="seg-btn ext-state-btn" data-state="enabled" data-i18n="ext.filterEnabled">Enabled</button>
-            <button type="button" class="seg-btn ext-state-btn" data-state="roles" data-i18n="ext.filterRoles">Agent Roles</button>
           </div>
           <select id="ext-provider-filter" class="qr-model hidden" aria-label="Filter by provider"></select>
         </div>
         <div class="inline-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all" data-i18n="ext.enableAll">Enable Visible</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all" data-i18n="ext.disableAll">Disable Visible</button>
-          <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-roles" data-i18n="ext.clearRoles">Clear All Roles</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model</button>
         </div>
       </div>
@@ -378,7 +404,6 @@
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th data-i18n="col.model">Model</th>
-              <th style="width:220px" data-i18n="col.agentRoles">Agent Roles</th>
               <th class="col-adv hidden" style="width:110px" data-i18n="col.inMenu">In Menu</th>
               <th class="col-adv hidden" style="width:220px" data-i18n="col.fallback">Backup Model</th>
               <th class="col-adv hidden" style="width:48px"></th>

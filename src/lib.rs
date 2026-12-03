@@ -15,7 +15,7 @@ pub mod vault;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,12 +33,15 @@ use crate::updater::Updater;
 
 const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
+const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
 pub struct AppState {
     store: ConfigStore,
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
+    auto_sync_last: RwLock<Option<Instant>>,
+    auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
     bound_port: AtomicU16,
@@ -86,6 +89,8 @@ impl AppState {
             store,
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
+            auto_sync_last: RwLock::new(None),
+            auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             bound_port: AtomicU16::new(port),
@@ -170,6 +175,38 @@ impl AppState {
         }
     }
 
+    /// Spawn a background sync of enabled remotes, debounced by cooldown and an in-flight guard.
+    pub fn trigger_auto_sync(self: &Arc<Self>, reason: &'static str) {
+        let cfg = self.config_snapshot();
+        if !cfg
+            .remotes
+            .iter()
+            .any(|r| r.enabled && !r.base_url.trim().is_empty())
+        {
+            return;
+        }
+        if let Ok(guard) = self.auto_sync_last.read()
+            && guard.is_some_and(|t| t.elapsed() < AUTO_SYNC_COOLDOWN)
+        {
+            return;
+        }
+        if self
+            .auto_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.auto_sync_last.write() {
+            *guard = Some(Instant::now());
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = crate::api::sync_all_enabled_remotes(&state, reason).await;
+            state.auto_sync_in_flight.store(false, Ordering::Release);
+        });
+    }
+
     /// Generate a short-lived one-time URL for opening the authenticated Web UI in the default browser.
     #[must_use]
     pub fn issue_auth_url(&self) -> String {
@@ -251,6 +288,7 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     state.set_bound_port(actual_port);
+    state.trigger_auto_sync("startup");
 
     tracing::info!(
         url = %state.proxy_url(),
@@ -571,5 +609,165 @@ mod integration_tests {
             variant_json["response"]["candidates"][0]["content"]["parts"][0]["text"],
             "json:gemini-pro-orchestrator-neon:generateContent"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_sync_merges_remote_models_without_duplicating_or_overwriting() {
+        let cpa_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cpa");
+        let cpa_port = cpa_listener.local_addr().expect("addr").port();
+        let cpa_app = Router::new().route(
+            "/v1beta/models",
+            get(|| async move {
+                axum::Json(json!({
+                    "models": [
+                        { "name": "models/gemini-4-hydrogen-low", "displayName": "Overwrite Attempt" },
+                        { "name": "models/tab_flash_lite_preview", "displayName": "Tab Flash Lite" }
+                    ]
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(cpa_listener, cpa_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let cfg = BridgeConfig {
+            remotes: vec![RemoteConfig {
+                id: "cpa".to_owned(),
+                name: "CPA".to_owned(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{cpa_port}/v1beta"),
+                auth_style: AuthStyle::GoogApiKey,
+                api_key: "sk-local".to_owned(),
+                custom_headers: BTreeMap::new(),
+            }],
+            models: vec![CustomModelConfig {
+                id: "cpa/hydrogen-low".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-hydrogen-low".to_owned(),
+                display_name: "Custom Label".to_owned(),
+                enabled: true,
+                show_in_picker: false,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            ..BridgeConfig::default()
+        };
+        store.save(&cfg).expect("save");
+
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        let added = api::sync_all_enabled_remotes(&state, "test").await;
+        assert_eq!(added, 1);
+
+        let updated = state.config_snapshot();
+        assert_eq!(updated.models.len(), 2);
+        let existing = updated
+            .models
+            .iter()
+            .find(|m| m.id == "cpa/hydrogen-low")
+            .expect("existing model");
+        assert!(!existing.show_in_picker);
+        assert_eq!(existing.display_name, "Custom Label");
+
+        let new_model = updated
+            .models
+            .iter()
+            .find(|m| m.upstream_model == "tab_flash_lite_preview")
+            .expect("new model");
+        assert!(new_model.enabled);
+    }
+
+    #[tokio::test]
+    async fn records_web_search_flag_on_traffic_event() {
+        let cpa_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cpa");
+        let cpa_port = cpa_listener.local_addr().expect("addr").port();
+        let cpa_app = Router::new().route(
+            "/v1beta/models/{action}",
+            post(|| async move {
+                axum::Json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": "search-ok" }] },
+                        "finishReason": "STOP"
+                    }]
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(cpa_listener, cpa_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let cfg = BridgeConfig {
+            remotes: vec![RemoteConfig {
+                id: "cpa".to_owned(),
+                name: "CPA".to_owned(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{cpa_port}/v1beta"),
+                auth_style: AuthStyle::GoogApiKey,
+                api_key: "sk-local".to_owned(),
+                custom_headers: BTreeMap::new(),
+            }],
+            models: vec![CustomModelConfig {
+                id: "cpa/gemini-3.5-flash-lite".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-3.5-flash-lite".to_owned(),
+                display_name: "Gemini 3.5 Flash Lite".to_owned(),
+                enabled: true,
+                show_in_picker: false,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            rules: vec![InterceptRule {
+                id: "rule-web-search".to_owned(),
+                label: "Web Search".to_owned(),
+                enabled: false,
+                kind: RuleKind::WebSearch,
+                pattern: String::new(),
+                target: RouteTarget::Account,
+                target_model_id: None,
+            }],
+            ..BridgeConfig::default()
+        };
+        store.save(&cfg).expect("save");
+
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bridge");
+        let bridge_port = bridge_listener.local_addr().expect("addr").port();
+        state.set_bound_port(bridge_port);
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(bridge_listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let _ = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:generateContent"))
+            .json(&json!({
+                "model": "gemini-3.5-flash-lite",
+                "request": {
+                    "tools": [{ "googleSearch": {} }],
+                    "contents": [{ "role": "user", "parts": [{ "text": "news" }] }]
+                }
+            }))
+            .send()
+            .await
+            .expect("send");
+
+        let (_, events) = state.traffic.snapshot();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_web_search);
+        assert_eq!(events[0].matched_rule.as_deref(), Some("auto-map"));
     }
 }

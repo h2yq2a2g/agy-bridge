@@ -197,6 +197,13 @@ async fn handle_cloud_code_catalog(
     };
     let native_entries = extract_native_catalog_models(&doc);
     state.traffic.record_native_catalog(&native_entries);
+    if cfg.auto_map_native
+        && native_entries
+            .iter()
+            .any(|(id, _, _)| !has_synced_model_for_native(&cfg, id))
+    {
+        state.trigger_auto_sync("catalog-discovery");
+    }
     merge_catalog(&mut doc, &cfg);
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
@@ -209,6 +216,7 @@ async fn handle_cloud_code_catalog(
         None,
         status.as_u16(),
         elapsed,
+        false,
         false,
         None,
     );
@@ -285,6 +293,7 @@ async fn handle_experiments_mutate(
         status.as_u16(),
         elapsed,
         false,
+        false,
         None,
     );
 
@@ -317,6 +326,9 @@ async fn handle_cloud_code_generation(
         .traffic
         .record_native_hit(&requested_model, is_background_model(&requested_model));
     let cfg = state.config_snapshot();
+    if cfg.auto_map_native && !has_synced_model_for_native(&cfg, &requested_model) {
+        state.trigger_auto_sync("unknown-native-model");
+    }
     let decision = resolve_route(&cfg, &requested_model, is_web_search);
 
     match decision {
@@ -333,6 +345,7 @@ async fn handle_cloud_code_generation(
                 &requested_model,
                 matched_rule,
                 is_stream,
+                is_web_search,
                 started,
             )
             .await
@@ -348,6 +361,7 @@ async fn handle_cloud_code_generation(
                 gemini_payload,
                 is_stream,
                 true,
+                is_web_search,
                 matched_rule,
                 started,
             )
@@ -384,6 +398,7 @@ async fn handle_standard_gemini_generation(
                 model_name,
                 matched_rule,
                 is_stream,
+                is_web_search,
                 started,
             )
             .await
@@ -399,6 +414,7 @@ async fn handle_standard_gemini_generation(
                 payload,
                 is_stream,
                 false,
+                is_web_search,
                 matched_rule,
                 started,
             )
@@ -417,6 +433,7 @@ async fn dispatch_remote_chain(
     gemini_payload: Value,
     is_stream: bool,
     wrap_cloud_code: bool,
+    is_web_search: bool,
     matched_rule: Option<String>,
     started: Instant,
 ) -> Response<Body> {
@@ -494,6 +511,7 @@ async fn dispatch_remote_chain(
                 status.as_u16(),
                 elapsed,
                 is_stream,
+                is_web_search,
                 Some(err_preview),
             );
             return Response::builder()
@@ -513,6 +531,7 @@ async fn dispatch_remote_chain(
             status.as_u16(),
             elapsed,
             is_stream,
+            is_web_search,
             None,
         );
 
@@ -544,6 +563,7 @@ async fn dispatch_remote_chain(
         last_status.as_u16(),
         elapsed,
         is_stream,
+        is_web_search,
         Some(last_error.clone()),
     );
     json_error(last_status, &last_error)
@@ -640,6 +660,7 @@ async fn stream_account_passthrough(
     requested_model: &str,
     matched_rule: Option<String>,
     is_stream: bool,
+    is_web_search: bool,
     started: Instant,
 ) -> Response<Body> {
     let (resp, origin) = match send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, true).await {
@@ -656,6 +677,7 @@ async fn stream_account_passthrough(
                 502,
                 elapsed,
                 is_stream,
+                is_web_search,
                 Some(err.clone()),
             );
             return json_error(StatusCode::BAD_GATEWAY, &format!("google upstream error: {err}"));
@@ -678,6 +700,7 @@ async fn stream_account_passthrough(
         status.as_u16(),
         elapsed,
         is_stream,
+        is_web_search,
         if status.is_success() {
             None
         } else {
@@ -887,6 +910,22 @@ pub fn detect_web_search(body: &Value) -> bool {
         tool.get("googleSearch").is_some()
             || tool.get("google_search").is_some()
             || tool.get("googleSearchRetrieval").is_some()
+    })
+}
+
+fn has_synced_model_for_native(cfg: &BridgeConfig, native_id: &str) -> bool {
+    let clean = native_id.trim().trim_start_matches("models/");
+    if clean.is_empty()
+        || clean.eq_ignore_ascii_case("unknown")
+        || clean.to_ascii_lowercase().starts_with("custom-")
+    {
+        return true;
+    }
+    cfg.models.iter().any(|m| {
+        m.upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .eq_ignore_ascii_case(clean)
     })
 }
 

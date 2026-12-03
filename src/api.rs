@@ -220,6 +220,80 @@ pub async fn fetch_remote_models(
     }
 }
 
+fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered: &[DiscoveredModel]) -> usize {
+    let mut existing: std::collections::HashSet<String> = next
+        .models
+        .iter()
+        .filter(|m| m.remote_id == remote_id)
+        .map(|m| m.upstream_model.trim().trim_start_matches("models/").to_ascii_lowercase())
+        .collect();
+
+    let mut added = 0usize;
+    for item in discovered {
+        let clean_id = item.id.trim().trim_start_matches("models/");
+        if clean_id.is_empty() || !existing.insert(clean_id.to_ascii_lowercase()) {
+            continue;
+        }
+        next.models.push(CustomModelConfig {
+            id: format!("{remote_id}/{clean_id}"),
+            remote_id: remote_id.to_owned(),
+            upstream_model: clean_id.to_owned(),
+            display_name: item.display_name.clone(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: Vec::new(),
+            fallback_models: Vec::new(),
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        added += 1;
+    }
+    added
+}
+
+/// Fetch and merge models from all enabled remotes without overwriting existing model settings.
+pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
+    let remotes: Vec<RemoteConfig> = state
+        .config_snapshot()
+        .remotes
+        .into_iter()
+        .filter(|r| r.enabled && !r.base_url.trim().is_empty())
+        .collect();
+    if remotes.is_empty() {
+        return 0;
+    }
+
+    let mut batches = Vec::with_capacity(remotes.len());
+    for remote in remotes {
+        match query_remote_models(&state.http, &remote).await {
+            Ok(discovered) => batches.push((remote.id, discovered)),
+            Err(err) => {
+                tracing::debug!(remote = %remote.id, reason, error = %err, "auto-sync remote failed");
+            }
+        }
+    }
+    if batches.is_empty() {
+        return 0;
+    }
+
+    let mut next = state.config_snapshot();
+    let mut added = 0usize;
+    for (remote_id, discovered) in &batches {
+        added += merge_discovered_models(&mut next, remote_id, discovered);
+    }
+
+    if added > 0 && state.update_config(next).is_ok() {
+        tracing::info!(reason, added, "auto-synced remote models");
+        state
+            .logs
+            .push("bridge", "INFO", &format!("auto-sync ({reason}) added {added} remote model(s)"));
+    }
+    added
+}
+
 /// `POST /api/remotes/{id}/sync` — fetch all remote models and merge them directly into config,
 /// preserving existing enabled/picker/role/fallback settings for already-saved models.
 pub async fn sync_remote_models(
@@ -241,35 +315,7 @@ pub async fn sync_remote_models(
     };
 
     let mut next = state.config_snapshot();
-    let existing: std::collections::HashSet<String> = next
-        .models
-        .iter()
-        .filter(|m| m.remote_id == remote_id)
-        .map(|m| m.upstream_model.clone())
-        .collect();
-
-    let mut added = 0usize;
-    for item in &discovered {
-        if existing.contains(&item.id) {
-            continue;
-        }
-        next.models.push(CustomModelConfig {
-            id: format!("{remote_id}/{}", item.id),
-            remote_id: remote_id.clone(),
-            upstream_model: item.id.clone(),
-            display_name: item.display_name.clone(),
-            enabled: true,
-            show_in_picker: true,
-            effort_group: None,
-            native_roles: Vec::new(),
-            fallback_models: Vec::new(),
-            context_window: 200_000,
-            max_output_tokens: 65_536,
-            supports_images: true,
-            supports_thinking: true,
-        });
-        added += 1;
-    }
+    let added = merge_discovered_models(&mut next, &remote_id, &discovered);
 
     if let Err(err) = state.update_config(next) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());

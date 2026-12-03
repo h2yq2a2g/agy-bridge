@@ -1,15 +1,19 @@
 //! Antigravity Desktop installation detection, 0-patch launcher, and log diagnostics.
 
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::error::{BridgeError, Result};
 use crate::logs::RuntimeLog;
+
+static LAUNCH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Detected Antigravity Desktop installation details.
 #[derive(Debug, Clone, Serialize)]
@@ -94,11 +98,32 @@ pub fn launch_with_proxy_with_logs(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if logs.is_some() {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut out_reader, mut err_reader) = if logs.is_some() {
+        let out_reader = match open_child_log_pair("stdout") {
+            Some((writer, reader)) => {
+                cmd.stdout(Stdio::from(writer));
+                Some(reader)
+            }
+            None => {
+                cmd.stdout(Stdio::null());
+                None
+            }
+        };
+        let err_reader = match open_child_log_pair("stderr") {
+            Some((writer, reader)) => {
+                cmd.stderr(Stdio::from(writer));
+                Some(reader)
+            }
+            None => {
+                cmd.stderr(Stdio::null());
+                None
+            }
+        };
+        (out_reader, err_reader)
     } else {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
+        (None, None)
+    };
 
     let mut child = cmd
         .spawn()
@@ -106,27 +131,97 @@ pub fn launch_with_proxy_with_logs(
 
     if let Some(log_buf) = logs {
         log_buf.push("bridge", "INFO", &format!("launched {} -> {proxy_url}", exe.display()));
-        if let Some(stdout) = child.stdout.take() {
-            let out_logs = Arc::clone(&log_buf);
+        let generation = LAUNCH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        if out_reader.is_some() || err_reader.is_some() {
             std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(std::result::Result::ok) {
-                    out_logs.push("antigravity", "OUT", &line);
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let err_logs = log_buf;
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(std::result::Result::ok) {
-                    err_logs.push("antigravity", "WARN", &line);
+                let mut out_pending = Vec::new();
+                let mut err_pending = Vec::new();
+                loop {
+                    if let Some(file) = out_reader.as_mut() {
+                        drain_log_file(file, &mut out_pending, &log_buf, "OUT", false);
+                    }
+                    if let Some(file) = err_reader.as_mut() {
+                        drain_log_file(file, &mut err_pending, &log_buf, "WARN", false);
+                    }
+                    let superseded = LAUNCH_GENERATION.load(Ordering::Acquire) != generation;
+                    let exited = matches!(child.try_wait(), Ok(Some(_)));
+                    if superseded || exited {
+                        if let Some(file) = out_reader.as_mut() {
+                            drain_log_file(file, &mut out_pending, &log_buf, "OUT", true);
+                        }
+                        if let Some(file) = err_reader.as_mut() {
+                            drain_log_file(file, &mut err_pending, &log_buf, "WARN", true);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             });
         }
     }
 
     Ok(exe.display().to_string())
+}
+
+fn open_child_log_pair(stream_name: &str) -> Option<(File, File)> {
+    let temp_dir = std::env::temp_dir();
+    let primary = temp_dir.join(format!("agy-bridge-antigravity-{stream_name}.log"));
+    let (chosen_path, write_file) = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&primary)
+    {
+        Ok(file) => (primary, file),
+        Err(_) => {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let fallback = temp_dir.join(format!("agy-bridge-antigravity-{stream_name}-{nonce}.log"));
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&fallback)
+                .ok()?;
+            (fallback, file)
+        }
+    };
+    let read_file = File::open(&chosen_path).ok()?;
+    Some((write_file, read_file))
+}
+
+fn drain_log_file(
+    file: &mut File,
+    pending: &mut Vec<u8>,
+    logs: &RuntimeLog,
+    level: &str,
+    flush_partial: bool,
+) {
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&pending[..pos]);
+                    logs.push("antigravity", level, &line);
+                    pending.drain(..=pos);
+                }
+                if pending.len() > 64 * 1024 {
+                    let line = String::from_utf8_lossy(pending);
+                    logs.push("antigravity", level, &line);
+                    pending.clear();
+                }
+            }
+        }
+    }
+    if flush_partial && !pending.is_empty() {
+        let line = String::from_utf8_lossy(pending);
+        logs.push("antigravity", level, &line);
+        pending.clear();
+    }
 }
 
 fn stop_existing_desktop_instances(install_dir: &Path) {
@@ -263,5 +358,67 @@ fn default_ls_log_path() -> Option<PathBuf> {
     {
         let home = std::env::var("HOME").ok()?;
         Some(PathBuf::from(home).join(".config/Antigravity/logs/language_server.log"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn drain_log_file_handles_partial_lines_and_non_utf8() {
+        let mut writer = tempfile::NamedTempFile::new().expect("create temp log");
+        let mut reader = File::open(writer.path()).expect("open log reader");
+        let logs = RuntimeLog::new();
+        let mut pending = Vec::new();
+
+        writer
+            .write_all(b"hello \xff world\npart1")
+            .expect("write first chunk");
+        writer.flush().expect("flush first chunk");
+
+        drain_log_file(&mut reader, &mut pending, &logs, "OUT", false);
+        let entries = logs.snapshot(Some("antigravity"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "hello \u{FFFD} world");
+
+        writer
+            .write_all(b"-part2\ntail")
+            .expect("write second chunk");
+        writer.flush().expect("flush second chunk");
+
+        drain_log_file(&mut reader, &mut pending, &logs, "OUT", false);
+        let entries = logs.snapshot(Some("antigravity"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].message, "part1-part2");
+
+        drain_log_file(&mut reader, &mut pending, &logs, "OUT", true);
+        let entries = logs.snapshot(Some("antigravity"));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].message, "tail");
+    }
+
+    #[test]
+    fn file_backed_stdio_survives_reader_drop() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let log_path = dir.path().join("child.log");
+        let mut writer = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open log writer");
+        let reader = File::open(&log_path).expect("open log reader");
+
+        writer.write_all(b"before drop\n").expect("write before drop");
+        writer.flush().expect("flush before drop");
+        drop(reader);
+
+        writer
+            .write_all(b"after reader drop\n")
+            .expect("write after reader drop");
+        assert_eq!(writer.flush().map_err(|e| e.kind()), Ok(()));
     }
 }

@@ -4,6 +4,7 @@
   const I18N = {
     en: {
       skip: 'Skip to content',
+      'mode.auto': 'Auto',
       'mode.remote': 'Remote',
       'mode.account': 'Account',
       'action.launch': 'Launch Antigravity',
@@ -40,10 +41,17 @@
       'routing.title': 'Model Routing',
       'routing.desc': 'Choose whether each Antigravity model uses your Account quota or a Remote model.',
       'routing.webSearch': 'Web Search',
-      'routing.bgFlash': 'Background (*flash*)',
-      'routing.batch': 'Set visible:',
+      'routing.bgFlash': 'Background Fallback',
+      'routing.override': 'Override',
+      'routing.resetAuto': 'Reset to auto',
+      'routing.resetPreset': 'Default Preset',
+      'routing.batch': 'Visible:',
       'routing.allRemote': 'All Remote',
       'routing.allAccount': 'All Account',
+      'roles.cardTitle': 'Extra Models in Agent Pickers',
+      'roles.cardDesc': 'Models routed above auto-appear in Antigravity. Add extra synced models here if needed.',
+      'roles.none': 'Auto from routing rules above',
+      'roles.add': '+ Add model...',
       'cat.chat': 'Chat',
       'cat.agent': 'Orchestrator & Worker',
       'cat.bg': 'Background',
@@ -92,12 +100,11 @@
       'prov.checking': 'Checking...',
       'prov.empty': 'No provider connected yet. Click Add Provider above to get started.',
       'ext.title': 'Synced Models',
-      'ext.desc': 'Enable models to use them in Routing, show them in Antigravity\'s menu, or assign them as Orchestrator / Worker.',
+      'ext.desc': 'Enable models to use them in Routing or show them in Antigravity\'s menu.',
       'ext.groupThinking': 'Group thinking levels',
       'ext.advanced': 'Advanced columns',
       'ext.filterAll': 'All',
       'ext.filterEnabled': 'Enabled',
-      'ext.filterRoles': 'Agent Roles',
       'ext.allProviders': 'All providers',
       'ext.hiddenMenu': 'hidden from menu',
       'ext.enableAll': 'Enable Visible',
@@ -115,6 +122,7 @@
       'act.title': 'Activity & Logs',
       'act.desc': 'Live list of model requests passing through the bridge. Message content is never stored.',
       'act.empty': 'No requests recorded yet. Launch Antigravity to see live routing here.',
+      'act.webSearch': 'Web Search',
       'logs.open': 'View Detailed Logs',
       'logs.hide': 'Hide Detailed Logs',
       'logs.title': 'Runtime Console Logs',
@@ -155,13 +163,16 @@
       'native.noMatch': 'No models in this group match your search.',
       'rules.empty': 'No custom rules yet. Auto-match handles same-name models automatically.',
       'select.model': '— choose remote model —',
+      'select.autoMount': 'Auto (1:1)',
       'toast.saved': 'Saved',
       'toast.syncFirst': 'Sync remote models first in Providers & Models',
       'toast.batchRemote': 'Visible models routed to Remote',
       'toast.batchAccount': 'Visible models set to Account',
+      'toast.presetRestored': 'Restored default routing preset',
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
+      'mode.auto': 'Tự động',
       'mode.remote': 'Remote',
       'mode.account': 'Tài khoản',
       'action.launch': 'Mở Antigravity',
@@ -198,10 +209,17 @@
       'routing.title': 'Điều hướng Model',
       'routing.desc': 'Chọn từng model của Antigravity sẽ chạy bằng quota Tài khoản hay model Remote.',
       'routing.webSearch': 'Tìm kiếm Web',
-      'routing.bgFlash': 'Chạy nền (*flash*)',
-      'routing.batch': 'Đặt đang hiện:',
+      'routing.bgFlash': 'Fallback nền',
+      'routing.override': 'Ghi đè',
+      'routing.resetAuto': 'Về tự động',
+      'routing.resetPreset': 'Preset mặc định',
+      'routing.batch': 'Đang hiện:',
       'routing.allRemote': 'Remote hết',
       'routing.allAccount': 'Tài khoản hết',
+      'roles.cardTitle': 'Model thêm vào menu Agent',
+      'roles.cardDesc': 'Model điều hướng ở trên tự hiện trong Antigravity; thêm model ngoài ở đây nếu cần.',
+      'roles.none': 'Tự động theo điều hướng ở trên',
+      'roles.add': '+ Thêm model...',
       'cat.chat': 'Chat',
       'cat.agent': 'Orchestrator & Worker',
       'cat.bg': 'Chạy nền',
@@ -250,12 +268,11 @@
       'prov.checking': 'Đang kiểm tra...',
       'prov.empty': 'Chưa kết nối nguồn nào. Bấm Thêm nguồn ở trên để bắt đầu.',
       'ext.title': 'Model đã đồng bộ',
-      'ext.desc': 'Bật model để dùng ở tab Điều hướng, hiện trong menu Antigravity hoặc gán làm Orchestrator / Worker.',
+      'ext.desc': 'Bật model để dùng ở tab Điều hướng hoặc hiện trong menu chọn của Antigravity.',
       'ext.groupThinking': 'Gộp các mức thinking',
       'ext.advanced': 'Hiện cột nâng cao',
       'ext.filterAll': 'Tất cả',
       'ext.filterEnabled': 'Đang bật',
-      'ext.filterRoles': 'Có vai trò',
       'ext.allProviders': 'Mọi nguồn',
       'ext.hiddenMenu': 'ẩn khỏi menu',
       'ext.enableAll': 'Bật đang hiện',
@@ -273,6 +290,7 @@
       'act.title': 'Hoạt động & Log',
       'act.desc': 'Theo dõi trực tiếp các yêu cầu đi qua cầu nối. Không lưu nội dung hội thoại.',
       'act.empty': 'Chưa có hoạt động nào. Mở Antigravity để theo dõi trực tiếp tại đây.',
+      'act.webSearch': 'Tìm web',
       'logs.open': 'Xem log chi tiết',
       'logs.hide': 'Ẩn log chi tiết',
       'logs.title': 'Log console trực tiếp',
@@ -313,10 +331,12 @@
       'native.noMatch': 'Không có model nào trong nhóm này khớp tìm kiếm.',
       'rules.empty': 'Chưa có quy tắc tùy chỉnh. Tính năng tự khớp đang xử lý các model trùng tên.',
       'select.model': '— chọn model remote —',
+      'select.autoMount': 'Tự động (1:1)',
       'toast.saved': 'Đã lưu',
       'toast.syncFirst': 'Hãy đồng bộ model trước trong tab Nguồn & Model',
       'toast.batchRemote': 'Đã chuyển các model đang hiện sang Remote',
       'toast.batchAccount': 'Đã chuyển các model đang hiện về Tài khoản',
+      'toast.presetRestored': 'Đã khôi phục preset mặc định',
     },
   };
 
@@ -409,9 +429,6 @@
     if (modelRow) {
       const cls = ['m-enabled', 'm-picker', 'm-fb'].find((c) => el.classList.contains(c));
       if (cls) return { selector: `#models-tbody tr[data-model-id="${CSS.escape(modelRow.dataset.modelId)}"] .${cls}` };
-      if (el.classList.contains('m-role')) {
-        return { selector: `#models-tbody tr[data-model-id="${CSS.escape(modelRow.dataset.modelId)}"] .m-role[data-role="${CSS.escape(el.dataset.role)}"]` };
-      }
     }
     const nativeRow = el.closest('tr[data-native-id]');
     if (nativeRow) {
@@ -469,6 +486,7 @@
     renderRemotes();
     renderExternalModels();
     renderNativeTable();
+    renderAgentRolesCard();
     renderSettings();
     if (latestUpdateStatus) renderUpdateStatus(latestUpdateStatus);
   }
@@ -520,9 +538,9 @@
     $('btn-step-launch').classList.toggle('hidden', hasNative);
   }
 
-  function modelOptionsHtml(selectedId) {
+  function modelOptionsHtml(selectedId, emptyLabel = t('select.model')) {
     const models = (config?.models || []).filter((m) => m.enabled);
-    const opts = [`<option value="">${esc(t('select.model'))}</option>`];
+    const opts = [`<option value="">${esc(emptyLabel)}</option>`];
     for (const m of models) {
       const sel = m.id === selectedId ? ' selected' : '';
       opts.push(`<option value="${esc(m.id)}"${sel}>${esc(m.displayName)}</option>`);
@@ -530,17 +548,84 @@
     return opts.join('');
   }
 
+  function wildcardMatch(text, pattern) {
+    const p = pattern.toLowerCase();
+    const t = text.toLowerCase();
+    let pi = 0;
+    let ti = 0;
+    let starIdx = -1;
+    let matchIdx = 0;
+    while (ti < t.length) {
+      if (pi < p.length && p[pi] === t[ti]) {
+        pi += 1;
+        ti += 1;
+      } else if (pi < p.length && p[pi] === '*') {
+        starIdx = pi;
+        matchIdx = ti;
+        pi += 1;
+      } else if (starIdx !== -1) {
+        pi = starIdx + 1;
+        matchIdx += 1;
+        ti = matchIdx;
+      } else {
+        return false;
+      }
+    }
+    while (pi < p.length && p[pi] === '*') pi += 1;
+    return pi === p.length;
+  }
+
+  function findExactRemoteModel(cfg, nativeId) {
+    const needle = nativeId.trim().toLowerCase();
+    return (cfg?.models || []).find(
+      (m) => m.enabled && m.upstreamModel.trim().replace(/^models\//i, '').toLowerCase() === needle,
+    ) || null;
+  }
+
+  function findExactNativeRule(cfg, nativeId) {
+    const needle = nativeId.trim().toLowerCase();
+    return (cfg?.rules || []).find(
+      (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === needle,
+    ) || null;
+  }
+
+  function removeExactNativeRules(cfg, nativeId) {
+    const needle = nativeId.trim().toLowerCase();
+    cfg.rules = cfg.rules.filter(
+      (r) => !(r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === needle),
+    );
+  }
+
+  function hasBlockingAccountWildcard(cfg, nativeId) {
+    const needle = nativeId.trim().toLowerCase();
+    return (cfg?.rules || []).some((r) => {
+      if (!r.enabled || r.kind !== 'model_pattern' || r.target !== 'account') return false;
+      return r.pattern.split(',').some((raw) => {
+        const pat = raw.trim().replace(/^models\//i, '').toLowerCase();
+        return pat.includes('*') && pat !== '*' && wildcardMatch(needle, pat);
+      });
+    });
+  }
+
   async function upsertNativeRule(nativeId, target, chosenModelId) {
     const next = structuredClone(config);
-    const exact = next.rules.find(
-      (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === nativeId.toLowerCase(),
-    );
-    const fallbackModel = next.models.find(
-      (m) => m.enabled && m.upstreamModel.toLowerCase() === nativeId.toLowerCase(),
-    ) || next.models.find((m) => m.enabled);
+    const exactRemote = findExactRemoteModel(next, nativeId);
+    const exact = findExactNativeRule(next, nativeId);
+    const fallbackModel = exactRemote || next.models.find((m) => m.enabled);
     const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
     if (target === 'remote' && !resolvedId) {
       showToast(t('toast.syncFirst'));
+      return;
+    }
+    if (
+      target === 'remote'
+      && next.autoMapNative !== false
+      && exactRemote
+      && resolvedId === exactRemote.id
+      && !hasBlockingAccountWildcard(next, nativeId)
+    ) {
+      removeExactNativeRules(next, nativeId);
+      await saveConfig(next, `${nativeId} → auto-map`);
       return;
     }
     if (exact) {
@@ -581,50 +666,40 @@
       || null;
   }
 
-  function defaultModelForQuickRule(kind, nextCfg) {
-    const enabled = (nextCfg?.models || []).filter((m) => m.enabled);
-    if (!enabled.length) return null;
-    if (kind === 'bg_flash') {
-      const flash = enabled.find((m) => m.upstreamModel.toLowerCase().includes('flash'));
-      if (flash) return flash.id;
-    }
-    return enabled[0].id;
-  }
-
   function renderRoutingQuickbar() {
     if (!config) return;
-    const pairs = [
-      { kind: 'web_search', acc: 'qr-search-acc', rem: 'qr-search-rem', sel: 'qr-search-model' },
-      { kind: 'bg_flash', acc: 'qr-bg-acc', rem: 'qr-bg-rem', sel: 'qr-bg-model' },
+    const groups = [
+      { kind: 'web_search', auto: 'qr-search-auto', acc: 'qr-search-acc', rem: 'qr-search-rem' },
+      { kind: 'bg_flash', auto: 'qr-bg-auto', acc: 'qr-bg-acc', rem: 'qr-bg-rem' },
     ];
-    for (const p of pairs) {
-      const r = findQuickRule(p.kind);
-      const isRemote = !!(r && r.enabled && r.target === 'remote');
-      $(p.acc).className = `seg-btn seg-btn-xs ${!isRemote ? 'is-account' : ''}`;
-      $(p.rem).className = `seg-btn seg-btn-xs ${isRemote ? 'is-remote' : ''}`;
-      const selEl = $(p.sel);
-      selEl.classList.toggle('hidden', !isRemote);
-      if (isRemote) {
-        selEl.innerHTML = modelOptionsHtml(r?.targetModelId || '');
-      }
+    for (const g of groups) {
+      const r = findQuickRule(g.kind);
+      const active = !!(r && r.enabled);
+      const isAccount = active && r.target === 'account';
+      const isRemote = active && r.target === 'remote';
+      const isAuto = !active;
+      $(g.auto).className = `seg-btn seg-btn-xs ${isAuto ? 'is-auto' : ''}`;
+      $(g.acc).className = `seg-btn seg-btn-xs ${isAccount ? 'is-account' : ''}`;
+      $(g.rem).className = `seg-btn seg-btn-xs ${isRemote ? 'is-remote' : ''}`;
     }
   }
 
-  async function setQuickRule(kind, target, chosenModelId) {
+  async function setQuickRule(kind, target) {
     const next = structuredClone(config);
-    let rule = kind === 'web_search'
+    const rule = kind === 'web_search'
       ? next.rules.find((r) => r.kind === 'web_search')
       : next.rules.find((r) => r.id === 'rule-background-flash')
         || next.rules.find((r) => r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*'));
 
-    const existingValid = rule?.targetModelId && next.models.some((m) => m.enabled && m.id === rule.targetModelId)
-      ? rule.targetModelId
-      : null;
-    const resolvedId = target === 'remote'
-      ? (chosenModelId || existingValid || defaultModelForQuickRule(kind, next))
-      : null;
+    if (target === 'auto') {
+      if (!rule) return;
+      rule.enabled = false;
+      rule.targetModelId = null;
+      await saveConfig(next);
+      return;
+    }
 
-    if (target === 'remote' && !resolvedId) {
+    if (target === 'remote' && !(next.models || []).some((m) => m.enabled)) {
       showToast(t('toast.syncFirst'));
       return;
     }
@@ -632,7 +707,7 @@
     if (rule) {
       rule.enabled = true;
       rule.target = target;
-      rule.targetModelId = resolvedId;
+      rule.targetModelId = null;
     } else {
       next.rules.push(kind === 'web_search'
         ? {
@@ -642,19 +717,59 @@
           kind: 'web_search',
           pattern: '',
           target,
-          targetModelId: resolvedId,
+          targetModelId: null,
         }
         : {
           id: 'rule-background-flash',
-          label: 'Background Flash / Tab models',
+          label: 'Background fallback (*flash*, tab_*)',
           enabled: true,
           kind: 'model_pattern',
           pattern: '*flash*, tab_*',
           target,
-          targetModelId: resolvedId,
+          targetModelId: null,
         });
     }
     await saveConfig(next);
+  }
+
+  async function resetRoutingPreset() {
+    if (!config) return;
+    const next = structuredClone(config);
+    const hasRemoteModels = (next.models || []).some((m) => m.enabled);
+    next.masterMode = 'remote';
+    next.autoMapNative = true;
+    next.hideBackgroundInPicker = true;
+    next.hideMappedDuplicatesInPicker = true;
+    next.rules = [
+      {
+        id: 'rule-background-flash',
+        label: 'Background fallback (*flash*, tab_*)',
+        enabled: hasRemoteModels,
+        kind: 'model_pattern',
+        pattern: '*flash*, tab_*',
+        target: hasRemoteModels ? 'remote' : 'account',
+        targetModelId: null,
+      },
+      {
+        id: 'rule-web-search',
+        label: 'Web Search (Grounding)',
+        enabled: false,
+        kind: 'web_search',
+        pattern: '',
+        target: 'account',
+        targetModelId: null,
+      },
+      {
+        id: 'rule-catch-all',
+        label: 'All other native models (*)',
+        enabled: false,
+        kind: 'model_pattern',
+        pattern: '*',
+        target: 'account',
+        targetModelId: null,
+      },
+    ];
+    await saveConfig(next, t('toast.presetRestored'));
   }
 
   function renderNativeTable() {
@@ -680,8 +795,12 @@
       const metaParts = [];
       if (primaryTitle !== m.id) metaParts.push(`<span class="mono">${esc(m.id)}</span>`);
       if (m.hits > 0) metaParts.push(`<span class="mono">${m.hits} req</span>`);
-      if (isRemote) metaParts.push(`<span class="rule-chip rule-chip-remote mono">${esc(m.resolvedModel)}</span>`);
-      if (m.matchedRule) metaParts.push(`<span class="rule-chip">${esc(m.matchedRule)}</span>`);
+      const exactOverride = findExactNativeRule(config, m.id);
+      if (exactOverride?.enabled) {
+        metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
+      } else if (m.matchedRule) {
+        metaParts.push(`<span class="rule-chip">${esc(m.matchedRule)}</span>`);
+      }
 
       return `
         <tr data-native-id="${esc(m.id)}">
@@ -707,6 +826,16 @@
       const nativeId = row.dataset.nativeId;
       const selectEl = row.querySelector('.nm-model');
 
+      row.querySelector('.chip-reset')?.addEventListener('click', async () => {
+        const next = structuredClone(config);
+        removeExactNativeRules(next, nativeId);
+        try {
+          await saveConfig(next, `${nativeId} → auto`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
       row.querySelectorAll('.nm-ovr').forEach((btn) => {
         btn.addEventListener('click', async () => {
           try {
@@ -730,17 +859,67 @@
     });
   }
 
+  function renderAgentRolesCard() {
+    const card = $('agent-roles-card');
+    if (!card || !config) return;
+    card.classList.toggle('hidden', nativeCategory !== 'agent');
+    if (nativeCategory !== 'agent') return;
+
+    const allModels = config.models || [];
+    const hasAnyRole = allModels.some((m) => (m.nativeRoles || []).length > 0);
+    $('btn-clear-roles')?.classList.toggle('hidden', !hasAnyRole);
+
+    const configs = [
+      { role: 'orchestrator', chipsId: 'orch-role-chips', addId: 'add-orch-role' },
+      { role: 'executor', chipsId: 'exec-role-chips', addId: 'add-exec-role' },
+    ];
+
+    for (const c of configs) {
+      const assigned = allModels.filter((m) => (m.nativeRoles || []).includes(c.role));
+      const chipsEl = $(c.chipsId);
+      chipsEl.innerHTML = assigned.length
+        ? assigned.map((m) => `
+            <span class="agent-chip">
+              <span>${esc(m.displayName)}</span>
+              <button type="button" class="agent-chip-del" data-model-id="${esc(m.id)}" data-role="${c.role}" aria-label="Remove ${esc(m.displayName)}">&times;</button>
+            </span>`).join('')
+        : `<span class="muted">${esc(t('roles.none'))}</span>`;
+
+      chipsEl.querySelectorAll('.agent-chip-del').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const next = structuredClone(config);
+          const model = next.models.find((m) => m.id === btn.dataset.modelId);
+          if (model) {
+            model.nativeRoles = (model.nativeRoles || []).filter((r) => r !== btn.dataset.role);
+          }
+          try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        });
+      });
+
+      const available = allModels.filter((m) => m.enabled && !(m.nativeRoles || []).includes(c.role));
+      const selEl = $(c.addId);
+      selEl.disabled = available.length === 0;
+      selEl.innerHTML = [
+        `<option value="">${esc(t('roles.add'))}</option>`,
+        ...available.map((m) => `<option value="${esc(m.id)}">${esc(m.displayName)}</option>`),
+      ].join('');
+    }
+  }
+
   async function refreshNativeModels(force = false) {
+    const tbody = $('native-models-tbody');
+    if (!force && document.activeElement && tbody && tbody.contains(document.activeElement)) {
+      return;
+    }
+    let data;
     try {
-      const tbody = $('native-models-tbody');
-      if (!force && document.activeElement && tbody && tbody.contains(document.activeElement)) {
-        return;
-      }
-      const data = await api('/api/native-models');
-      nativeModelsCache = data.models || [];
-      renderSetupGuide();
-      renderNativeTable();
-    } catch { /* ignore */ }
+      data = await api('/api/native-models');
+    } catch {
+      return;
+    }
+    nativeModelsCache = data.models || [];
+    renderSetupGuide();
+    renderNativeTable();
   }
 
   function renderRules() {
@@ -779,7 +958,7 @@
           </td>
           <td>
             <select class="rule-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Target model for ${esc(r.label)}">
-              ${modelOptionsHtml(r.targetModelId || '')}
+              ${modelOptionsHtml(r.targetModelId || '', t('select.autoMount'))}
             </select>
           </td>
           <td><button type="button" class="btn-icon rule-del" title="${esc(t('action.remove'))}">&times;</button></td>
@@ -802,15 +981,11 @@
         btn.addEventListener('click', async () => {
           const src = btn.dataset.src;
           const r = rule();
-          let targetModelId = r.targetModelId || null;
-          if (src === 'remote' && !targetModelId) {
-            const first = config.models.find((m) => m.enabled);
-            if (!first) {
-              showToast(t('toast.syncFirst'));
-              return;
-            }
-            targetModelId = first.id;
+          if (src === 'remote' && !config.models.some((m) => m.enabled)) {
+            showToast(t('toast.syncFirst'));
+            return;
           }
+          const targetModelId = src === 'remote' ? (r.targetModelId || '') : null;
           try {
             config = await api(`/api/rules/${encodeURIComponent(id)}/target`, {
               method: 'POST',
@@ -850,7 +1025,7 @@
       });
     });
 
-    $('nr-model').innerHTML = modelOptionsHtml('');
+    $('nr-model').innerHTML = modelOptionsHtml('', t('select.autoMount'));
   }
 
   function slugifyRemoteId(name, existingRemotes) {
@@ -987,7 +1162,6 @@
     const q = ($('models-filter')?.value || '').trim().toLowerCase();
     return (config?.models || []).filter((m) => {
       if (extStateFilter === 'enabled' && !m.enabled) return false;
-      if (extStateFilter === 'roles' && !(m.nativeRoles || []).length) return false;
       if (extProviderFilter !== 'all' && m.remoteId !== extProviderFilter) return false;
       if (!q) return true;
       return m.displayName.toLowerCase().includes(q)
@@ -1021,9 +1195,6 @@
 
     const tbody = $('models-tbody');
     const allModels = config?.models || [];
-    const hasAnyRole = allModels.some((m) => (m.nativeRoles || []).length > 0);
-    $('btn-clear-roles')?.classList.toggle('hidden', !hasAnyRole);
-
     const models = visibleExternalModels();
     const toggleAll = $('chk-toggle-all-models');
     if (toggleAll) {
@@ -1031,7 +1202,7 @@
       toggleAll.indeterminate = models.some((m) => m.enabled) && !toggleAll.checked;
     }
 
-    const colSpan = showExtAdvanced ? 6 : 3;
+    const colSpan = showExtAdvanced ? 5 : 2;
     if (!allModels.length) {
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.empty'))}</td></tr>`;
       $('nm-fallback').innerHTML = modelOptionsHtml('');
@@ -1045,10 +1216,12 @@
     tbody.innerHTML = models.map((m) => {
       const fb = (m.fallbackModels || [])[0] || '';
       const roles = m.nativeRoles || [];
-      const hasOrch = roles.includes('orchestrator');
-      const hasExec = roles.includes('executor');
+      const roleChips = [
+        roles.includes('orchestrator') ? '<span class="rule-chip">Orchestrator</span>' : '',
+        roles.includes('executor') ? '<span class="rule-chip">Worker</span>' : '',
+      ].filter(Boolean).join('');
       const hiddenTag = !m.showInPicker && !showExtAdvanced
-        ? ` <span class="rule-chip">${esc(t('ext.hiddenMenu'))}</span>`
+        ? `<span class="rule-chip">${esc(t('ext.hiddenMenu'))}</span>`
         : '';
       return `
         <tr data-model-id="${esc(m.id)}">
@@ -1058,11 +1231,7 @@
               <strong>${esc(m.displayName)}</strong>
               ${isBgModel(m.upstreamModel) ? '<span class="badge badge-neutral" style="margin-left:6px">bg</span>' : ''}
             </div>
-            <div class="model-sub mono">${esc(m.remoteId)} / ${esc(m.upstreamModel)}${hiddenTag}</div>
-          </td>
-          <td>
-            <button type="button" class="role-pill m-role ${hasOrch ? 'is-on' : ''}" data-role="orchestrator">Orchestrator</button>
-            <button type="button" class="role-pill m-role ${hasExec ? 'is-on' : ''}" data-role="executor">Worker</button>
+            <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}${hiddenTag}</div>
           </td>
           <td class="col-adv ${showExtAdvanced ? '' : 'hidden'}">
             <label class="check-inline">
@@ -1091,21 +1260,6 @@
         const next = structuredClone(config);
         next.models.find((m) => m.id === id).showInPicker = e.target.checked;
         try { await saveConfig(next); } catch (err) { showToast(err.message); }
-      });
-
-      row.querySelectorAll('.m-role').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const role = btn.dataset.role;
-          const next = structuredClone(config);
-          const model = next.models.find((m) => m.id === id);
-          model.nativeRoles = model.nativeRoles || [];
-          if (model.nativeRoles.includes(role)) {
-            model.nativeRoles = model.nativeRoles.filter((r) => r !== role);
-          } else {
-            model.nativeRoles.push(role);
-          }
-          try { await saveConfig(next); } catch (err) { showToast(err.message); }
-        });
       });
 
       row.querySelector('.m-fb').addEventListener('change', async (e) => {
@@ -1154,10 +1308,11 @@
       tbody.innerHTML = events.map((ev) => {
         const srcCls = ev.targetKind === 'remote' ? 'badge-remote' : ev.targetKind === 'account' ? 'badge-account' : 'badge-neutral';
         const stCls = ev.status >= 400 ? 'badge-danger' : 'badge-neutral';
+        const wsBadge = ev.isWebSearch ? `<span class="rule-chip rule-chip-search">${esc(t('act.webSearch'))}</span>` : '';
         return `
           <tr>
             <td class="mono muted">${fmtTime(ev.timestampMs)}</td>
-            <td class="mono">${esc(ev.requestedModel)}</td>
+            <td class="mono">${esc(ev.requestedModel)}${wsBadge}</td>
             <td><span class="badge ${srcCls}">${esc(ev.targetKind)}</span></td>
             <td class="mono">${esc(ev.routedTo)}</td>
             <td>${ev.matchedRule ? esc(ev.matchedRule) : '<span class="muted">—</span>'}</td>
@@ -1404,22 +1559,37 @@
       nativeCategory = btn.dataset.cat;
       document.querySelectorAll('.native-cat-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
       renderNativeTable();
+      renderAgentRolesCard();
+    });
+  });
+
+  [
+    { id: 'add-orch-role', role: 'orchestrator' },
+    { id: 'add-exec-role', role: 'executor' },
+  ].forEach(({ id, role }) => {
+    $(id)?.addEventListener('change', async (e) => {
+      const modelId = e.target.value;
+      if (!modelId) return;
+      const next = structuredClone(config);
+      const model = next.models.find((m) => m.id === modelId);
+      if (model) {
+        model.nativeRoles = model.nativeRoles || [];
+        if (!model.nativeRoles.includes(role)) model.nativeRoles.push(role);
+      }
+      try { await saveConfig(next); } catch (err) { showToast(err.message); }
     });
   });
 
   $('native-filter').addEventListener('input', renderNativeTable);
   $('btn-refresh-native').addEventListener('click', () => refreshNativeModels(true));
 
-  $('qr-search-acc')?.addEventListener('click', () => setQuickRule('web_search', 'account', null).catch((e) => showToast(e.message)));
-  $('qr-search-rem')?.addEventListener('click', () => setQuickRule('web_search', 'remote', null).catch((e) => showToast(e.message)));
-  $('qr-search-model')?.addEventListener('change', (e) => {
-    if (e.target.value) setQuickRule('web_search', 'remote', e.target.value).catch((err) => showToast(err.message));
-  });
-  $('qr-bg-acc')?.addEventListener('click', () => setQuickRule('bg_flash', 'account', null).catch((e) => showToast(e.message)));
-  $('qr-bg-rem')?.addEventListener('click', () => setQuickRule('bg_flash', 'remote', null).catch((e) => showToast(e.message)));
-  $('qr-bg-model')?.addEventListener('change', (e) => {
-    if (e.target.value) setQuickRule('bg_flash', 'remote', e.target.value).catch((err) => showToast(err.message));
-  });
+  $('qr-search-auto')?.addEventListener('click', () => setQuickRule('web_search', 'auto').catch((e) => showToast(e.message)));
+  $('qr-search-acc')?.addEventListener('click', () => setQuickRule('web_search', 'account').catch((e) => showToast(e.message)));
+  $('qr-search-rem')?.addEventListener('click', () => setQuickRule('web_search', 'remote').catch((e) => showToast(e.message)));
+  $('qr-bg-auto')?.addEventListener('click', () => setQuickRule('bg_flash', 'auto').catch((e) => showToast(e.message)));
+  $('qr-bg-acc')?.addEventListener('click', () => setQuickRule('bg_flash', 'account').catch((e) => showToast(e.message)));
+  $('qr-bg-rem')?.addEventListener('click', () => setQuickRule('bg_flash', 'remote').catch((e) => showToast(e.message)));
+  $('btn-reset-routing')?.addEventListener('click', () => resetRoutingPreset().catch((e) => showToast(e.message)));
 
   $('btn-batch-remote')?.addEventListener('click', async () => {
     const rows = visibleNativeModels();
@@ -1430,13 +1600,20 @@
       showToast(t('toast.syncFirst'));
       return;
     }
+    const bgRule = next.rules.find((r) => r.id === 'rule-background-flash')
+      || next.rules.find((r) => r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*'));
+    const bgFallbackId = bgRule?.target === 'remote' && bgRule.targetModelId && enabled.some((em) => em.id === bgRule.targetModelId)
+      ? bgRule.targetModelId
+      : null;
     for (const m of rows) {
-      const exact = next.rules.find(
-        (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === m.id.toLowerCase(),
-      );
-      const exactRemote = enabled.find((em) => em.upstreamModel.toLowerCase() === m.id.toLowerCase());
+      const exactRemote = findExactRemoteModel(next, m.id);
+      if (next.autoMapNative !== false && exactRemote && !hasBlockingAccountWildcard(next, m.id)) {
+        removeExactNativeRules(next, m.id);
+        continue;
+      }
+      const exact = findExactNativeRule(next, m.id);
       const keepValid = exact?.targetModelId && enabled.some((em) => em.id === exact.targetModelId) ? exact.targetModelId : null;
-      const targetModelId = exactRemote?.id || keepValid || enabled[0].id;
+      const targetModelId = exactRemote?.id || keepValid || (m.isBackground ? bgFallbackId : null) || enabled[0].id;
       if (exact) {
         exact.enabled = true;
         exact.target = 'remote';
