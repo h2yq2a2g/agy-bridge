@@ -161,6 +161,28 @@ pub struct InterceptRule {
     pub target_model_id: Option<String>,
 }
 
+/// Custom desktop background image overlay injected into Antigravity via loopback CDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WallpaperConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub opacity: u8,
+    pub blur_px: u8,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            filename: None,
+            opacity: default_wallpaper_opacity(),
+            blur_px: 0,
+        }
+    }
+}
+
 /// Root configuration stored in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -182,6 +204,8 @@ pub struct BridgeConfig {
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_resources: Option<String>,
+    #[serde(default)]
+    pub wallpaper: WallpaperConfig,
     pub remotes: Vec<RemoteConfig>,
     pub models: Vec<CustomModelConfig>,
     pub rules: Vec<InterceptRule>,
@@ -198,6 +222,7 @@ impl Default for BridgeConfig {
             hide_mapped_duplicates_in_picker: true,
             group_thinking_levels: true,
             antigravity_resources: None,
+            wallpaper: WallpaperConfig::default(),
             remotes: vec![RemoteConfig {
                 id: "cpa".to_owned(),
                 name: "CLIProxyAPI (Local)".to_owned(),
@@ -315,6 +340,29 @@ impl BridgeConfig {
             }
         }
 
+        if !(1..=80).contains(&self.wallpaper.opacity) {
+            return Err(BridgeError::InvalidConfig(
+                "wallpaper opacity must be between 1 and 80".to_owned(),
+            ));
+        }
+        if self.wallpaper.blur_px > 32 {
+            return Err(BridgeError::InvalidConfig(
+                "wallpaper blurPx must be between 0 and 32".to_owned(),
+            ));
+        }
+        if let Some(ref filename) = self.wallpaper.filename {
+            let trimmed = filename.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                return Err(BridgeError::InvalidConfig(
+                    "invalid wallpaper filename".to_owned(),
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -335,6 +383,8 @@ impl BridgeConfig {
         for remote in &mut out.remotes {
             remote.api_key.clear();
         }
+        out.wallpaper.enabled = false;
+        out.wallpaper.filename = None;
         out
     }
 }
@@ -457,6 +507,10 @@ const fn default_context_window() -> u32 {
 
 const fn default_max_output() -> u32 {
     65_536
+}
+
+const fn default_wallpaper_opacity() -> u8 {
+    22
 }
 
 #[cfg(test)]

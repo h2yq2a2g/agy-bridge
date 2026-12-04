@@ -494,6 +494,45 @@
         </label>
       </div>
 
+      <div class="section-head spacer-top">
+        <div>
+          <h2 data-i18n="wp.title">Antigravity Background</h2>
+          <p class="muted" data-i18n="wp.desc">Display a custom image, animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.</p>
+        </div>
+      </div>
+
+      <div class="card wallpaper-card">
+        <div class="wp-top">
+          <div class="wp-preview" id="wp-preview">
+            <img id="wp-preview-img" class="hidden" alt="" />
+            <video id="wp-preview-video" class="hidden" autoplay loop muted playsinline></video>
+            <span id="wp-preview-empty" class="muted" data-i18n="wp.noImage">No media</span>
+          </div>
+          <div class="wp-controls">
+            <input type="file" id="wp-file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" class="hidden" />
+            <div class="inline-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-wp-choose" data-i18n="wp.choose">Choose Image / Video</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-wp-remove" data-i18n="wp.remove">Remove</button>
+            </div>
+            <label class="check-inline">
+              <input type="checkbox" id="chk-wp-enabled" />
+              <span data-i18n="wp.enable">Enable background</span>
+            </label>
+            <div class="wp-sliders">
+              <label class="wp-slider-row">
+                <span class="wp-slider-label"><span data-i18n="wp.opacity">Visibility</span> <strong class="mono" id="wp-opacity-val">22%</strong></span>
+                <input type="range" id="wp-opacity" min="5" max="60" value="22" />
+              </label>
+              <label class="wp-slider-row">
+                <span class="wp-slider-label"><span data-i18n="wp.blur">Blur</span> <strong class="mono" id="wp-blur-val">0px</strong></span>
+                <input type="range" id="wp-blur" min="0" max="20" value="0" />
+              </label>
+            </div>
+            <p class="muted wp-hint hidden" id="wp-relaunch-hint" data-i18n="wp.relaunchHint">Click "Launch Antigravity" above once after enabling so agy-bridge can inject the background.</p>
+          </div>
+        </div>
+      </div>
+
       <details class="disclosure spacer-top" id="advanced-settings-details">
         <summary class="disclosure-summary">
           <div class="disclosure-title">

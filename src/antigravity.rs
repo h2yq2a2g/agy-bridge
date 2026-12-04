@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -26,7 +27,17 @@ pub struct AntigravityStatus {
     pub has_asar: bool,
     pub detected_log_route: Option<String>,
     pub proxy_connected: Option<bool>,
+    pub cdp_active: bool,
     pub proxy_url: String,
+}
+
+/// Bind and immediately release an ephemeral `127.0.0.1` port for loopback CDP injection.
+#[must_use]
+pub fn reserve_loopback_port() -> Option<u16> {
+    TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
 }
 
 /// Inspect the local machine for a standalone Antigravity Desktop installation.
@@ -43,6 +54,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             has_asar: resources.join("app.asar").is_file(),
             detected_log_route: log_route,
             proxy_connected,
+            cdp_active: false,
             proxy_url: proxy_url.to_owned(),
         },
         None => AntigravityStatus {
@@ -53,6 +65,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             has_asar: false,
             detected_log_route: log_route,
             proxy_connected,
+            cdp_active: false,
             proxy_url: proxy_url.to_owned(),
         },
     }
@@ -66,7 +79,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
-    launch_with_proxy_with_logs(explicit_resources, proxy_url, None)
+    launch_with_proxy_options(explicit_resources, proxy_url, None, None)
 }
 
 /// Launch Antigravity Desktop silently (no console window) and stream stdout/stderr into `logs`.
@@ -77,6 +90,19 @@ pub fn launch_with_proxy_with_logs(
     explicit_resources: Option<&str>,
     proxy_url: &str,
     logs: Option<Arc<RuntimeLog>>,
+) -> Result<String> {
+    launch_with_proxy_options(explicit_resources, proxy_url, logs, None)
+}
+
+/// Launch Antigravity Desktop silently with proxy env vars, optional logs, and optional loopback CDP port.
+///
+/// # Errors
+/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
+pub fn launch_with_proxy_options(
+    explicit_resources: Option<&str>,
+    proxy_url: &str,
+    logs: Option<Arc<RuntimeLog>>,
+    cdp_port: Option<u16>,
 ) -> Result<String> {
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
@@ -93,6 +119,10 @@ pub fn launch_with_proxy_with_logs(
         .env("AICODE_ENDPOINT_URL", proxy_url)
         .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
         .stdin(Stdio::null());
+    if let Some(port) = cdp_port.filter(|&p| p > 0) {
+        cmd.arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-address=127.0.0.1");
+    }
 
     #[cfg(windows)]
     {

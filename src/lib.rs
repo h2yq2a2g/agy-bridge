@@ -12,14 +12,17 @@ pub mod telemetry;
 pub mod tray;
 pub mod updater;
 pub mod vault;
+pub mod wallpaper;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use rand::RngCore;
 use tokio::net::TcpListener;
@@ -55,6 +58,12 @@ pub struct AppState {
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
     bound_port: AtomicU16,
+    cdp_port: AtomicU16,
+    cdp_generation: AtomicU64,
+    wallpaper_rev: AtomicU64,
+    wallpaper_file_rev: AtomicU64,
+    wallpaper_media_token: String,
+    wallpaper_notify: Arc<Notify>,
     require_auth: bool,
     shutdown: Arc<Notify>,
     pub http: reqwest::Client,
@@ -105,6 +114,12 @@ impl AppState {
             login_codes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             bound_port: AtomicU16::new(port),
+            cdp_port: AtomicU16::new(0),
+            cdp_generation: AtomicU64::new(0),
+            wallpaper_rev: AtomicU64::new(1),
+            wallpaper_file_rev: AtomicU64::new(1),
+            wallpaper_media_token: random_hex(16),
+            wallpaper_notify: Arc::new(Notify::new()),
             require_auth,
             shutdown,
             http,
@@ -156,6 +171,141 @@ impl AppState {
     #[must_use]
     pub fn proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.bound_port())
+    }
+
+    /// Directory where `config.json` and local assets (like uploaded wallpaper) live.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        self.store.data_dir()
+    }
+
+    /// Active loopback CDP port if Antigravity was launched with background injection enabled.
+    #[must_use]
+    pub fn cdp_port(&self) -> u16 {
+        self.cdp_port.load(Ordering::Acquire)
+    }
+
+    /// Shared-secret query token authorizing loopback `/wallpaper-media` reads.
+    #[must_use]
+    pub fn wallpaper_media_token(&self) -> &str {
+        &self.wallpaper_media_token
+    }
+
+    /// Versioned loopback URL for serving large/video wallpapers into Antigravity.
+    #[must_use]
+    pub fn wallpaper_media_url(&self) -> String {
+        format!(
+            "{}/wallpaper-media?k={}&v={}",
+            self.proxy_url(),
+            self.wallpaper_media_token,
+            self.wallpaper_file_rev.load(Ordering::Acquire)
+        )
+    }
+
+    /// Notify the running CDP background watcher to re-evaluate wallpaper CSS immediately.
+    pub fn bump_wallpaper_rev(&self) {
+        self.wallpaper_rev.fetch_add(1, Ordering::AcqRel);
+        self.wallpaper_notify.notify_waiters();
+    }
+
+    /// Increment both file version (forcing `<video>` source reload) and CSS revision.
+    pub fn bump_wallpaper_file_rev(&self) {
+        self.wallpaper_file_rev.fetch_add(1, Ordering::AcqRel);
+        self.bump_wallpaper_rev();
+    }
+
+    /// Launch Antigravity connected to the local proxy, optionally enabling loopback CDP
+    /// wallpaper injection when custom background is enabled and an image exists.
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError::Antigravity`] if launching Antigravity fails.
+    pub fn launch_antigravity_app(self: &Arc<Self>) -> Result<String> {
+        let cfg = self.config_snapshot();
+        let wants_cdp = cfg.wallpaper.enabled
+            && cfg
+                .wallpaper
+                .filename
+                .as_deref()
+                .and_then(|name| wallpaper::wallpaper_path(self.data_dir(), name))
+                .is_some_and(|p| p.is_file());
+        let chosen_cdp = if wants_cdp {
+            antigravity::reserve_loopback_port()
+        } else {
+            None
+        };
+
+        let exe = antigravity::launch_with_proxy_options(
+            cfg.antigravity_resources.as_deref(),
+            &self.proxy_url(),
+            Some(Arc::clone(&self.logs)),
+            chosen_cdp,
+        )?;
+
+        self.reset_auto_sync_cooldown();
+        let cdp_gen = self.cdp_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(port) = chosen_cdp {
+            self.cdp_port.store(port, Ordering::Release);
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut applied: HashMap<String, (String, u64)> = HashMap::new();
+                let mut cached_rev = 0_u64;
+                let mut cached_js = String::new();
+                let started = Instant::now();
+                let mut consecutive_failures = 0_u8;
+
+                loop {
+                    if state.cdp_generation.load(Ordering::Acquire) != cdp_gen {
+                        break;
+                    }
+                    let rev = state.wallpaper_rev.load(Ordering::Acquire);
+                    if rev != cached_rev {
+                        let snap = state.config_snapshot();
+                        let media_url = state.wallpaper_media_url();
+                        cached_js = wallpaper::build_injection_js(
+                            &snap.wallpaper,
+                            state.data_dir(),
+                            Some(&media_url),
+                        );
+                        cached_rev = rev;
+                    }
+                    match wallpaper::sync_cdp_targets(
+                        &state.http,
+                        port,
+                        &cached_js,
+                        cached_rev,
+                        &mut applied,
+                    )
+                    .await
+                    {
+                        Ok(_) => consecutive_failures = 0,
+                        Err(_) => {
+                            if started.elapsed() >= Duration::from_secs(45) {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                if consecutive_failures >= 6 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let poll_interval = if started.elapsed() < Duration::from_secs(30) {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    tokio::select! {
+                        _ = state.wallpaper_notify.notified() => {}
+                        _ = tokio::time::sleep(poll_interval) => {}
+                    }
+                }
+                if state.cdp_generation.load(Ordering::Acquire) == cdp_gen {
+                    state.cdp_port.store(0, Ordering::Release);
+                }
+            });
+        } else {
+            self.cdp_port.store(0, Ordering::Release);
+        }
+
+        Ok(exe)
     }
 
     /// Whether `/api/*` enforces the local session cookie.
@@ -340,6 +490,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/update/install", post(api::install_update))
         .route("/api/antigravity", get(api::get_antigravity))
         .route("/api/antigravity/launch", post(api::launch_antigravity))
+        .route(
+            "/api/wallpaper",
+            post(api::upload_wallpaper)
+                .delete(api::delete_wallpaper)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
+        )
+        .route(
+            "/api/wallpaper/blur",
+            post(api::upload_blurred_wallpaper)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_BLURRED_WALLPAPER_BYTES)),
+        )
+        .route("/api/wallpaper/image", get(api::get_wallpaper_image))
+        .route("/wallpaper-media", get(api::serve_wallpaper_media))
         .route("/api/export", get(api::export_config))
         .fallback(proxy::handle_proxy)
         .with_state(state)

@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use agy_bridge::antigravity::{detect_status, launch_with_proxy, launch_with_proxy_with_logs};
+use agy_bridge::antigravity::{detect_status, launch_with_proxy};
 use agy_bridge::config::ConfigStore;
 use agy_bridge::logs::{RuntimeLog, RuntimeLogLayer};
 use agy_bridge::{AppState, serve, tray, updater};
@@ -135,12 +135,7 @@ async fn main() -> anyhow::Result<()> {
                 let launch_state = Arc::clone(&state);
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let cfg = launch_state.config_snapshot();
-                    if let Err(err) = launch_with_proxy_with_logs(
-                        cfg.antigravity_resources.as_deref(),
-                        &launch_state.proxy_url(),
-                        Some(Arc::clone(&launch_state.logs)),
-                    ) {
+                    if let Err(err) = launch_state.launch_antigravity_app() {
                         tracing::error!(error = %err, "auto-launch failed");
                     }
                 });

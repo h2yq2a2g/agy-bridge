@@ -1,21 +1,26 @@
 //! Embedded Web UI serving and local control-plane JSON API (`/api/*`).
 
 use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Response, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
+use futures_util::stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::AppState;
-use crate::antigravity::{detect_status, launch_with_proxy_with_logs};
+use crate::antigravity::detect_status;
 use crate::catalog::is_background_model;
+use crate::wallpaper;
 use crate::config::{
     AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
 };
@@ -155,9 +160,13 @@ pub async fn put_config(
         return err;
     }
     let existing = state.config_snapshot();
+    let wallpaper_changed = incoming.wallpaper != existing.wallpaper;
     ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
     if let Err(err) = state.update_config(incoming) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    if wallpaper_changed {
+        state.bump_wallpaper_rev();
     }
     let saved = state.config_snapshot();
     Json(saved.redacted()).into_response()
@@ -586,7 +595,8 @@ pub async fn get_antigravity(State(state): State<Arc<AppState>>, headers: Header
         return err;
     }
     let cfg = state.config_snapshot();
-    let status = detect_status(cfg.antigravity_resources.as_deref(), &state.proxy_url());
+    let mut status = detect_status(cfg.antigravity_resources.as_deref(), &state.proxy_url());
+    status.cdp_active = state.cdp_port() != 0;
     Json(status).into_response()
 }
 
@@ -595,18 +605,267 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
+    match state.launch_antigravity_app() {
+        Ok(exe) => Json(json!({
+            "ok": true,
+            "executable": exe,
+            "cdpActive": state.cdp_port() != 0
+        }))
+        .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+/// `POST /api/wallpaper` — upload an Antigravity custom background image (`<= 8 MiB`).
+pub async fn upload_wallpaper(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let filename = match wallpaper::save_wallpaper_bytes(state.data_dir(), content_type, &body) {
+        Ok(name) => name,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+
+    let mut cfg = state.config_snapshot();
+    cfg.wallpaper.filename = Some(filename);
+    cfg.wallpaper.enabled = true;
+    if let Err(err) = state.update_config(cfg) {
+        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    state.bump_wallpaper_file_rev();
+    Json(state.config_snapshot().redacted()).into_response()
+}
+
+/// Query params for `POST /api/wallpaper/blur?px=...`.
+#[derive(Debug, Deserialize)]
+pub struct WallpaperBlurQuery {
+    pub px: u8,
+}
+
+/// `POST /api/wallpaper/blur?px=...` — save a pre-rendered blurred copy of the active static image.
+pub async fn upload_blurred_wallpaper(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WallpaperBlurQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
     let cfg = state.config_snapshot();
-    match launch_with_proxy_with_logs(
-        cfg.antigravity_resources.as_deref(),
-        &state.proxy_url(),
-        Some(Arc::clone(&state.logs)),
-    ) {
-        Ok(exe) => {
-            state.reset_auto_sync_cooldown();
-            Json(json!({ "ok": true, "executable": exe })).into_response()
+    let is_static = cfg
+        .wallpaper
+        .filename
+        .as_deref()
+        .is_some_and(wallpaper::is_static_image_filename);
+    if !is_static {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "pre-rendered blur only applies to static image wallpapers",
+        );
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match wallpaper::save_blurred_wallpaper_bytes(state.data_dir(), query.px, content_type, &body) {
+        Ok(filename) => {
+            state.bump_wallpaper_rev();
+            Json(json!({ "ok": true, "filename": filename })).into_response()
         }
         Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
+}
+
+/// `DELETE /api/wallpaper` — remove the stored background image/video and disable the overlay.
+pub async fn delete_wallpaper(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let mut cfg = state.config_snapshot();
+    let old_file = cfg.wallpaper.filename.take();
+    cfg.wallpaper.enabled = false;
+    wallpaper::delete_wallpaper_file(state.data_dir(), old_file.as_deref());
+    if let Err(err) = state.update_config(cfg) {
+        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    state.bump_wallpaper_file_rev();
+    Json(state.config_snapshot().redacted()).into_response()
+}
+
+/// Query params for loopback `/wallpaper-media?k=...`.
+#[derive(Debug, Deserialize)]
+pub struct WallpaperMediaQuery {
+    pub k: String,
+}
+
+const MEDIA_STREAM_CHUNK: usize = 64 * 1024;
+
+fn parse_byte_range(headers: &HeaderMap, total_len: u64) -> Option<std::result::Result<(u64, u64), ()>> {
+    let raw = headers.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some(Ok((start, total_len - 1)));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end = if end_str.trim().is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end: u64 = end_str.trim().parse().ok()?;
+        if parsed_end < start {
+            return Some(Err(()));
+        }
+        parsed_end.min(total_len - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+async fn open_file_range_stream(path: PathBuf, start: u64, len: u64) -> std::io::Result<Body> {
+    let mut file = tokio::fs::File::open(&path).await?;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await?;
+    }
+    let body_stream = stream::unfold((file, len), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = usize::try_from(remaining.min(MEDIA_STREAM_CHUNK as u64))
+            .unwrap_or(MEDIA_STREAM_CHUNK);
+        let mut buf = vec![0_u8; to_read];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                let next_rem = remaining.saturating_sub(n as u64);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (file, next_rem)))
+            }
+            Err(err) => Some((Err(err), (file, 0))),
+        }
+    });
+    Ok(Body::from_stream(body_stream))
+}
+
+async fn serve_file_with_range(
+    path: PathBuf,
+    mime: &'static str,
+    headers: &HeaderMap,
+    allow_cors: bool,
+    cache_control: &'static str,
+) -> Response<Body> {
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total = meta.len();
+    let add_common = |mut builder: axum::http::response::Builder| {
+        builder = builder
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, cache_control);
+        if allow_cors {
+            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        }
+        builder
+    };
+
+    match parse_byte_range(headers, total) {
+        Some(Ok((start, end))) => {
+            let slice_len = end - start + 1;
+            let Ok(body) = open_file_range_stream(path, start, slice_len).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let content_range = format!("bytes {start}-{end}/{total}");
+            add_common(
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, content_range)
+                    .header(header::CONTENT_LENGTH, slice_len.to_string()),
+            )
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Some(Err(())) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"));
+            if allow_cors {
+                builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+            }
+            builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        None => {
+            let Ok(body) = open_file_range_stream(path, 0, total).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            add_common(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, total.to_string()),
+            )
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+fn configured_wallpaper_path(state: &AppState) -> Option<(PathBuf, &'static str)> {
+    let cfg = state.config_snapshot();
+    let filename = cfg.wallpaper.filename.as_deref()?;
+    let path = wallpaper::wallpaper_path(state.data_dir(), filename)?;
+    Some((path, wallpaper::mime_for_filename(filename)))
+}
+
+/// `GET /api/wallpaper/image` — serve the saved wallpaper image/video for Web UI preview.
+pub async fn get_wallpaper_image(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let Some((path, mime)) = configured_wallpaper_path(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(path, mime, &headers, false, "no-store").await
+}
+
+/// `GET /wallpaper-media?k=...` — loopback Range-capable media endpoint for injected Antigravity `<video>`.
+pub async fn serve_wallpaper_media(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WallpaperMediaQuery>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !is_loopback_host(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if query.k != state.wallpaper_media_token() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((path, mime)) = configured_wallpaper_path(&state) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(path, mime, &headers, true, "private, max-age=3600").await
 }
 
 /// `GET /api/export` — export configuration JSON with all API keys stripped.
@@ -842,5 +1101,60 @@ mod tests {
         assert!(cfg.models[0].enabled);
         assert!(cfg.models[2].enabled);
         assert!(cfg.models[3].enabled);
+    }
+
+    #[tokio::test]
+    async fn serve_file_with_range_supports_full_and_partial_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("sample.mp4");
+        tokio::fs::write(&file_path, b"0123456789abcdef")
+            .await
+            .expect("write sample");
+
+        let full = serve_file_with_range(
+            file_path.clone(),
+            "video/mp4",
+            &HeaderMap::new(),
+            true,
+            "private, max-age=3600",
+        )
+        .await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(full.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(full.headers()[header::CACHE_CONTROL], "private, max-age=3600");
+        let full_body = axum::body::to_bytes(full.into_body(), 1024).await.expect("body");
+        assert_eq!(full_body.as_ref(), b"0123456789abcdef");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::RANGE, "bytes=4-7".parse().expect("range"));
+        let partial = serve_file_with_range(
+            file_path.clone(),
+            "video/mp4",
+            &hdrs,
+            false,
+            "no-store",
+        )
+        .await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 4-7/16");
+        assert_eq!(partial.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!partial.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        let partial_body = axum::body::to_bytes(partial.into_body(), 1024).await.expect("body");
+        assert_eq!(partial_body.as_ref(), b"4567");
+
+        let mut oob_hdrs = HeaderMap::new();
+        oob_hdrs.insert(header::RANGE, "bytes=99-120".parse().expect("range"));
+        let oob = serve_file_with_range(
+            file_path,
+            "video/mp4",
+            &oob_hdrs,
+            true,
+            "private, max-age=3600",
+        )
+        .await;
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(oob.headers()[header::CONTENT_RANGE], "bytes */16");
+        assert_eq!(oob.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     }
 }

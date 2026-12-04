@@ -154,6 +154,16 @@
       'set.menuTitle': 'Antigravity Menu & Auto-Match',
       'set.menuDesc': 'Routing applies immediately. Reload Antigravity if you change menu options.',
       'set.advTitle': 'Advanced & Bridge Settings',
+      'wp.title': 'Antigravity Background',
+      'wp.desc': 'Display a custom image, animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.',
+      'wp.noImage': 'No media',
+      'wp.choose': 'Choose Image / Video',
+      'wp.remove': 'Remove',
+      'wp.enable': 'Enable background',
+      'wp.opacity': 'Visibility',
+      'wp.blur': 'Blur',
+      'wp.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject the background.',
+      'wp.savedHint': 'Background saved — click "Launch Antigravity" above to apply it.',
       'set.agyTitle': 'Antigravity App',
       'set.agyDesc': 'Launch Antigravity connected to this bridge without modifying its app files.',
       'set.export': 'Export Config',
@@ -354,6 +364,16 @@
       'set.menuTitle': 'Menu Antigravity & Tự động khớp',
       'set.menuDesc': 'Điều hướng có hiệu lực ngay; cần Reload Antigravity nếu đổi tùy chọn hiển thị menu.',
       'set.advTitle': 'Cài đặt nâng cao',
+      'wp.title': 'Ảnh nền Antigravity',
+      'wp.desc': 'Hiển thị ảnh tĩnh, GIF động hoặc video lặp (MP4/WebM) làm nền Antigravity mà không chỉnh sửa file gốc của app.',
+      'wp.noImage': 'Chưa có ảnh/video',
+      'wp.choose': 'Chọn ảnh / video',
+      'wp.remove': 'Xóa nền',
+      'wp.enable': 'Bật ảnh nền',
+      'wp.opacity': 'Độ hiện ảnh',
+      'wp.blur': 'Làm mờ (Blur)',
+      'wp.relaunchHint': 'Sau khi bật ảnh nền, bấm "Mở Antigravity" ở góc trên 1 lần để cầu nối áp ảnh vào app.',
+      'wp.savedHint': 'Đã lưu ảnh nền — bấm "Mở Antigravity" ở góc trên để áp vào app.',
       'set.agyTitle': 'Ứng dụng Antigravity',
       'set.agyDesc': 'Mở Antigravity kết nối sẵn qua cầu nối mà không chỉnh sửa file cài đặt.',
       'set.export': 'Xuất cấu hình',
@@ -417,6 +437,8 @@
   let extProviderFilter = 'all';
   let showUnusedBgMismatches = false;
   let antigravityPollTick = 0;
+  let cdpActive = false;
+  let wallpaperImageRev = 1;
   let setupDismissed = localStorage.getItem('agy_bridge_setup_dismissed') === '1';
   const expandedRemoteEdits = new Set();
   const remoteStatusMap = {};
@@ -1651,6 +1673,8 @@
             ? t('set.connBypass')
             : '—';
       }
+      cdpActive = !!st.cdpActive;
+      renderWallpaper();
       $('proxy-bypass-banner')?.classList.toggle('hidden', st.proxyConnected !== false);
       if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
         $('route-badge').textContent = st.detectedLogRoute;
@@ -1772,12 +1796,157 @@
     }
   }
 
+  function isVideoFilename(name) {
+    return /\.(mp4|webm)$/i.test(String(name || '').trim());
+  }
+
+  function isStaticImageFilename(name) {
+    return /\.(png|jpe?g|webp)$/i.test(String(name || '').trim());
+  }
+
+  let blurRenderSeq = 0;
+
+  async function renderAndUploadBlurredImage(blurPx) {
+    const px = Number(blurPx) || 0;
+    if (px <= 0 || !isStaticImageFilename(config?.wallpaper?.filename)) return;
+    const seq = ++blurRenderSeq;
+    const src = `/api/wallpaper/image?v=${wallpaperImageRev}`;
+    const img = await new Promise((resolve) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => resolve(null);
+      el.src = src;
+    });
+    if (!img || seq !== blurRenderSeq || !img.naturalWidth || !img.naturalHeight) return;
+
+    const maxDim = Math.max(img.naturalWidth, img.naturalHeight);
+    const scale = Math.min(1, 1920 / maxDim);
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const pad = Math.round(px * 2);
+    const padded = document.createElement('canvas');
+    padded.width = w + pad * 2;
+    padded.height = h + pad * 2;
+    const pctx = padded.getContext('2d');
+    if (pctx) {
+      pctx.drawImage(img, 0, 0, padded.width, padded.height);
+      pctx.drawImage(img, pad, pad, w, h);
+      ctx.filter = `blur(${px}px)`;
+      ctx.drawImage(padded, -pad, -pad);
+    } else {
+      ctx.filter = `blur(${px}px)`;
+      ctx.drawImage(img, 0, 0, w, h);
+    }
+
+    const toBlob = (mime, quality) => new Promise((resolve) => {
+      canvas.toBlob((b) => resolve(b), mime, quality);
+    });
+    let blob = await toBlob('image/webp', 0.9);
+    if (!blob || blob.type !== 'image/webp') {
+      blob = await toBlob('image/png');
+    }
+    if (!blob || seq !== blurRenderSeq) return;
+
+    const res = await fetch(`/api/wallpaper/blur?px=${encodeURIComponent(px)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': blob.type || 'image/webp' },
+      body: blob,
+    });
+    if (res.status === 401) {
+      $('auth-banner')?.classList.remove('hidden');
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+  }
+
+  function guessMediaMime(file) {
+    if (file?.type) return file.type;
+    const n = String(file?.name || '').toLowerCase();
+    if (n.endsWith('.mp4')) return 'video/mp4';
+    if (n.endsWith('.webm')) return 'video/webm';
+    if (n.endsWith('.gif')) return 'image/gif';
+    if (n.endsWith('.webp')) return 'image/webp';
+    if (n.endsWith('.jpg') || n.endsWith('.jpeg')) return 'image/jpeg';
+    if (n.endsWith('.png')) return 'image/png';
+    return 'application/octet-stream';
+  }
+
+  function renderWallpaper() {
+    if (!config) return;
+    const wp = config.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+    const hasImg = !!wp.filename;
+    const isVideo = hasImg && isVideoFilename(wp.filename);
+    const imgEl = $('wp-preview-img');
+    const vidEl = $('wp-preview-video');
+    const emptyEl = $('wp-preview-empty');
+    if (imgEl && vidEl && emptyEl) {
+      const mediaPath = `/api/wallpaper/image?v=${wallpaperImageRev}`;
+      if (!hasImg) {
+        imgEl.removeAttribute('src');
+        imgEl.dataset.rev = '';
+        imgEl.classList.add('hidden');
+        try { vidEl.pause(); } catch { /* ignore */ }
+        vidEl.removeAttribute('src');
+        vidEl.dataset.rev = '';
+        vidEl.classList.add('hidden');
+        emptyEl.classList.remove('hidden');
+      } else if (isVideo) {
+        imgEl.removeAttribute('src');
+        imgEl.dataset.rev = '';
+        imgEl.classList.add('hidden');
+        if (vidEl.dataset.rev !== String(wallpaperImageRev)) {
+          vidEl.dataset.rev = String(wallpaperImageRev);
+          vidEl.src = mediaPath;
+        }
+        vidEl.classList.remove('hidden');
+        vidEl.play?.().catch(() => {});
+        emptyEl.classList.add('hidden');
+      } else {
+        try { vidEl.pause(); } catch { /* ignore */ }
+        vidEl.removeAttribute('src');
+        vidEl.dataset.rev = '';
+        vidEl.classList.add('hidden');
+        if (imgEl.dataset.rev !== String(wallpaperImageRev)) {
+          imgEl.dataset.rev = String(wallpaperImageRev);
+          imgEl.src = mediaPath;
+        }
+        imgEl.classList.remove('hidden');
+        emptyEl.classList.add('hidden');
+      }
+    }
+    if ($('btn-wp-remove')) $('btn-wp-remove').classList.toggle('hidden', !hasImg);
+    if ($('chk-wp-enabled')) {
+      $('chk-wp-enabled').checked = !!wp.enabled;
+      $('chk-wp-enabled').disabled = !hasImg;
+    }
+    const opacity = wp.opacity ?? 22;
+    const blur = wp.blurPx ?? 0;
+    if ($('wp-opacity')) $('wp-opacity').value = opacity;
+    if ($('wp-opacity-val')) $('wp-opacity-val').textContent = `${opacity}%`;
+    if ($('wp-blur')) $('wp-blur').value = blur;
+    if ($('wp-blur-val')) $('wp-blur-val').textContent = `${blur}px`;
+    if ($('wp-relaunch-hint')) {
+      $('wp-relaunch-hint').classList.toggle('hidden', !(wp.enabled && hasImg && !cdpActive));
+    }
+  }
+
   function renderSettings() {
     if (!config) return;
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
     if ($('chk-hide-bg')) $('chk-hide-bg').checked = config.hideBackgroundInPicker !== false;
+    renderWallpaper();
     $('cfg-port').value = config.server.port;
     $('cfg-timeout').value = config.server.upstreamTimeoutSec;
     $('cfg-agy-path').value = config.antigravityResources || '';
@@ -1854,6 +2023,8 @@
   async function triggerLaunch() {
     try {
       const res = await api('/api/antigravity/launch', { method: 'POST' });
+      cdpActive = !!res.cdpActive;
+      renderWallpaper();
       showToast(`Launched ${res.executable}`);
       setTimeout(refreshAntigravity, 3500);
     } catch (err) { showToast(err.message); }
@@ -2099,6 +2270,87 @@
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) { showToast(err.message); }
+  });
+
+  $('btn-wp-choose')?.addEventListener('click', () => $('wp-file')?.click());
+
+  $('wp-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const res = await fetch('/api/wallpaper', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': guessMediaMime(file) },
+        body: file,
+      });
+      if (res.status === 401) {
+        $('auth-banner').classList.remove('hidden');
+        throw new Error('Unauthorized');
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      wallpaperImageRev += 1;
+      blurRenderSeq += 1;
+      config = data;
+      renderSettings();
+      if ((config.wallpaper?.blurPx || 0) > 0 && isStaticImageFilename(config.wallpaper?.filename)) {
+        await renderAndUploadBlurredImage(config.wallpaper.blurPx).catch(() => {});
+      }
+      showToast(cdpActive ? t('toast.saved') : t('wp.savedHint'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('btn-wp-remove')?.addEventListener('click', async () => {
+    try {
+      blurRenderSeq += 1;
+      config = await api('/api/wallpaper', { method: 'DELETE' });
+      wallpaperImageRev += 1;
+      renderSettings();
+      showToast(t('toast.saved'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('chk-wp-enabled')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+    next.wallpaper.enabled = e.target.checked;
+    try {
+      await saveConfig(next, e.target.checked && !cdpActive ? t('wp.savedHint') : t('toast.saved'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('wp-opacity')?.addEventListener('input', (e) => {
+    if ($('wp-opacity-val')) $('wp-opacity-val').textContent = `${e.target.value}%`;
+  });
+  $('wp-opacity')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+    next.wallpaper.opacity = Number(e.target.value) || 22;
+    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+  });
+
+  $('wp-blur')?.addEventListener('input', (e) => {
+    if ($('wp-blur-val')) $('wp-blur-val').textContent = `${e.target.value}px`;
+  });
+  $('wp-blur')?.addEventListener('change', async (e) => {
+    const blur = Number(e.target.value) || 0;
+    const next = structuredClone(config);
+    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+    next.wallpaper.blurPx = blur;
+    if (blur > 0 && isStaticImageFilename(next.wallpaper.filename)) {
+      await renderAndUploadBlurredImage(blur).catch(() => {});
+    } else {
+      blurRenderSeq += 1;
+    }
+    try { await saveConfig(next); } catch (err) { showToast(err.message); }
   });
 
   $('settings-form').addEventListener('submit', async (e) => {

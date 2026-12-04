@@ -137,12 +137,7 @@ fn handle_menu_event(
         let url = state.issue_auth_url();
         let _ = open::that(url);
     } else if clicked == launch_id {
-        let cfg = state.config_snapshot();
-        if let Err(err) = crate::antigravity::launch_with_proxy_with_logs(
-            cfg.antigravity_resources.as_deref(),
-            &state.proxy_url(),
-            Some(Arc::clone(&state.logs)),
-        ) {
+        if let Err(err) = state.launch_antigravity_app() {
             tracing::error!(error = %err, "tray launch failed");
         }
     } else if clicked == toggle_id {
