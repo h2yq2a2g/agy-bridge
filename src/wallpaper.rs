@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::config::WallpaperConfig;
+use crate::config::{ChatEffectsConfig, ChatParticlePreset, WallpaperConfig};
 use crate::error::{BridgeError, Result};
 
 /// Maximum accepted wallpaper upload size (`50 MiB`).
@@ -24,12 +24,18 @@ const INLINE_DATA_URI_MAX: usize = 8 * 1024 * 1024;
 /// Maximum accepted pre-rendered blurred wallpaper size (`8 MiB`).
 pub const MAX_BLURRED_WALLPAPER_BYTES: usize = INLINE_DATA_URI_MAX;
 
-const WALLPAPER_EXTENSIONS: &[&str] = &["png", "jpg", "webp", "gif", "mp4", "webm"];
+const WALLPAPER_EXTENSIONS: &[&str] = &["png", "apng", "jpg", "webp", "gif", "mp4", "webm"];
 const BLUR_EXTENSIONS: &[&str] = &["webp", "png", "jpg"];
 const WALLPAPER_STYLE_ID: &str = "agy-bridge-wallpaper";
 const WALLPAPER_VIDEO_ID: &str = "agy-bridge-wallpaper-video";
 const WALLPAPER_BLUR_PREFIX: &str = "wallpaper_blur_";
 const WALLPAPER_VIS_HANDLER: &str = "__agyBridgeWpVis";
+const CHAT_FX_STYLE_ID: &str = "agy-bridge-chat-fx-style";
+const CHAT_FX_CLASS: &str = "agy-bridge-chat-fx";
+const CHAT_CANVAS_CLASS: &str = "agy-bridge-chat-canvas";
+const CHAT_MASCOT_WRAP_CLASS: &str = "agy-bridge-mascot-wrap";
+const CHAT_MASCOT_HOP_CLASS: &str = "agy-bridge-mascot-hop";
+const CHAT_MASCOT_MEDIA_CLASS: &str = "agy-bridge-mascot-media";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +60,7 @@ pub fn ext_for_mime(mime: &str) -> Option<&'static str> {
         .to_ascii_lowercase();
     match base.as_str() {
         "image/png" => Some("png"),
+        "image/apng" => Some("apng"),
         "image/jpeg" | "image/jpg" => Some("jpg"),
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
@@ -69,6 +76,8 @@ pub fn mime_for_filename(name: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     if lower.ends_with(".png") {
         "image/png"
+    } else if lower.ends_with(".apng") {
+        "image/apng"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
     } else if lower.ends_with(".webp") {
@@ -117,7 +126,7 @@ pub fn wallpaper_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
 
 fn matches_media_magic(ext: &str, bytes: &[u8]) -> bool {
     match ext {
-        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "png" | "apng" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
         "jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
         "webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
         "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
@@ -142,11 +151,15 @@ fn remove_blurred_variants(data_dir: &Path) {
     }
 }
 
-fn remove_all_wallpaper_variants(data_dir: &Path) {
+fn remove_prefixed_media_variants(data_dir: &Path, stem: &str) {
     for ext in WALLPAPER_EXTENSIONS {
-        let candidate = data_dir.join(format!("wallpaper.{ext}"));
+        let candidate = data_dir.join(format!("{stem}.{ext}"));
         let _ = fs::remove_file(candidate);
     }
+}
+
+fn remove_all_wallpaper_variants(data_dir: &Path) {
+    remove_prefixed_media_variants(data_dir, "wallpaper");
     remove_blurred_variants(data_dir);
 }
 
@@ -188,26 +201,43 @@ fn write_atomic_bytes(data_dir: &Path, filename: &str, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
+fn save_prefixed_media_asset(data_dir: &Path, stem: &str, mime: &str, bytes: &[u8]) -> Result<String> {
+    let ext = validate_media_payload(
+        mime,
+        bytes,
+        MAX_WALLPAPER_BYTES,
+        WALLPAPER_EXTENSIONS,
+        "unsupported media type (use PNG, APNG, JPG, WebP, GIF, MP4, or WebM)",
+    )?;
+
+    fs::create_dir_all(data_dir)?;
+    if stem == "wallpaper" {
+        remove_all_wallpaper_variants(data_dir);
+    } else {
+        remove_prefixed_media_variants(data_dir, stem);
+    }
+
+    let filename = format!("{stem}.{ext}");
+    write_atomic_bytes(data_dir, &filename, bytes)?;
+    Ok(filename)
+}
+
 /// Validate magic bytes and atomically save `bytes` as `wallpaper.<ext>` under `data_dir`.
 ///
 /// # Errors
 /// Returns [`BridgeError::InvalidConfig`] on unsupported format/empty/oversized payload,
 /// or [`BridgeError::Io`] on disk write failure.
 pub fn save_wallpaper_bytes(data_dir: &Path, mime: &str, bytes: &[u8]) -> Result<String> {
-    let ext = validate_media_payload(
-        mime,
-        bytes,
-        MAX_WALLPAPER_BYTES,
-        WALLPAPER_EXTENSIONS,
-        "unsupported media type (use PNG, JPG, WebP, GIF, MP4, or WebM)",
-    )?;
+    save_prefixed_media_asset(data_dir, "wallpaper", mime, bytes)
+}
 
-    fs::create_dir_all(data_dir)?;
-    remove_all_wallpaper_variants(data_dir);
-
-    let filename = format!("wallpaper.{ext}");
-    write_atomic_bytes(data_dir, &filename, bytes)?;
-    Ok(filename)
+/// Validate magic bytes and atomically save `bytes` as `mascot.<ext>` under `data_dir`.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidConfig`] on unsupported format/empty/oversized payload,
+/// or [`BridgeError::Io`] on disk write failure.
+pub fn save_mascot_bytes(data_dir: &Path, mime: &str, bytes: &[u8]) -> Result<String> {
+    save_prefixed_media_asset(data_dir, "mascot", mime, bytes)
 }
 
 /// Validate and atomically save a pre-rendered blurred copy (`wallpaper_blur_{blur_px}.{ext}`).
@@ -271,6 +301,16 @@ pub fn delete_wallpaper_file(data_dir: &Path, filename: Option<&str>) {
     remove_all_wallpaper_variants(data_dir);
 }
 
+/// Remove stored mascot file(s) from `data_dir`.
+pub fn delete_mascot_file(data_dir: &Path, filename: Option<&str>) {
+    if let Some(name) = filename
+        && let Some(path) = wallpaper_path(data_dir, name)
+    {
+        let _ = fs::remove_file(path);
+    }
+    remove_prefixed_media_variants(data_dir, "mascot");
+}
+
 fn filter_css(blur: u8) -> String {
     if blur > 0 {
         format!("blur({blur}px)")
@@ -279,9 +319,21 @@ fn filter_css(blur: u8) -> String {
     }
 }
 
-/// Build the DOM JS expression that applies or removes the background style / video overlay.
+/// Build the combined DOM JS expression for desktop background and chat mascot/particles.
 #[must_use]
-pub fn build_injection_js(cfg: &WallpaperConfig, data_dir: &Path, media_url: Option<&str>) -> String {
+pub fn build_injection_js(
+    cfg: &WallpaperConfig,
+    chat: &ChatEffectsConfig,
+    data_dir: &Path,
+    media_url: Option<&str>,
+    mascot_media_url: Option<&str>,
+) -> String {
+    let wallpaper_js = build_wallpaper_js(cfg, data_dir, media_url);
+    let chat_js = build_chat_effects_js(chat, data_dir, mascot_media_url);
+    format!("(() => {{ {wallpaper_js}; {chat_js}; }})()")
+}
+
+fn build_wallpaper_js(cfg: &WallpaperConfig, data_dir: &Path, media_url: Option<&str>) -> String {
     let cleanup_video_and_vis = format!(
         "const v = document.getElementById('{WALLPAPER_VIDEO_ID}'); if (v) {{ try {{ v.pause(); }} catch (_) {{}} v.removeAttribute('src'); try {{ v.load(); }} catch (_) {{}} v.remove(); }} if (window.{WALLPAPER_VIS_HANDLER}) {{ document.removeEventListener('visibilitychange', window.{WALLPAPER_VIS_HANDLER}); delete window.{WALLPAPER_VIS_HANDLER}; }}"
     );
@@ -486,6 +538,561 @@ pub fn build_injection_js(cfg: &WallpaperConfig, data_dir: &Path, media_url: Opt
         url = json!(bg_url),
         opacity = opacity,
         filter = filter,
+    )
+}
+
+fn particle_preset_str(preset: ChatParticlePreset) -> &'static str {
+    match preset {
+        ChatParticlePreset::Native => "native",
+        ChatParticlePreset::Off => "off",
+        ChatParticlePreset::Sakura => "sakura",
+        ChatParticlePreset::Fireflies => "fireflies",
+        ChatParticlePreset::Stars => "stars",
+        ChatParticlePreset::Snow => "snow",
+    }
+}
+
+fn build_chat_effects_js(
+    chat: &ChatEffectsConfig,
+    data_dir: &Path,
+    mascot_media_url: Option<&str>,
+) -> String {
+    let preset_str = particle_preset_str(chat.particle_preset);
+    let has_particles = !matches!(
+        chat.particle_preset,
+        ChatParticlePreset::Native | ChatParticlePreset::Off
+    );
+    let hide_native = chat.particle_preset != ChatParticlePreset::Native;
+
+    let mascot_info = if chat.mascot_enabled
+        && let Some(name) = chat.mascot_filename.as_deref()
+        && let Some(path) = wallpaper_path(data_dir, name)
+        && fs::metadata(&path).ok().is_some_and(|m| m.len() > 0)
+        && let Some(url) = mascot_media_url
+    {
+        Some((url.to_owned(), is_video_filename(name)))
+    } else {
+        None
+    };
+
+    if !hide_native && mascot_info.is_none() {
+        return format!(
+            "(() => {{ try {{ window.__agyBridgeChatCleanup?.(false); }} catch (_) {{}} const s = document.getElementById('{CHAT_FX_STYLE_ID}'); if (s) s.remove(); }})()"
+        );
+    }
+
+    let size_px = chat.mascot_size_px.clamp(36, 220);
+    let pos_x = chat.mascot_pos_x.min(100);
+    let offset_y = chat.mascot_offset_y.clamp(-40, 60);
+    let flip = if chat.mascot_flip_x { "-1" } else { "1" };
+
+    let hide_css = if hide_native {
+        r#"[data-testid="holiday-snow-overlay"], [data-testid="holiday-frost-overlay"] { display: none !important; } "#
+    } else {
+        ""
+    };
+
+    let css_text = format!(
+        "{hide_css}\
+.{CHAT_FX_CLASS} {{ position: absolute !important; inset: 0 !important; z-index: 3 !important; pointer-events: none !important; overflow: visible !important; }}\
+.{CHAT_CANVAS_CLASS} {{ position: absolute !important; left: -16px !important; top: -116px !important; pointer-events: none !important; display: block !important; contain: strict !important; }}\
+.{CHAT_MASCOT_WRAP_CLASS} {{ position: absolute !important; bottom: calc(100% + {offset_y}px) !important; left: {pos_x}% !important; transform: translateX(-{pos_x}%) scaleX({flip}) !important; pointer-events: none !important; z-index: 4 !important; user-select: none !important; }}\
+.{CHAT_MASCOT_HOP_CLASS}.is-hop {{ animation: agy-bridge-mascot-hop 320ms cubic-bezier(0.22, 1, 0.36, 1) !important; }}\
+@keyframes agy-bridge-mascot-hop {{ 0% {{ transform: translateY(0) scaleY(1); }} 40% {{ transform: translateY(-7px) scaleY(1.03); }} 100% {{ transform: translateY(0) scaleY(1); }} }}\
+.{CHAT_MASCOT_MEDIA_CLASS} {{ height: {size_px}px !important; width: auto !important; max-width: none !important; max-height: none !important; object-fit: contain !important; display: block !important; pointer-events: none !important; user-select: none !important; contain: layout style !important; }}"
+    );
+
+    let cfg_json = json!({
+        "preset": preset_str,
+        "hasParticles": has_particles,
+        "density": chat.particle_density.clamp(10, 100),
+        "speed": chat.particle_speed.clamp(30, 200),
+        "color": chat.particle_color.trim(),
+        "mascotSrc": mascot_info.as_ref().map(|(u, _)| u.as_str()),
+        "mascotIsVideo": mascot_info.as_ref().is_some_and(|(_, v)| *v),
+        "reactTyping": chat.mascot_react_typing,
+    });
+
+    format!(
+        r#"(() => {{
+  const styleId = {style_id};
+  const fxClass = {fx_class};
+  const canvasClass = {canvas_class};
+  const mascotWrapClass = {mascot_wrap_class};
+  const mascotHopClass = {mascot_hop_class};
+  const mascotMediaClass = {mascot_media_class};
+  const cssText = {css_text};
+  window.__agyBridgeChatCfg = {cfg_json};
+
+  let stEl = document.getElementById(styleId);
+  if (!stEl) {{
+    stEl = document.createElement('style');
+    stEl.id = styleId;
+    (document.head || document.documentElement).appendChild(stEl);
+  }}
+  if (stEl.textContent !== cssText) stEl.textContent = cssText;
+
+  if (!window.__agyBridgeChatRuntime) {{
+    const boxes = new Map();
+    let mutObs = null;
+    let mutScheduled = false;
+    let visBound = false;
+
+    const hexToRgb = (hex) => {{
+      const s = String(hex || '').trim();
+      if (!/^#[0-9a-fA-F]{{6}}$/.test(s)) return null;
+      return parseInt(s.slice(1, 3), 16) + ',' + parseInt(s.slice(3, 5), 16) + ',' + parseInt(s.slice(5, 7), 16);
+    }};
+
+    const palettes = {{
+      sakura: ['255,183,197', '255,158,181', '255,214,224'],
+      fireflies: ['255,224,102', '184,242,138', '255,244,180'],
+      stars: ['226,232,255', '255,244,184', '186,230,253'],
+      snow: ['234,244,255', '210,232,255'],
+    }};
+
+    const targetCount = (preset, density) => {{
+      const d = Math.max(10, Math.min(100, density || 55)) / 100;
+      if (preset === 'fireflies') return Math.round(8 + d * 24);
+      if (preset === 'snow') return Math.round(12 + d * 42);
+      return Math.round(10 + d * 34);
+    }};
+
+    const makeParticle = (w, h, preset, rgbList, randomY) => {{
+      const rgb = rgbList[Math.floor(Math.random() * rgbList.length)] || '255,255,255';
+      const y = randomY ? Math.random() * (h - 14) : (preset === 'fireflies' || preset === 'stars' ? h - 18 : -8);
+      if (preset === 'sakura') {{
+        return {{
+          x: Math.random() * w, y, rgb,
+          r: 3 + Math.random() * 3.2,
+          vx: 10 + Math.random() * 14,
+          vy: 18 + Math.random() * 18,
+          ph: Math.random() * Math.PI * 2,
+          rot: Math.random() * Math.PI * 2,
+          vrot: (Math.random() - 0.5) * 2.2,
+          a: 0.45 + Math.random() * 0.4,
+        }};
+      }}
+      if (preset === 'fireflies') {{
+        return {{
+          x: 12 + Math.random() * Math.max(20, w - 24),
+          y: randomY ? 12 + Math.random() * (h - 24) : h - 16,
+          rgb,
+          r: 1.6 + Math.random() * 2.2,
+          vx: (Math.random() - 0.5) * 18,
+          vy: -(8 + Math.random() * 16),
+          ph: Math.random() * Math.PI * 2,
+          vrot: 1.4 + Math.random() * 2,
+          a: 0.4 + Math.random() * 0.5,
+        }};
+      }}
+      if (preset === 'stars') {{
+        return {{
+          x: 10 + Math.random() * Math.max(20, w - 20),
+          y: randomY ? 8 + Math.random() * (h - 22) : h - 16,
+          rgb,
+          r: 2 + Math.random() * 3,
+          vx: (Math.random() - 0.5) * 8,
+          vy: -(4 + Math.random() * 8),
+          ph: Math.random() * Math.PI * 2,
+          vrot: 2 + Math.random() * 3,
+          rot: Math.random() * Math.PI,
+          a: 0.45 + Math.random() * 0.45,
+        }};
+      }}
+      return {{
+        x: Math.random() * w, y, rgb,
+        r: 1.4 + Math.random() * 2.2,
+        vx: (Math.random() - 0.5) * 10,
+        vy: 16 + Math.random() * 20,
+        ph: Math.random() * Math.PI * 2,
+        a: 0.35 + Math.random() * 0.45,
+      }};
+    }};
+
+    const stopRaf = (rec) => {{
+      if (rec.raf) {{
+        window.cancelAnimationFrame(rec.raf);
+        rec.raf = 0;
+      }}
+      rec.lastTick = 0;
+    }};
+
+    const drawParticle = (ctx, p, preset, alpha) => {{
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      if (preset === 'sakura') {{
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = 'rgb(' + p.rgb + ')';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.r, p.r * 0.58, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }} else if (preset === 'fireflies') {{
+        ctx.fillStyle = 'rgb(' + p.rgb + ')';
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha * 0.25));
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r * 3.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }} else if (preset === 'stars') {{
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = 'rgb(' + p.rgb + ')';
+        const s = p.r;
+        ctx.beginPath();
+        ctx.moveTo(0, -s);
+        ctx.quadraticCurveTo(0, 0, s, 0);
+        ctx.quadraticCurveTo(0, 0, 0, s);
+        ctx.quadraticCurveTo(0, 0, -s, 0);
+        ctx.quadraticCurveTo(0, 0, 0, -s);
+        ctx.fill();
+        ctx.restore();
+      }} else {{
+        ctx.fillStyle = 'rgb(' + p.rgb + ')';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+    }};
+
+    const ensureLoop = (rec) => {{
+      const cfg = window.__agyBridgeChatCfg || {{}};
+      if (!cfg.hasParticles || !rec.canvas || !rec.visible || document.hidden || !rec.box.isConnected) {{
+        stopRaf(rec);
+        return;
+      }}
+      if (rec.raf) return;
+      const step = (now) => {{
+        rec.raf = 0;
+        const c = window.__agyBridgeChatCfg || {{}};
+        if (!c.hasParticles || !rec.canvas || !rec.visible || document.hidden || !rec.box.isConnected) {{
+          rec.lastTick = 0;
+          return;
+        }}
+        if (rec.lastDraw && now - rec.lastDraw < 30) {{
+          rec.raf = window.requestAnimationFrame(step);
+          return;
+        }}
+        const dt = rec.lastTick ? Math.min(0.05, (now - rec.lastTick) / 1000) : 0.016;
+        rec.lastTick = now;
+        rec.lastDraw = now;
+
+        const w = rec.cw;
+        const h = rec.ch;
+        if (w > 0 && h > 0 && rec.ctx) {{
+          const customRgb = hexToRgb(c.color);
+          const rgbList = customRgb ? [customRgb] : (palettes[c.preset] || palettes.snow);
+          const seedKey = c.preset + '|' + c.density + '|' + (customRgb || '');
+          if (rec.seedKey !== seedKey) {{
+            rec.seedKey = seedKey;
+            const n = targetCount(c.preset, c.density);
+            rec.particles = Array.from({{ length: n }}, () => makeParticle(w, h, c.preset, rgbList, true));
+          }}
+          const spd = Math.max(0.3, Math.min(2, (c.speed || 100) / 100));
+          const ctx = rec.ctx;
+          ctx.clearRect(0, 0, w, h);
+
+          const bottomEdge = h - 10;
+          for (let i = 0; i < rec.particles.length; i++) {{
+            const p = rec.particles[i];
+            const sway = Math.sin((now / 1000) * 1.4 + p.ph) * 10;
+            p.x += (p.vx + sway * (c.preset === 'sakura' ? 0.6 : 0.3)) * spd * dt;
+            p.y += p.vy * spd * dt;
+            if (p.vrot !== undefined && (c.preset === 'sakura' || c.preset === 'stars')) {{
+              p.rot = (p.rot || 0) + p.vrot * spd * dt;
+            }}
+            const outOfBounds = (c.preset === 'fireflies' || c.preset === 'stars')
+              ? (p.y < -10 || p.x < -12 || p.x > w + 12)
+              : (p.y > bottomEdge || p.x > w + 14 || p.x < -14);
+            if (outOfBounds) {{
+              rec.particles[i] = makeParticle(w, h, c.preset, rgbList, false);
+              continue;
+            }}
+            const topFade = Math.min(1, Math.max(0, p.y / 18));
+            const botFade = Math.min(1, Math.max(0, (bottomEdge - p.y) / 18));
+            const pulse = (c.preset === 'fireflies' || c.preset === 'stars')
+              ? 0.35 + 0.65 * (0.5 + 0.5 * Math.sin((now / 1000) * p.vrot + p.ph))
+              : 1;
+            drawParticle(ctx, p, c.preset, p.a * topFade * botFade * pulse);
+          }}
+
+          for (let i = rec.puffs.length - 1; i >= 0; i--) {{
+            const q = rec.puffs[i];
+            q.life += dt;
+            if (q.life >= q.max) {{
+              rec.puffs.splice(i, 1);
+              continue;
+            }}
+            q.vy += 45 * dt;
+            q.x += q.vx * dt;
+            q.y += q.vy * dt;
+            drawParticle(ctx, q, c.preset, (1 - q.life / q.max) * 0.85);
+          }}
+          ctx.globalAlpha = 1;
+        }}
+        rec.raf = window.requestAnimationFrame(step);
+      }};
+      rec.raf = window.requestAnimationFrame(step);
+    }};
+
+    const spawnPuffs = (rec, count) => {{
+      const c = window.__agyBridgeChatCfg || {{}};
+      if (!c.hasParticles || !rec.visible || document.hidden || rec.cw <= 0) return;
+      const customRgb = hexToRgb(c.color);
+      const rgbList = customRgb ? [customRgb] : (palettes[c.preset] || palettes.snow);
+      for (let i = 0; i < count; i++) {{
+        if (rec.puffs.length >= 45) rec.puffs.shift();
+        rec.puffs.push({{
+          x: rec.cw * (0.15 + Math.random() * 0.7),
+          y: rec.ch - 14,
+          rgb: rgbList[Math.floor(Math.random() * rgbList.length)] || '255,255,255',
+          r: 1.8 + Math.random() * 2.5,
+          vx: (Math.random() - 0.5) * 60,
+          vy: -(32 + Math.random() * 44),
+          rot: Math.random() * Math.PI,
+          life: 0,
+          max: 0.65 + Math.random() * 0.45,
+        }});
+      }}
+    }};
+
+    const resizeCanvas = (rec) => {{
+      if (!rec.canvas) return;
+      const cw = rec.box.clientWidth;
+      if (cw <= 0) return;
+      const w = cw + 32;
+      const h = 120;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (rec.cw !== w || rec.dpr !== dpr) {{
+        rec.cw = w;
+        rec.ch = h;
+        rec.dpr = dpr;
+        rec.canvas.width = Math.round(w * dpr);
+        rec.canvas.height = Math.round(h * dpr);
+        rec.canvas.style.width = w + 'px';
+        rec.canvas.style.height = h + 'px';
+        const ctx = rec.canvas.getContext('2d');
+        if (ctx) {{
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          rec.ctx = ctx;
+        }}
+        rec.seedKey = '';
+      }}
+    }};
+
+    const teardownRec = (box, rec) => {{
+      stopRaf(rec);
+      try {{ rec.ro?.disconnect(); }} catch (_) {{}}
+      try {{ rec.io?.disconnect(); }} catch (_) {{}}
+      if (rec.onInput) {{
+        box.removeEventListener('input', rec.onInput, true);
+        box.removeEventListener('keydown', rec.onKeyDown, true);
+      }}
+      if (rec.mascotMedia && rec.mascotMedia.tagName === 'VIDEO') {{
+        try {{ rec.mascotMedia.pause(); }} catch (_) {{}}
+        rec.mascotMedia.removeAttribute('src');
+        try {{ rec.mascotMedia.load(); }} catch (_) {{}}
+      }}
+      try {{ rec.fx.remove(); }} catch (_) {{}}
+      boxes.delete(box);
+    }};
+
+    const sync = () => {{
+      const cfg = window.__agyBridgeChatCfg || {{}};
+      for (const [box, rec] of [...boxes.entries()]) {{
+        if (!box.isConnected) teardownRec(box, rec);
+      }}
+      if (!cfg.hasParticles && !cfg.mascotSrc) {{
+        for (const [box, rec] of [...boxes.entries()]) teardownRec(box, rec);
+        return;
+      }}
+
+      const found = new Set(document.querySelectorAll('.surface-composer, [id="antigravity.agentSidePanelInputBox"]'));
+      for (const [box, rec] of [...boxes.entries()]) {{
+        if (!found.has(box)) teardownRec(box, rec);
+      }}
+
+      for (const box of found) {{
+        let rec = boxes.get(box);
+        if (!rec) {{
+          if (getComputedStyle(box).position === 'static') box.style.position = 'relative';
+          const fx = document.createElement('div');
+          fx.className = fxClass;
+          fx.setAttribute('aria-hidden', 'true');
+          box.appendChild(fx);
+          rec = {{
+            box, fx,
+            canvas: null, ctx: null, cw: 0, ch: 120, dpr: 1,
+            mascotWrap: null, mascotHop: null, mascotMedia: null,
+            visible: true, raf: 0, lastTick: 0, lastDraw: 0, lastReact: 0,
+            seedKey: '', particles: [], puffs: [], ro: null, io: null,
+            onInput: null, onKeyDown: null,
+          }};
+          rec.onInput = () => {{
+            const now = performance.now();
+            if (now - rec.lastReact < 140) return;
+            rec.lastReact = now;
+            const c = window.__agyBridgeChatCfg || {{}};
+            if (c.reactTyping && rec.mascotHop) {{
+              rec.mascotHop.classList.remove('is-hop');
+              void rec.mascotHop.offsetWidth;
+              rec.mascotHop.classList.add('is-hop');
+            }}
+            spawnPuffs(rec, 3);
+          }};
+          rec.onKeyDown = (ev) => {{
+            if (ev.key === 'Enter' && !ev.shiftKey) spawnPuffs(rec, 10);
+          }};
+          box.addEventListener('input', rec.onInput, true);
+          box.addEventListener('keydown', rec.onKeyDown, true);
+          rec.ro = new ResizeObserver(() => resizeCanvas(rec));
+          rec.ro.observe(box);
+          rec.io = new IntersectionObserver((entries) => {{
+            const last = entries[entries.length - 1];
+            rec.visible = !!(last && last.isIntersecting);
+            ensureLoop(rec);
+          }}, {{ rootMargin: '120px' }});
+          rec.io.observe(box);
+          boxes.set(box, rec);
+        }}
+
+        if (cfg.hasParticles) {{
+          if (!rec.canvas) {{
+            const cv = document.createElement('canvas');
+            cv.className = canvasClass;
+            cv.setAttribute('aria-hidden', 'true');
+            rec.fx.appendChild(cv);
+            rec.canvas = cv;
+          }}
+          resizeCanvas(rec);
+          ensureLoop(rec);
+        }} else if (rec.canvas) {{
+          stopRaf(rec);
+          rec.canvas.remove();
+          rec.canvas = null;
+          rec.ctx = null;
+          rec.particles = [];
+          rec.puffs = [];
+        }}
+
+        if (cfg.mascotSrc) {{
+          if (!rec.mascotWrap) {{
+            const wrap = document.createElement('div');
+            wrap.className = mascotWrapClass;
+            const hop = document.createElement('div');
+            hop.className = mascotHopClass;
+            wrap.appendChild(hop);
+            rec.fx.appendChild(wrap);
+            rec.mascotWrap = wrap;
+            rec.mascotHop = hop;
+          }}
+          const wantTag = cfg.mascotIsVideo ? 'VIDEO' : 'IMG';
+          if (!rec.mascotMedia || rec.mascotMedia.tagName !== wantTag) {{
+            if (rec.mascotMedia) {{
+              if (rec.mascotMedia.tagName === 'VIDEO') {{
+                try {{ rec.mascotMedia.pause(); }} catch (_) {{}}
+                rec.mascotMedia.removeAttribute('src');
+                try {{ rec.mascotMedia.load(); }} catch (_) {{}}
+              }}
+              rec.mascotMedia.remove();
+            }}
+            const el = document.createElement(cfg.mascotIsVideo ? 'video' : 'img');
+            el.className = mascotMediaClass;
+            el.setAttribute('aria-hidden', 'true');
+            if (cfg.mascotIsVideo) {{
+              el.autoplay = true;
+              el.loop = true;
+              el.muted = true;
+              el.playsInline = true;
+              el.disablePictureInPicture = true;
+            }} else {{
+              el.alt = '';
+              el.decoding = 'async';
+            }}
+            rec.mascotHop.appendChild(el);
+            rec.mascotMedia = el;
+          }}
+          if (rec.mascotMedia.dataset.agySrc !== cfg.mascotSrc) {{
+            rec.mascotMedia.dataset.agySrc = cfg.mascotSrc;
+            rec.mascotMedia.src = cfg.mascotSrc;
+          }}
+          if (rec.mascotMedia.tagName === 'VIDEO') {{
+            if (document.hidden) {{ try {{ rec.mascotMedia.pause(); }} catch (_) {{}} }}
+            else {{ const p = rec.mascotMedia.play(); if (p && typeof p.catch === 'function') p.catch(() => {{}}); }}
+          }}
+        }} else if (rec.mascotWrap) {{
+          if (rec.mascotMedia && rec.mascotMedia.tagName === 'VIDEO') {{
+            try {{ rec.mascotMedia.pause(); }} catch (_) {{}}
+            rec.mascotMedia.removeAttribute('src');
+            try {{ rec.mascotMedia.load(); }} catch (_) {{}}
+          }}
+          rec.mascotWrap.remove();
+          rec.mascotWrap = null;
+          rec.mascotHop = null;
+          rec.mascotMedia = null;
+        }}
+      }}
+    }};
+
+    const onVisibility = () => {{
+      for (const [, rec] of boxes) {{
+        ensureLoop(rec);
+        if (rec.mascotMedia && rec.mascotMedia.tagName === 'VIDEO') {{
+          if (document.hidden) {{ try {{ rec.mascotMedia.pause(); }} catch (_) {{}} }}
+          else {{ const p = rec.mascotMedia.play(); if (p && typeof p.catch === 'function') p.catch(() => {{}}); }}
+        }}
+      }}
+    }};
+
+    if (document.body) {{
+      mutObs = new MutationObserver(() => {{
+        if (mutScheduled) return;
+        mutScheduled = true;
+        window.requestAnimationFrame(() => {{
+          mutScheduled = false;
+          sync();
+        }});
+      }});
+      mutObs.observe(document.body, {{ childList: true, subtree: true }});
+    }}
+    document.addEventListener('visibilitychange', onVisibility);
+    visBound = true;
+
+    window.__agyBridgeChatSync = sync;
+    window.__agyBridgeChatCleanup = (keepStyle) => {{
+      for (const [box, rec] of [...boxes.entries()]) teardownRec(box, rec);
+      try {{ mutObs?.disconnect(); }} catch (_) {{}}
+      mutObs = null;
+      if (visBound) {{
+        document.removeEventListener('visibilitychange', onVisibility);
+        visBound = false;
+      }}
+      if (!keepStyle) {{
+        const s = document.getElementById(styleId);
+        if (s) s.remove();
+      }}
+      delete window.__agyBridgeChatRuntime;
+      delete window.__agyBridgeChatSync;
+      delete window.__agyBridgeChatCleanup;
+    }};
+    window.__agyBridgeChatRuntime = true;
+  }}
+  window.__agyBridgeChatSync();
+}})()"#,
+        style_id = json!(CHAT_FX_STYLE_ID),
+        fx_class = json!(CHAT_FX_CLASS),
+        canvas_class = json!(CHAT_CANVAS_CLASS),
+        mascot_wrap_class = json!(CHAT_MASCOT_WRAP_CLASS),
+        mascot_hop_class = json!(CHAT_MASCOT_HOP_CLASS),
+        mascot_media_class = json!(CHAT_MASCOT_MEDIA_CLASS),
+        css_text = json!(css_text),
+        cfg_json = cfg_json,
     )
 }
 
@@ -744,7 +1351,8 @@ mod tests {
             opacity: 25,
             blur_px: 6,
         };
-        let apply_js = build_injection_js(&cfg, dir.path(), None);
+        let chat_default = ChatEffectsConfig::default();
+        let apply_js = build_injection_js(&cfg, &chat_default, dir.path(), None, None);
         assert!(apply_js.contains("agy-bridge-wallpaper"));
         assert!(apply_js.contains("data:image/png;base64,"));
         assert!(apply_js.contains("0.25"));
@@ -759,7 +1367,7 @@ mod tests {
             blur_px: 0,
             ..cfg.clone()
         };
-        let zero_blur_js = build_injection_js(&zero_blur_cfg, dir.path(), None);
+        let zero_blur_js = build_injection_js(&zero_blur_cfg, &chat_default, dir.path(), None, None);
         assert!(zero_blur_js.contains("filter: none !important;"));
         assert!(zero_blur_js.contains("inset: 0 !important;"));
         assert!(!zero_blur_js.contains("inset: -24px"));
@@ -767,7 +1375,7 @@ mod tests {
         let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
         let blur_name = save_blurred_wallpaper_bytes(dir.path(), 6, "image/webp", webp).expect("save blur");
         assert_eq!(blur_name, "wallpaper_blur_6.webp");
-        let preblurred_js = build_injection_js(&cfg, dir.path(), None);
+        let preblurred_js = build_injection_js(&cfg, &chat_default, dir.path(), None, None);
         assert!(preblurred_js.contains("data:image/webp;base64,"));
         assert!(preblurred_js.contains("filter: none !important;"));
         assert!(preblurred_js.contains("inset: 0 !important;"));
@@ -778,6 +1386,12 @@ mod tests {
         assert!(!is_static_image_filename(&gif_name));
         assert!(find_blurred_wallpaper(dir.path(), 6).is_none());
 
+        let apng = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1];
+        let apng_name = save_wallpaper_bytes(dir.path(), "image/apng", &apng).expect("save apng");
+        assert_eq!(apng_name, "wallpaper.apng");
+        assert_eq!(mime_for_filename(&apng_name), "image/apng");
+        assert!(!is_static_image_filename(&apng_name));
+
         let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00";
         let video_name = save_wallpaper_bytes(dir.path(), "video/mp4", mp4).expect("save mp4");
         let video_cfg = WallpaperConfig {
@@ -787,7 +1401,7 @@ mod tests {
             blur_px: 0,
         };
         let media_url = "http://127.0.0.1:24190/wallpaper-media?k=abc&v=2";
-        let video_js = build_injection_js(&video_cfg, dir.path(), Some(media_url));
+        let video_js = build_injection_js(&video_cfg, &chat_default, dir.path(), Some(media_url), None);
         assert!(video_js.contains(WALLPAPER_VIDEO_ID));
         assert!(video_js.contains(media_url));
         assert!(video_js.contains("v.dataset.agySrc !== src"));
@@ -803,22 +1417,64 @@ mod tests {
             blur_px: 4,
             ..video_cfg.clone()
         };
-        let blurred_video_js = build_injection_js(&blurred_video_cfg, dir.path(), Some(media_url));
+        let blurred_video_js =
+            build_injection_js(&blurred_video_cfg, &chat_default, dir.path(), Some(media_url), None);
         assert!(blurred_video_js.contains("inset: -8px !important;"));
         assert!(blurred_video_js.contains("width: calc(100vw + 16px) !important;"));
         assert!(blurred_video_js.contains("height: calc(100vh + 16px) !important;"));
         assert!(blurred_video_js.contains("max-width: none !important;"));
         assert!(blurred_video_js.contains("max-height: none !important;"));
 
-        let disabled_cfg = WallpaperConfig {
-            enabled: false,
-            ..video_cfg
+        // Mascot + custom particles (Teto APNG + Sakura)
+        let mascot_name = save_mascot_bytes(dir.path(), "image/apng", &apng).expect("save mascot apng");
+        assert_eq!(mascot_name, "mascot.apng");
+        let mascot_url = "http://127.0.0.1:24190/wallpaper-media?k=abc&kind=mascot&v=1";
+        let chat_custom = ChatEffectsConfig {
+            particle_preset: ChatParticlePreset::Sakura,
+            particle_density: 70,
+            particle_speed: 120,
+            particle_color: "#FF9EB5".to_owned(),
+            mascot_enabled: true,
+            mascot_filename: Some(mascot_name.clone()),
+            mascot_size_px: 110,
+            mascot_pos_x: 85,
+            mascot_offset_y: -8,
+            mascot_flip_x: true,
+            mascot_react_typing: true,
         };
-        let remove_js = build_injection_js(&disabled_cfg, dir.path(), Some(media_url));
+        let chat_js = build_injection_js(
+            &disabled_wallpaper_cfg(&video_cfg),
+            &chat_custom,
+            dir.path(),
+            Some(media_url),
+            Some(mascot_url),
+        );
+        assert!(chat_js.contains(CHAT_FX_STYLE_ID));
+        assert!(chat_js.contains("holiday-snow-overlay"));
+        assert!(chat_js.contains("display: none !important;"));
+        assert!(chat_js.contains(mascot_url));
+        assert!(chat_js.contains("height: 110px !important;"));
+        assert!(chat_js.contains("left: 85% !important;"));
+        assert!(chat_js.contains("scaleX(-1)"));
+        assert!(chat_js.contains("sakura"));
+
+        delete_mascot_file(dir.path(), Some(&mascot_name));
+        assert!(!dir.path().join("mascot.apng").exists());
+
+        let disabled_cfg = disabled_wallpaper_cfg(&video_cfg);
+        let remove_js = build_injection_js(&disabled_cfg, &chat_default, dir.path(), Some(media_url), None);
         assert!(remove_js.contains("el.remove()"));
         assert!(remove_js.contains("v.remove()"));
         assert!(remove_js.contains("removeEventListener('visibilitychange'"));
+        assert!(remove_js.contains("__agyBridgeChatCleanup"));
         assert!(!remove_js.contains("data:image/png;base64,"));
+    }
+
+    fn disabled_wallpaper_cfg(base: &WallpaperConfig) -> WallpaperConfig {
+        WallpaperConfig {
+            enabled: false,
+            ..base.clone()
+        }
     }
 
     #[test]

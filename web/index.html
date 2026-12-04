@@ -497,7 +497,7 @@
       <div class="section-head spacer-top">
         <div>
           <h2 data-i18n="wp.title">Antigravity Background</h2>
-          <p class="muted" data-i18n="wp.desc">Display a custom image, animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.</p>
+          <p class="muted" data-i18n="wp.desc">Display a custom image (PNG/APNG/JPG/WebP), animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.</p>
         </div>
       </div>
 
@@ -509,7 +509,7 @@
             <span id="wp-preview-empty" class="muted" data-i18n="wp.noImage">No media</span>
           </div>
           <div class="wp-controls">
-            <input type="file" id="wp-file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" class="hidden" />
+            <input type="file" id="wp-file" accept="image/png,image/apng,.apng,image/jpeg,image/webp,image/gif,video/mp4,video/webm" class="hidden" />
             <div class="inline-actions">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-wp-choose" data-i18n="wp.choose">Choose Image / Video</button>
               <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-wp-remove" data-i18n="wp.remove">Remove</button>
@@ -530,6 +530,94 @@
             </div>
             <p class="muted wp-hint hidden" id="wp-relaunch-hint" data-i18n="wp.relaunchHint">Click "Launch Antigravity" above once after enabling so agy-bridge can inject the background.</p>
           </div>
+        </div>
+      </div>
+
+      <div class="section-head spacer-top">
+        <div>
+          <h2 data-i18n="fx.title">Chat Mascot &amp; Effects</h2>
+          <p class="muted" data-i18n="fx.desc">Pin an animated mascot (APNG, GIF, WebP, PNG, WebM/MP4) onto Antigravity's chat box and customize or replace the falling snow effect.</p>
+        </div>
+      </div>
+
+      <div class="card wallpaper-card">
+        <div class="wp-top">
+          <div class="wp-preview mascot-preview" id="mascot-preview">
+            <img id="mascot-preview-img" class="hidden" alt="" />
+            <video id="mascot-preview-video" class="hidden" autoplay loop muted playsinline></video>
+            <span id="mascot-preview-empty" class="muted" data-i18n="fx.noMascot">No mascot</span>
+          </div>
+          <div class="wp-controls">
+            <input type="file" id="mascot-file" accept="image/png,image/apng,.apng,image/jpeg,image/webp,image/gif,video/mp4,video/webm" class="hidden" />
+            <div class="inline-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-mascot-choose" data-i18n="fx.chooseMascot">Choose Mascot</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-mascot-remove" data-i18n="action.remove">Remove</button>
+            </div>
+            <div class="fx-check-row">
+              <label class="check-inline">
+                <input type="checkbox" id="chk-mascot-enabled" />
+                <span data-i18n="fx.mascotEnable">Show mascot</span>
+              </label>
+              <label class="check-inline">
+                <input type="checkbox" id="chk-mascot-flip" />
+                <span data-i18n="fx.flipX">Flip horizontally</span>
+              </label>
+              <label class="check-inline">
+                <input type="checkbox" id="chk-mascot-bounce" />
+                <span data-i18n="fx.reactTyping">Hop while typing</span>
+              </label>
+            </div>
+            <div class="wp-sliders">
+              <label class="wp-slider-row">
+                <span class="wp-slider-label"><span data-i18n="fx.size">Size</span> <strong class="mono" id="mascot-size-val">96px</strong></span>
+                <input type="range" id="mascot-size" min="36" max="220" value="96" />
+              </label>
+              <label class="wp-slider-row">
+                <span class="wp-slider-label"><span data-i18n="fx.posX">Horizontal Pos</span> <strong class="mono" id="mascot-pos-x-val">88%</strong></span>
+                <input type="range" id="mascot-pos-x" min="0" max="100" value="88" />
+              </label>
+              <label class="wp-slider-row">
+                <span class="wp-slider-label"><span data-i18n="fx.offsetY">Vertical Offset</span> <strong class="mono" id="mascot-offset-y-val">-6px</strong></span>
+                <input type="range" id="mascot-offset-y" min="-40" max="60" value="-6" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <hr class="fx-divider" />
+
+        <div class="fx-particles-panel">
+          <div class="fx-select-row">
+            <label class="wp-slider-row">
+              <span class="wp-slider-label"><span data-i18n="fx.particles">Chat Top Particles</span></span>
+              <select id="fx-preset">
+                <option value="native" data-i18n="fx.p.native">Antigravity Default (Snow)</option>
+                <option value="off" data-i18n="fx.p.off">Hidden (Off)</option>
+                <option value="sakura" data-i18n="fx.p.sakura">Sakura Petals</option>
+                <option value="fireflies" data-i18n="fx.p.fireflies">Fireflies</option>
+                <option value="stars" data-i18n="fx.p.stars">Twinkling Stars</option>
+                <option value="snow" data-i18n="fx.p.snow">Custom Snow</option>
+              </select>
+            </label>
+          </div>
+          <div id="fx-custom-wrap" class="wp-sliders hidden">
+            <label class="wp-slider-row">
+              <span class="wp-slider-label">
+                <span data-i18n="fx.color">Particle Color</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-fx-color-reset" data-i18n="fx.colorAuto">Auto</button>
+              </span>
+              <input type="color" id="fx-color" class="fx-color-input" value="#ffb7c5" />
+            </label>
+            <label class="wp-slider-row">
+              <span class="wp-slider-label"><span data-i18n="fx.density">Density</span> <strong class="mono" id="fx-density-val">55%</strong></span>
+              <input type="range" id="fx-density" min="10" max="100" value="55" />
+            </label>
+            <label class="wp-slider-row">
+              <span class="wp-slider-label"><span data-i18n="fx.speed">Speed</span> <strong class="mono" id="fx-speed-val">100%</strong></span>
+              <input type="range" id="fx-speed" min="30" max="200" value="100" />
+            </label>
+          </div>
+          <p class="muted wp-hint hidden" id="fx-relaunch-hint" data-i18n="fx.relaunchHint">Click "Launch Antigravity" above once after enabling so agy-bridge can inject chat effects.</p>
         </div>
       </div>
 

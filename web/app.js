@@ -155,7 +155,7 @@
       'set.menuDesc': 'Routing applies immediately. Reload Antigravity if you change menu options.',
       'set.advTitle': 'Advanced & Bridge Settings',
       'wp.title': 'Antigravity Background',
-      'wp.desc': 'Display a custom image, animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.',
+      'wp.desc': 'Display a custom image (PNG/APNG/JPG/WebP), animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.',
       'wp.noImage': 'No media',
       'wp.choose': 'Choose Image / Video',
       'wp.remove': 'Remove',
@@ -164,6 +164,29 @@
       'wp.blur': 'Blur',
       'wp.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject the background.',
       'wp.savedHint': 'Background saved — click "Launch Antigravity" above to apply it.',
+      'fx.title': 'Chat Mascot & Effects',
+      'fx.desc': 'Pin an animated mascot (APNG, GIF, WebP, PNG, WebM/MP4) onto Antigravity\'s chat box and customize or replace the falling snow effect.',
+      'fx.noMascot': 'No mascot',
+      'fx.chooseMascot': 'Choose Mascot',
+      'fx.mascotEnable': 'Show mascot',
+      'fx.flipX': 'Flip horizontally',
+      'fx.reactTyping': 'Hop while typing',
+      'fx.size': 'Size',
+      'fx.posX': 'Horizontal Pos',
+      'fx.offsetY': 'Vertical Offset',
+      'fx.particles': 'Chat Top Particles',
+      'fx.p.native': 'Antigravity Default (Snow)',
+      'fx.p.off': 'Hidden (Off)',
+      'fx.p.sakura': 'Sakura Petals',
+      'fx.p.fireflies': 'Fireflies',
+      'fx.p.stars': 'Twinkling Stars',
+      'fx.p.snow': 'Custom Snow',
+      'fx.color': 'Particle Color',
+      'fx.colorAuto': 'Auto',
+      'fx.density': 'Density',
+      'fx.speed': 'Speed',
+      'fx.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject chat effects.',
+      'fx.savedHint': 'Chat effects saved — click "Launch Antigravity" above to apply them.',
       'set.agyTitle': 'Antigravity App',
       'set.agyDesc': 'Launch Antigravity connected to this bridge without modifying its app files.',
       'set.export': 'Export Config',
@@ -365,7 +388,7 @@
       'set.menuDesc': 'Điều hướng có hiệu lực ngay; cần Reload Antigravity nếu đổi tùy chọn hiển thị menu.',
       'set.advTitle': 'Cài đặt nâng cao',
       'wp.title': 'Ảnh nền Antigravity',
-      'wp.desc': 'Hiển thị ảnh tĩnh, GIF động hoặc video lặp (MP4/WebM) làm nền Antigravity mà không chỉnh sửa file gốc của app.',
+      'wp.desc': 'Hiển thị ảnh tĩnh/APNG, GIF động hoặc video lặp (MP4/WebM) làm nền Antigravity mà không chỉnh sửa file gốc của app.',
       'wp.noImage': 'Chưa có ảnh/video',
       'wp.choose': 'Chọn ảnh / video',
       'wp.remove': 'Xóa nền',
@@ -374,6 +397,29 @@
       'wp.blur': 'Làm mờ (Blur)',
       'wp.relaunchHint': 'Sau khi bật ảnh nền, bấm "Mở Antigravity" ở góc trên 1 lần để cầu nối áp ảnh vào app.',
       'wp.savedHint': 'Đã lưu ảnh nền — bấm "Mở Antigravity" ở góc trên để áp vào app.',
+      'fx.title': 'Mascot & Hiệu ứng khung chat',
+      'fx.desc': 'Gắn nhân vật (APNG, GIF, WebP, PNG, WebM/MP4) lên viền khung chat Antigravity và thay hoặc tắt hiệu ứng tuyết rơi.',
+      'fx.noMascot': 'Chưa có mascot',
+      'fx.chooseMascot': 'Chọn Mascot',
+      'fx.mascotEnable': 'Hiện mascot',
+      'fx.flipX': 'Lật ngang',
+      'fx.reactTyping': 'Nảy nhẹ khi gõ',
+      'fx.size': 'Kích thước',
+      'fx.posX': 'Vị trí ngang',
+      'fx.offsetY': 'Lệch dọc viền',
+      'fx.particles': 'Hiệu ứng trên khung chat',
+      'fx.p.native': 'Mặc định Antigravity (Tuyết rơi)',
+      'fx.p.off': 'Tắt hiệu ứng (Ẩn tuyết)',
+      'fx.p.sakura': 'Hoa anh đào (Sakura)',
+      'fx.p.fireflies': 'Đom đóm (Fireflies)',
+      'fx.p.stars': 'Sao lấp lánh (Stars)',
+      'fx.p.snow': 'Tuyết tùy chỉnh (Custom Snow)',
+      'fx.color': 'Màu hạt',
+      'fx.colorAuto': 'Mặc định',
+      'fx.density': 'Mật độ',
+      'fx.speed': 'Tốc độ',
+      'fx.relaunchHint': 'Sau khi bật mascot hoặc đổi hiệu ứng, bấm "Mở Antigravity" ở góc trên 1 lần để áp vào app.',
+      'fx.savedHint': 'Đã lưu hiệu ứng chat — bấm "Mở Antigravity" ở góc trên để áp vào app.',
       'set.agyTitle': 'Ứng dụng Antigravity',
       'set.agyDesc': 'Mở Antigravity kết nối sẵn qua cầu nối mà không chỉnh sửa file cài đặt.',
       'set.export': 'Xuất cấu hình',
@@ -439,6 +485,7 @@
   let antigravityPollTick = 0;
   let cdpActive = false;
   let wallpaperImageRev = 1;
+  let mascotImageRev = 1;
   let setupDismissed = localStorage.getItem('agy_bridge_setup_dismissed') === '1';
   const expandedRemoteEdits = new Set();
   const remoteStatusMap = {};
@@ -1870,8 +1917,9 @@
   }
 
   function guessMediaMime(file) {
-    if (file?.type) return file.type;
     const n = String(file?.name || '').toLowerCase();
+    if (n.endsWith('.apng')) return 'image/apng';
+    if (file?.type) return file.type;
     if (n.endsWith('.mp4')) return 'video/mp4';
     if (n.endsWith('.webm')) return 'video/webm';
     if (n.endsWith('.gif')) return 'image/gif';
@@ -1881,49 +1929,74 @@
     return 'application/octet-stream';
   }
 
+  function defaultChatEffects() {
+    return {
+      particlePreset: 'native',
+      particleDensity: 55,
+      particleSpeed: 100,
+      particleColor: '',
+      mascotEnabled: false,
+      mascotFilename: null,
+      mascotSizePx: 96,
+      mascotPosX: 88,
+      mascotOffsetY: -6,
+      mascotFlipX: false,
+      mascotReactTyping: true,
+    };
+  }
+
+  function renderMediaPreview({ hasMedia, isVideo, rev, mediaPath, imgId, vidId, emptyId }) {
+    const imgEl = $(imgId);
+    const vidEl = $(vidId);
+    const emptyEl = $(emptyId);
+    if (!imgEl || !vidEl || !emptyEl) return;
+    if (!hasMedia) {
+      imgEl.removeAttribute('src');
+      imgEl.dataset.rev = '';
+      imgEl.classList.add('hidden');
+      try { vidEl.pause(); } catch { /* ignore */ }
+      vidEl.removeAttribute('src');
+      vidEl.dataset.rev = '';
+      vidEl.classList.add('hidden');
+      emptyEl.classList.remove('hidden');
+    } else if (isVideo) {
+      imgEl.removeAttribute('src');
+      imgEl.dataset.rev = '';
+      imgEl.classList.add('hidden');
+      if (vidEl.dataset.rev !== String(rev)) {
+        vidEl.dataset.rev = String(rev);
+        vidEl.src = mediaPath;
+      }
+      vidEl.classList.remove('hidden');
+      vidEl.play?.().catch(() => {});
+      emptyEl.classList.add('hidden');
+    } else {
+      try { vidEl.pause(); } catch { /* ignore */ }
+      vidEl.removeAttribute('src');
+      vidEl.dataset.rev = '';
+      vidEl.classList.add('hidden');
+      if (imgEl.dataset.rev !== String(rev)) {
+        imgEl.dataset.rev = String(rev);
+        imgEl.src = mediaPath;
+      }
+      imgEl.classList.remove('hidden');
+      emptyEl.classList.add('hidden');
+    }
+  }
+
   function renderWallpaper() {
     if (!config) return;
     const wp = config.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
     const hasImg = !!wp.filename;
-    const isVideo = hasImg && isVideoFilename(wp.filename);
-    const imgEl = $('wp-preview-img');
-    const vidEl = $('wp-preview-video');
-    const emptyEl = $('wp-preview-empty');
-    if (imgEl && vidEl && emptyEl) {
-      const mediaPath = `/api/wallpaper/image?v=${wallpaperImageRev}`;
-      if (!hasImg) {
-        imgEl.removeAttribute('src');
-        imgEl.dataset.rev = '';
-        imgEl.classList.add('hidden');
-        try { vidEl.pause(); } catch { /* ignore */ }
-        vidEl.removeAttribute('src');
-        vidEl.dataset.rev = '';
-        vidEl.classList.add('hidden');
-        emptyEl.classList.remove('hidden');
-      } else if (isVideo) {
-        imgEl.removeAttribute('src');
-        imgEl.dataset.rev = '';
-        imgEl.classList.add('hidden');
-        if (vidEl.dataset.rev !== String(wallpaperImageRev)) {
-          vidEl.dataset.rev = String(wallpaperImageRev);
-          vidEl.src = mediaPath;
-        }
-        vidEl.classList.remove('hidden');
-        vidEl.play?.().catch(() => {});
-        emptyEl.classList.add('hidden');
-      } else {
-        try { vidEl.pause(); } catch { /* ignore */ }
-        vidEl.removeAttribute('src');
-        vidEl.dataset.rev = '';
-        vidEl.classList.add('hidden');
-        if (imgEl.dataset.rev !== String(wallpaperImageRev)) {
-          imgEl.dataset.rev = String(wallpaperImageRev);
-          imgEl.src = mediaPath;
-        }
-        imgEl.classList.remove('hidden');
-        emptyEl.classList.add('hidden');
-      }
-    }
+    renderMediaPreview({
+      hasMedia: hasImg,
+      isVideo: hasImg && isVideoFilename(wp.filename),
+      rev: wallpaperImageRev,
+      mediaPath: `/api/wallpaper/image?v=${wallpaperImageRev}`,
+      imgId: 'wp-preview-img',
+      vidId: 'wp-preview-video',
+      emptyId: 'wp-preview-empty',
+    });
     if ($('btn-wp-remove')) $('btn-wp-remove').classList.toggle('hidden', !hasImg);
     if ($('chk-wp-enabled')) {
       $('chk-wp-enabled').checked = !!wp.enabled;
@@ -1940,6 +2013,56 @@
     }
   }
 
+  function renderChatEffects() {
+    if (!config) return;
+    const fx = { ...defaultChatEffects(), ...(config.chatEffects || {}) };
+    const hasMascot = !!fx.mascotFilename;
+    renderMediaPreview({
+      hasMedia: hasMascot,
+      isVideo: hasMascot && isVideoFilename(fx.mascotFilename),
+      rev: mascotImageRev,
+      mediaPath: `/api/mascot/image?v=${mascotImageRev}`,
+      imgId: 'mascot-preview-img',
+      vidId: 'mascot-preview-video',
+      emptyId: 'mascot-preview-empty',
+    });
+    if ($('btn-mascot-remove')) $('btn-mascot-remove').classList.toggle('hidden', !hasMascot);
+    if ($('chk-mascot-enabled')) {
+      $('chk-mascot-enabled').checked = !!fx.mascotEnabled;
+      $('chk-mascot-enabled').disabled = !hasMascot;
+    }
+    if ($('chk-mascot-flip')) $('chk-mascot-flip').checked = !!fx.mascotFlipX;
+    if ($('chk-mascot-bounce')) $('chk-mascot-bounce').checked = fx.mascotReactTyping !== false;
+
+    const size = fx.mascotSizePx ?? 96;
+    const posX = fx.mascotPosX ?? 88;
+    const offsetY = fx.mascotOffsetY ?? -6;
+    if ($('mascot-size')) $('mascot-size').value = size;
+    if ($('mascot-size-val')) $('mascot-size-val').textContent = `${size}px`;
+    if ($('mascot-pos-x')) $('mascot-pos-x').value = posX;
+    if ($('mascot-pos-x-val')) $('mascot-pos-x-val').textContent = `${posX}%`;
+    if ($('mascot-offset-y')) $('mascot-offset-y').value = offsetY;
+    if ($('mascot-offset-y-val')) $('mascot-offset-y-val').textContent = `${offsetY}px`;
+
+    const preset = fx.particlePreset || 'native';
+    const isCustom = !['native', 'off'].includes(preset);
+    if ($('fx-preset')) $('fx-preset').value = preset;
+    if ($('fx-custom-wrap')) $('fx-custom-wrap').classList.toggle('hidden', !isCustom);
+    const defaultHex = { sakura: '#ffb7c5', fireflies: '#ffe066', stars: '#e2e8ff', snow: '#eaf4ff' };
+    if ($('fx-color')) $('fx-color').value = fx.particleColor || defaultHex[preset] || '#ffb7c5';
+    const density = fx.particleDensity ?? 55;
+    const speed = fx.particleSpeed ?? 100;
+    if ($('fx-density')) $('fx-density').value = density;
+    if ($('fx-density-val')) $('fx-density-val').textContent = `${density}%`;
+    if ($('fx-speed')) $('fx-speed').value = speed;
+    if ($('fx-speed-val')) $('fx-speed-val').textContent = `${speed}%`;
+
+    const activeNeedsCdp = (fx.mascotEnabled && hasMascot) || preset !== 'native';
+    if ($('fx-relaunch-hint')) {
+      $('fx-relaunch-hint').classList.toggle('hidden', !(activeNeedsCdp && !cdpActive));
+    }
+  }
+
   function renderSettings() {
     if (!config) return;
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
@@ -1947,6 +2070,7 @@
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
     if ($('chk-hide-bg')) $('chk-hide-bg').checked = config.hideBackgroundInPicker !== false;
     renderWallpaper();
+    renderChatEffects();
     $('cfg-port').value = config.server.port;
     $('cfg-timeout').value = config.server.upstreamTimeoutSec;
     $('cfg-agy-path').value = config.antigravityResources || '';
@@ -2025,6 +2149,7 @@
       const res = await api('/api/antigravity/launch', { method: 'POST' });
       cdpActive = !!res.cdpActive;
       renderWallpaper();
+      renderChatEffects();
       showToast(`Launched ${res.executable}`);
       setTimeout(refreshAntigravity, 3500);
     } catch (err) { showToast(err.message); }
@@ -2272,14 +2397,11 @@
     } catch (err) { showToast(err.message); }
   });
 
-  $('btn-wp-choose')?.addEventListener('click', () => $('wp-file')?.click());
-
-  $('wp-file')?.addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  async function uploadMediaTo(endpoint, file, btnId) {
+    const btn = $(btnId);
+    if (btn) btn.disabled = true;
     try {
-      const res = await fetch('/api/wallpaper', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': guessMediaMime(file) },
@@ -2291,6 +2413,20 @@
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  $('btn-wp-choose')?.addEventListener('click', () => $('wp-file')?.click());
+
+  $('wp-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const data = await uploadMediaTo('/api/wallpaper', file, 'btn-wp-choose');
       wallpaperImageRev += 1;
       blurRenderSeq += 1;
       config = data;
@@ -2351,6 +2487,79 @@
       blurRenderSeq += 1;
     }
     try { await saveConfig(next); } catch (err) { showToast(err.message); }
+  });
+
+  async function saveChatEffectsUpdate(mutateFn, toastMsg) {
+    const next = structuredClone(config);
+    next.chatEffects = { ...defaultChatEffects(), ...(next.chatEffects || {}) };
+    mutateFn(next.chatEffects);
+    try { await saveConfig(next, toastMsg); } catch (err) { showToast(err.message); }
+  }
+
+  $('btn-mascot-choose')?.addEventListener('click', () => $('mascot-file')?.click());
+  $('mascot-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const data = await uploadMediaTo('/api/mascot', file, 'btn-mascot-choose');
+      mascotImageRev += 1;
+      config = data;
+      renderSettings();
+      showToast(cdpActive ? t('toast.saved') : t('fx.savedHint'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $('btn-mascot-remove')?.addEventListener('click', async () => {
+    try {
+      config = await api('/api/mascot', { method: 'DELETE' });
+      mascotImageRev += 1;
+      renderSettings();
+      showToast(t('toast.saved'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  [
+    { id: 'chk-mascot-enabled', field: 'mascotEnabled', hintOnEnable: true },
+    { id: 'chk-mascot-flip', field: 'mascotFlipX', hintOnEnable: false },
+    { id: 'chk-mascot-bounce', field: 'mascotReactTyping', hintOnEnable: false },
+  ].forEach(({ id, field, hintOnEnable }) => {
+    $(id)?.addEventListener('change', (e) => {
+      const checked = e.target.checked;
+      const msg = hintOnEnable && checked && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+      saveChatEffectsUpdate((fx) => { fx[field] = checked; }, msg);
+    });
+  });
+
+  [
+    { id: 'mascot-size', valId: 'mascot-size-val', field: 'mascotSizePx', unit: 'px' },
+    { id: 'mascot-pos-x', valId: 'mascot-pos-x-val', field: 'mascotPosX', unit: '%' },
+    { id: 'mascot-offset-y', valId: 'mascot-offset-y-val', field: 'mascotOffsetY', unit: 'px' },
+    { id: 'fx-density', valId: 'fx-density-val', field: 'particleDensity', unit: '%' },
+    { id: 'fx-speed', valId: 'fx-speed-val', field: 'particleSpeed', unit: '%' },
+  ].forEach(({ id, valId, field, unit }) => {
+    $(id)?.addEventListener('input', (e) => {
+      if ($(valId)) $(valId).textContent = `${e.target.value}${unit}`;
+    });
+    $(id)?.addEventListener('change', (e) => {
+      const num = Number(e.target.value);
+      saveChatEffectsUpdate((fx) => { fx[field] = Number.isFinite(num) ? num : fx[field]; });
+    });
+  });
+
+  $('fx-preset')?.addEventListener('change', (e) => {
+    const val = e.target.value;
+    const msg = val !== 'native' && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+    saveChatEffectsUpdate((fx) => { fx.particlePreset = val; }, msg);
+  });
+  $('fx-color')?.addEventListener('change', (e) => {
+    saveChatEffectsUpdate((fx) => { fx.particleColor = e.target.value; });
+  });
+  $('btn-fx-color-reset')?.addEventListener('click', () => {
+    saveChatEffectsUpdate((fx) => { fx.particleColor = ''; });
   });
 
   $('settings-form').addEventListener('submit', async (e) => {

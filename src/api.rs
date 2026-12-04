@@ -160,12 +160,13 @@ pub async fn put_config(
         return err;
     }
     let existing = state.config_snapshot();
-    let wallpaper_changed = incoming.wallpaper != existing.wallpaper;
+    let visual_changed =
+        incoming.wallpaper != existing.wallpaper || incoming.chat_effects != existing.chat_effects;
     ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
     if let Err(err) = state.update_config(incoming) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
-    if wallpaper_changed {
+    if visual_changed {
         state.bump_wallpaper_rev();
     }
     let saved = state.config_snapshot();
@@ -616,7 +617,14 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
     }
 }
 
-/// `POST /api/wallpaper` — upload an Antigravity custom background image (`<= 8 MiB`).
+fn content_type_header(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+/// `POST /api/wallpaper` — upload an Antigravity custom background image/video (`<= 50 MiB`).
 pub async fn upload_wallpaper(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -625,14 +633,12 @@ pub async fn upload_wallpaper(
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let filename = match wallpaper::save_wallpaper_bytes(state.data_dir(), content_type, &body) {
-        Ok(name) => name,
-        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
-    };
+    let filename =
+        match wallpaper::save_wallpaper_bytes(state.data_dir(), content_type_header(&headers), &body)
+        {
+            Ok(name) => name,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        };
 
     let mut cfg = state.config_snapshot();
     cfg.wallpaper.filename = Some(filename);
@@ -641,6 +647,47 @@ pub async fn upload_wallpaper(
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_wallpaper_file_rev();
+    Json(state.config_snapshot().redacted()).into_response()
+}
+
+/// `POST /api/mascot` — upload an Antigravity chat composer mascot sprite/animation/video (`<= 50 MiB`).
+pub async fn upload_mascot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let filename =
+        match wallpaper::save_mascot_bytes(state.data_dir(), content_type_header(&headers), &body) {
+            Ok(name) => name,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        };
+
+    let mut cfg = state.config_snapshot();
+    cfg.chat_effects.mascot_filename = Some(filename);
+    cfg.chat_effects.mascot_enabled = true;
+    if let Err(err) = state.update_config(cfg) {
+        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    state.bump_mascot_file_rev();
+    Json(state.config_snapshot().redacted()).into_response()
+}
+
+/// `DELETE /api/mascot` — remove the stored chat mascot and disable the overlay.
+pub async fn delete_mascot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let mut cfg = state.config_snapshot();
+    let old_file = cfg.chat_effects.mascot_filename.take();
+    cfg.chat_effects.mascot_enabled = false;
+    wallpaper::delete_mascot_file(state.data_dir(), old_file.as_deref());
+    if let Err(err) = state.update_config(cfg) {
+        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    state.bump_mascot_file_rev();
     Json(state.config_snapshot().redacted()).into_response()
 }
 
@@ -672,11 +719,12 @@ pub async fn upload_blurred_wallpaper(
             "pre-rendered blur only applies to static image wallpapers",
         );
     }
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    match wallpaper::save_blurred_wallpaper_bytes(state.data_dir(), query.px, content_type, &body) {
+    match wallpaper::save_blurred_wallpaper_bytes(
+        state.data_dir(),
+        query.px,
+        content_type_header(&headers),
+        &body,
+    ) {
         Ok(filename) => {
             state.bump_wallpaper_rev();
             Json(json!({ "ok": true, "filename": filename })).into_response()
@@ -701,10 +749,12 @@ pub async fn delete_wallpaper(State(state): State<Arc<AppState>>, headers: Heade
     Json(state.config_snapshot().redacted()).into_response()
 }
 
-/// Query params for loopback `/wallpaper-media?k=...`.
+/// Query params for loopback `/wallpaper-media?k=...&kind=...`.
 #[derive(Debug, Deserialize)]
 pub struct WallpaperMediaQuery {
     pub k: String,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 const MEDIA_STREAM_CHUNK: usize = 64 * 1024;
@@ -832,11 +882,13 @@ async fn serve_file_with_range(
     }
 }
 
-fn configured_wallpaper_path(state: &AppState) -> Option<(PathBuf, &'static str)> {
-    let cfg = state.config_snapshot();
-    let filename = cfg.wallpaper.filename.as_deref()?;
-    let path = wallpaper::wallpaper_path(state.data_dir(), filename)?;
-    Some((path, wallpaper::mime_for_filename(filename)))
+fn configured_asset_path(
+    filename: Option<&str>,
+    data_dir: &std::path::Path,
+) -> Option<(PathBuf, &'static str)> {
+    let name = filename?;
+    let path = wallpaper::wallpaper_path(data_dir, name)?;
+    Some((path, wallpaper::mime_for_filename(name)))
 }
 
 /// `GET /api/wallpaper/image` — serve the saved wallpaper image/video for Web UI preview.
@@ -844,13 +896,26 @@ pub async fn get_wallpaper_image(State(state): State<Arc<AppState>>, headers: He
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let Some((path, mime)) = configured_wallpaper_path(&state) else {
+    let cfg = state.config_snapshot();
+    let Some((path, mime)) = configured_asset_path(cfg.wallpaper.filename.as_deref(), state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_file_with_range(path, mime, &headers, false, "no-store").await
 }
 
-/// `GET /wallpaper-media?k=...` — loopback Range-capable media endpoint for injected Antigravity `<video>`.
+/// `GET /api/mascot/image` — serve the saved mascot image/video for Web UI preview.
+pub async fn get_mascot_image(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    let Some((path, mime)) = configured_asset_path(cfg.chat_effects.mascot_filename.as_deref(), state.data_dir()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(path, mime, &headers, false, "no-store").await
+}
+
+/// `GET /wallpaper-media?k=...&kind=...` — loopback Range-capable media endpoint for injected Antigravity media.
 pub async fn serve_wallpaper_media(
     State(state): State<Arc<AppState>>,
     Query(query): Query<WallpaperMediaQuery>,
@@ -862,7 +927,13 @@ pub async fn serve_wallpaper_media(
     if query.k != state.wallpaper_media_token() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some((path, mime)) = configured_wallpaper_path(&state) else {
+    let cfg = state.config_snapshot();
+    let filename = if query.kind.as_deref() == Some("mascot") {
+        cfg.chat_effects.mascot_filename.as_deref()
+    } else {
+        cfg.wallpaper.filename.as_deref()
+    };
+    let Some((path, mime)) = configured_asset_path(filename, state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_file_with_range(path, mime, &headers, true, "private, max-age=3600").await

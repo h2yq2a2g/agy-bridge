@@ -28,7 +28,7 @@ use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use crate::config::{BridgeConfig, ConfigStore};
+use crate::config::{BridgeConfig, ChatParticlePreset, ConfigStore};
 use crate::error::Result;
 use crate::logs::RuntimeLog;
 use crate::telemetry::TrafficLog;
@@ -62,6 +62,7 @@ pub struct AppState {
     cdp_generation: AtomicU64,
     wallpaper_rev: AtomicU64,
     wallpaper_file_rev: AtomicU64,
+    mascot_file_rev: AtomicU64,
     wallpaper_media_token: String,
     wallpaper_notify: Arc<Notify>,
     require_auth: bool,
@@ -118,6 +119,7 @@ impl AppState {
             cdp_generation: AtomicU64::new(0),
             wallpaper_rev: AtomicU64::new(1),
             wallpaper_file_rev: AtomicU64::new(1),
+            mascot_file_rev: AtomicU64::new(1),
             wallpaper_media_token: random_hex(16),
             wallpaper_notify: Arc::new(Notify::new()),
             require_auth,
@@ -214,20 +216,47 @@ impl AppState {
         self.bump_wallpaper_rev();
     }
 
+    /// Versioned loopback URL for serving uploaded chat mascot media into Antigravity.
+    #[must_use]
+    pub fn mascot_media_url(&self) -> String {
+        format!(
+            "{}/wallpaper-media?k={}&kind=mascot&v={}",
+            self.proxy_url(),
+            self.wallpaper_media_token,
+            self.mascot_file_rev.load(Ordering::Acquire)
+        )
+    }
+
+    /// Increment both mascot file version (forcing reload) and CSS revision.
+    pub fn bump_mascot_file_rev(&self) {
+        self.mascot_file_rev.fetch_add(1, Ordering::AcqRel);
+        self.bump_wallpaper_rev();
+    }
+
     /// Launch Antigravity connected to the local proxy, optionally enabling loopback CDP
-    /// wallpaper injection when custom background is enabled and an image exists.
+    /// injection when custom background, chat mascot, or custom chat particle effects are active.
     ///
     /// # Errors
     /// Returns [`error::BridgeError::Antigravity`] if launching Antigravity fails.
     pub fn launch_antigravity_app(self: &Arc<Self>) -> Result<String> {
         let cfg = self.config_snapshot();
-        let wants_cdp = cfg.wallpaper.enabled
+        let has_wallpaper = cfg.wallpaper.enabled
             && cfg
                 .wallpaper
                 .filename
                 .as_deref()
                 .and_then(|name| wallpaper::wallpaper_path(self.data_dir(), name))
                 .is_some_and(|p| p.is_file());
+        let has_mascot = cfg.chat_effects.mascot_enabled
+            && cfg
+                .chat_effects
+                .mascot_filename
+                .as_deref()
+                .and_then(|name| wallpaper::wallpaper_path(self.data_dir(), name))
+                .is_some_and(|p| p.is_file());
+        let wants_cdp = has_wallpaper
+            || has_mascot
+            || cfg.chat_effects.particle_preset != ChatParticlePreset::Native;
         let chosen_cdp = if wants_cdp {
             antigravity::reserve_loopback_port()
         } else {
@@ -261,10 +290,13 @@ impl AppState {
                     if rev != cached_rev {
                         let snap = state.config_snapshot();
                         let media_url = state.wallpaper_media_url();
+                        let mascot_url = state.mascot_media_url();
                         cached_js = wallpaper::build_injection_js(
                             &snap.wallpaper,
+                            &snap.chat_effects,
                             state.data_dir(),
                             Some(&media_url),
+                            Some(&mascot_url),
                         );
                         cached_rev = rev;
                     }
@@ -502,6 +534,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(wallpaper::MAX_BLURRED_WALLPAPER_BYTES)),
         )
         .route("/api/wallpaper/image", get(api::get_wallpaper_image))
+        .route(
+            "/api/mascot",
+            post(api::upload_mascot)
+                .delete(api::delete_mascot)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
+        )
+        .route("/api/mascot/image", get(api::get_mascot_image))
         .route("/wallpaper-media", get(api::serve_wallpaper_media))
         .route("/api/export", get(api::export_config))
         .fallback(proxy::handle_proxy)

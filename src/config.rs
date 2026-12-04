@@ -183,6 +183,56 @@ impl Default for WallpaperConfig {
     }
 }
 
+/// Particle overlay preset displayed above Antigravity's chat composer box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatParticlePreset {
+    #[default]
+    Native,
+    Off,
+    Sakura,
+    Fireflies,
+    Stars,
+    Snow,
+}
+
+/// Mascot sprite/video overlay and top particle settings for Antigravity's chat composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatEffectsConfig {
+    pub particle_preset: ChatParticlePreset,
+    pub particle_density: u8,
+    pub particle_speed: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub particle_color: String,
+    pub mascot_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mascot_filename: Option<String>,
+    pub mascot_size_px: u16,
+    pub mascot_pos_x: u8,
+    pub mascot_offset_y: i16,
+    pub mascot_flip_x: bool,
+    pub mascot_react_typing: bool,
+}
+
+impl Default for ChatEffectsConfig {
+    fn default() -> Self {
+        Self {
+            particle_preset: ChatParticlePreset::Native,
+            particle_density: default_particle_density(),
+            particle_speed: default_particle_speed(),
+            particle_color: String::new(),
+            mascot_enabled: false,
+            mascot_filename: None,
+            mascot_size_px: default_mascot_size_px(),
+            mascot_pos_x: default_mascot_pos_x(),
+            mascot_offset_y: default_mascot_offset_y(),
+            mascot_flip_x: false,
+            mascot_react_typing: true,
+        }
+    }
+}
+
 /// Root configuration stored in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -206,6 +256,8 @@ pub struct BridgeConfig {
     pub antigravity_resources: Option<String>,
     #[serde(default)]
     pub wallpaper: WallpaperConfig,
+    #[serde(default)]
+    pub chat_effects: ChatEffectsConfig,
     pub remotes: Vec<RemoteConfig>,
     pub models: Vec<CustomModelConfig>,
     pub rules: Vec<InterceptRule>,
@@ -223,6 +275,7 @@ impl Default for BridgeConfig {
             group_thinking_levels: true,
             antigravity_resources: None,
             wallpaper: WallpaperConfig::default(),
+            chat_effects: ChatEffectsConfig::default(),
             remotes: vec![RemoteConfig {
                 id: "cpa".to_owned(),
                 name: "CLIProxyAPI (Local)".to_owned(),
@@ -351,16 +404,45 @@ impl BridgeConfig {
             ));
         }
         if let Some(ref filename) = self.wallpaper.filename {
-            let trimmed = filename.trim();
-            if trimmed.is_empty()
-                || trimmed.contains('/')
-                || trimmed.contains('\\')
-                || trimmed.contains("..")
-            {
-                return Err(BridgeError::InvalidConfig(
-                    "invalid wallpaper filename".to_owned(),
-                ));
-            }
+            validate_asset_filename(filename, "invalid wallpaper filename")?;
+        }
+        if !(10..=100).contains(&self.chat_effects.particle_density) {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.particleDensity must be between 10 and 100".to_owned(),
+            ));
+        }
+        if !(30..=200).contains(&self.chat_effects.particle_speed) {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.particleSpeed must be between 30 and 200".to_owned(),
+            ));
+        }
+        let color = self.chat_effects.particle_color.trim();
+        if !color.is_empty()
+            && !(color.len() == 7
+                && color.starts_with('#')
+                && color[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.particleColor must be empty or #RRGGBB".to_owned(),
+            ));
+        }
+        if !(36..=220).contains(&self.chat_effects.mascot_size_px) {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.mascotSizePx must be between 36 and 220".to_owned(),
+            ));
+        }
+        if self.chat_effects.mascot_pos_x > 100 {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.mascotPosX must be between 0 and 100".to_owned(),
+            ));
+        }
+        if !(-40..=60).contains(&self.chat_effects.mascot_offset_y) {
+            return Err(BridgeError::InvalidConfig(
+                "chatEffects.mascotOffsetY must be between -40 and 60".to_owned(),
+            ));
+        }
+        if let Some(ref filename) = self.chat_effects.mascot_filename {
+            validate_asset_filename(filename, "invalid mascot filename")?;
         }
 
         Ok(())
@@ -385,6 +467,8 @@ impl BridgeConfig {
         }
         out.wallpaper.enabled = false;
         out.wallpaper.filename = None;
+        out.chat_effects.mascot_enabled = false;
+        out.chat_effects.mascot_filename = None;
         out
     }
 }
@@ -511,6 +595,38 @@ const fn default_max_output() -> u32 {
 
 const fn default_wallpaper_opacity() -> u8 {
     22
+}
+
+const fn default_particle_density() -> u8 {
+    55
+}
+
+const fn default_particle_speed() -> u8 {
+    100
+}
+
+const fn default_mascot_size_px() -> u16 {
+    96
+}
+
+const fn default_mascot_pos_x() -> u8 {
+    88
+}
+
+const fn default_mascot_offset_y() -> i16 {
+    -6
+}
+
+fn validate_asset_filename(filename: &str, err_msg: &str) -> Result<()> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(BridgeError::InvalidConfig(err_msg.to_owned()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
