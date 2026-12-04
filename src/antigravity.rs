@@ -25,6 +25,7 @@ pub struct AntigravityStatus {
     pub version: Option<String>,
     pub has_asar: bool,
     pub detected_log_route: Option<String>,
+    pub proxy_connected: Option<bool>,
     pub proxy_url: String,
 }
 
@@ -32,7 +33,7 @@ pub struct AntigravityStatus {
 #[must_use]
 pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> AntigravityStatus {
     let found_paths = locate_antigravity(explicit_resources);
-    let log_route = inspect_ls_log_route();
+    let (log_route, proxy_connected) = inspect_ls_log(proxy_url);
     match found_paths {
         Some((exe, resources, version)) => AntigravityStatus {
             found: true,
@@ -41,6 +42,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             version,
             has_asar: resources.join("app.asar").is_file(),
             detected_log_route: log_route,
+            proxy_connected,
             proxy_url: proxy_url.to_owned(),
         },
         None => AntigravityStatus {
@@ -50,6 +52,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             version: None,
             has_asar: false,
             detected_log_route: log_route,
+            proxy_connected,
             proxy_url: proxy_url.to_owned(),
         },
     }
@@ -327,20 +330,64 @@ fn probe_install_root(root: &Path) -> Option<(PathBuf, PathBuf, Option<String>)>
     }
 }
 
-fn inspect_ls_log_route() -> Option<String> {
-    let log_path = default_ls_log_path()?;
-    let raw = fs::read_to_string(log_path).ok()?;
-    for line in raw.lines().rev().take(200) {
-        if line.contains("CCPA routed this account to AICode")
-            || line.contains("UseAICodeMendel routing switch changed: false -> true")
-        {
-            return Some("aicode".to_owned());
+fn inspect_ls_log(proxy_url: &str) -> (Option<String>, Option<bool>) {
+    let Some(log_path) = default_ls_log_path() else {
+        return (None, None);
+    };
+    let Ok(raw) = fs::read_to_string(log_path) else {
+        return (None, None);
+    };
+    inspect_ls_log_str(&raw, proxy_url)
+}
+
+fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<bool>) {
+    let proxy_base = proxy_url.trim().trim_end_matches('/');
+    let alt_proxy_base = if proxy_base.contains("127.0.0.1") {
+        Some(proxy_base.replace("127.0.0.1", "localhost"))
+    } else if proxy_base.contains("localhost") {
+        Some(proxy_base.replace("localhost", "127.0.0.1"))
+    } else {
+        None
+    };
+
+    let mut detected_route: Option<String> = None;
+    let mut proxy_connected: Option<bool> = None;
+
+    for line in raw.lines().rev().take(250) {
+        if detected_route.is_none() {
+            if line.contains("CCPA routed this account to AICode")
+                || line.contains("UseAICodeMendel routing switch changed: false -> true")
+            {
+                detected_route = Some("aicode".to_owned());
+            } else if line.contains("v1internal:listExperiments") {
+                detected_route = Some("cloud_code".to_owned());
+            }
         }
-        if line.contains("v1internal:listExperiments") {
-            return Some("cloud_code".to_owned());
+        if proxy_connected.is_none()
+            && let Some((_, rest)) = line.split_once("URL: ")
+            && let Some(token) = rest.split_whitespace().next()
+        {
+            if !proxy_base.is_empty()
+                && (token.starts_with(proxy_base)
+                    || alt_proxy_base
+                        .as_deref()
+                        .is_some_and(|alt| token.starts_with(alt)))
+            {
+                proxy_connected = Some(true);
+            } else if token.contains("cloudcode-pa.googleapis.com")
+                || token.contains("aicode.googleapis.com")
+                || token.contains("businessaicode.googleapis.com")
+                || token.contains("generativelanguage.googleapis.com")
+            {
+                proxy_connected = Some(false);
+            }
+        }
+        if detected_route.is_some() && proxy_connected.is_some() {
+            break;
         }
     }
-    None
+
+    (detected_route, proxy_connected)
 }
 
 fn default_ls_log_path() -> Option<PathBuf> {
@@ -420,5 +467,26 @@ mod tests {
             .write_all(b"after reader drop\n")
             .expect("write after reader drop");
         assert_eq!(writer.flush().map_err(|e| e.kind()), Ok(()));
+    }
+
+    #[test]
+    fn inspect_ls_log_detects_connected_and_bypassed_proxy() {
+        let connected = "http_helpers.go:816] URL: http://127.0.0.1:24190/v1internal:streamGenerateContent?alt=sse\n";
+        assert_eq!(
+            inspect_ls_log_str(connected, "http://127.0.0.1:24190"),
+            (None, Some(true))
+        );
+
+        let bypassed = "I1204 URL: http://127.0.0.1:24190/v1internal:fetchAvailableModels\n\
+                        I1204 URL: https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments\n";
+        assert_eq!(
+            inspect_ls_log_str(bypassed, "http://127.0.0.1:24190"),
+            (Some("cloud_code".to_owned()), Some(false))
+        );
+
+        assert_eq!(
+            inspect_ls_log_str("unrelated log line", "http://127.0.0.1:24190"),
+            (None, None)
+        );
     }
 }

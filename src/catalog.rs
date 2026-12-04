@@ -287,6 +287,16 @@ fn build_synthetic_model_entry(
     })
 }
 
+fn attach_provider_and_icon(entry: &mut Value, model_provider: &str, icon_details: Option<&Value>) {
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    obj.insert("modelProvider".to_owned(), Value::String(model_provider.to_owned()));
+    if let Some(icon) = icon_details {
+        obj.insert("iconDetails".to_owned(), icon.clone());
+    }
+}
+
 /// Return `true` for internal/background helper models that should not clutter the main chat picker.
 #[must_use]
 pub fn is_background_model(model_id: &str) -> bool {
@@ -295,6 +305,7 @@ pub fn is_background_model(model_id: &str) -> bool {
         .trim_start_matches("models/")
         .to_ascii_lowercase();
     id.contains("flash-lite")
+        || id.contains("-tiered")
         || id.starts_with("tab_")
         || id.ends_with("-sonar")
         || id.contains("embedding")
@@ -377,17 +388,122 @@ fn learn_google_thinking_levels(models_obj: &Map<String, Value>) -> HashMap<&'st
     learned
 }
 
+fn infer_model_provider(model_id: &str) -> &'static str {
+    let norm = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    if norm.contains("claude") {
+        "MODEL_PROVIDER_ANTHROPIC"
+    } else if norm.starts_with("gpt")
+        || norm.starts_with("o1")
+        || norm.starts_with("o3")
+        || norm.starts_with("o4")
+        || norm.contains("openai")
+        || norm.contains("chatgpt")
+    {
+        "MODEL_PROVIDER_OPENAI"
+    } else if norm.contains("grok") || norm.contains("xai") {
+        "MODEL_PROVIDER_XAI"
+    } else if norm.contains("deepseek") {
+        "MODEL_PROVIDER_DEEPSEEK"
+    } else if norm.contains("glm") {
+        "MODEL_PROVIDER_GLM"
+    } else if norm.contains("kimi") {
+        "MODEL_PROVIDER_KIMI"
+    } else {
+        "MODEL_PROVIDER_GOOGLE"
+    }
+}
+
+fn is_valid_icon_details(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_non_empty = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    has_non_empty("uri") || has_non_empty("darkUri")
+}
+
+fn canonical_icon_base(clean_lower: &str) -> String {
+    let stripped = clean_lower.strip_suffix("-disabled").unwrap_or(clean_lower);
+    parse_slug_effort(stripped).map_or_else(|| stripped.to_owned(), |(prefix, _)| prefix.to_owned())
+}
+
+#[derive(Default)]
+struct LearnedIcons {
+    by_exact: HashMap<String, Value>,
+    by_base: HashMap<String, Value>,
+    by_provider: HashMap<String, Value>,
+}
+
+impl LearnedIcons {
+    fn resolve(&self, norm_id: &str, provider: &str) -> Option<&Value> {
+        self.by_exact
+            .get(norm_id)
+            .or_else(|| self.by_base.get(&canonical_icon_base(norm_id)))
+            .or_else(|| self.by_provider.get(provider))
+    }
+}
+
+fn learn_google_icons(models_obj: &Map<String, Value>) -> LearnedIcons {
+    let mut learned = LearnedIcons::default();
+    for pass_disabled in [false, true] {
+        for (key, entry) in models_obj {
+            if is_entry_disabled(entry) != pass_disabled {
+                continue;
+            }
+            let clean = key.trim().trim_start_matches("models/").to_ascii_lowercase();
+            if clean.starts_with("custom-") {
+                continue;
+            }
+            let Some(icon) = entry.get("iconDetails").filter(|v| is_valid_icon_details(v)) else {
+                continue;
+            };
+            let stripped = clean.strip_suffix("-disabled").unwrap_or(&clean);
+            learned
+                .by_exact
+                .entry(stripped.to_owned())
+                .or_insert_with(|| icon.clone());
+            learned
+                .by_base
+                .entry(canonical_icon_base(stripped))
+                .or_insert_with(|| icon.clone());
+
+            let inferred = infer_model_provider(stripped);
+            let provider = if inferred != "MODEL_PROVIDER_GOOGLE" {
+                inferred
+            } else {
+                entry
+                    .get("modelProvider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "MODEL_PROVIDER_UNSPECIFIED")
+                    .unwrap_or("MODEL_PROVIDER_GOOGLE")
+            };
+            learned
+                .by_provider
+                .entry(provider.to_owned())
+                .or_insert_with(|| icon.clone());
+        }
+    }
+    learned
+}
+
 /// Inject enabled picker models and optional `groupedModels` submenus into `/v1internal:fetchAvailableModels`.
-pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
+pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, String> {
     let Some(root) = doc.as_object_mut() else {
-        return;
+        return HashMap::new();
     };
 
-    let learned_thinking_levels = root
-        .get("models")
-        .and_then(Value::as_object)
+    let models_snapshot = root.get("models").and_then(Value::as_object);
+    let learned_thinking_levels = models_snapshot
         .map(learn_google_thinking_levels)
         .unwrap_or_default();
+    let learned_icons = models_snapshot.map(learn_google_icons).unwrap_or_default();
 
     strip_disabled_catalog_entries(root);
 
@@ -395,7 +511,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         .entry("models")
         .or_insert_with(|| Value::Object(Map::new()));
     let Some(models_obj) = models_map.as_object_mut() else {
-        return;
+        return HashMap::new();
     };
 
     let mut used_slots = HashSet::new();
@@ -467,7 +583,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         }
     }
 
-    let slots = allocate_placeholders(&cfg.models, &used_slots);
+    let mut assigned_slots: HashMap<String, String> = HashMap::with_capacity(picker_models.len());
     let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len() + 2);
     added_slugs.extend(promoted_native_keys);
     let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(picker_models.len());
@@ -492,12 +608,12 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             && used_slots.insert(pref.to_owned())
         {
             pref.to_owned()
-        } else if let Some(s) = slots.get(&model.id) {
-            used_slots.insert(s.clone());
-            s.clone()
+        } else if let Some(s) = next_free_placeholder(&mut used_slots) {
+            s
         } else {
             continue;
         };
+        assigned_slots.insert(slot.to_ascii_lowercase(), model.id.clone());
 
         let parsed = if is_agent_native {
             None
@@ -522,6 +638,8 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
         }
         used_labels.insert(display.to_ascii_lowercase());
 
+        let provider = infer_model_provider(&norm);
+        let icon_details = learned_icons.resolve(&norm, provider);
         let mut entry = build_synthetic_model_entry(
             &slot,
             &display,
@@ -531,6 +649,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             model.supports_images,
             model.supports_thinking,
         );
+        attach_provider_and_icon(&mut entry, provider, icon_details);
         if let Some((_, meta)) = &parsed
             && let Some(obj) = entry.as_object_mut()
         {
@@ -571,10 +690,14 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             .map(ToOwned::to_owned)
             .or_else(|| next_free_placeholder(&mut used_slots))
     {
-        models_obj.insert(
-            "gemini-pro-orchestrator".to_owned(),
-            build_synthetic_model_entry(&slot, "Orchestrator (Carbon)", true, 200_000, 65_536, true, true),
+        let mut entry =
+            build_synthetic_model_entry(&slot, "Orchestrator (Carbon)", true, 200_000, 65_536, true, true);
+        attach_provider_and_icon(
+            &mut entry,
+            "MODEL_PROVIDER_GOOGLE",
+            learned_icons.resolve("gemini-pro-orchestrator", "MODEL_PROVIDER_GOOGLE"),
         );
+        models_obj.insert("gemini-pro-orchestrator".to_owned(), entry);
         added_slugs.insert(0, "gemini-pro-orchestrator".to_owned());
     }
 
@@ -591,22 +714,25 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
             .map(ToOwned::to_owned)
             .or_else(|| next_free_placeholder(&mut used_slots))
     {
-        models_obj.insert(
-            "gemini-flash-worker-agy".to_owned(),
-            build_synthetic_model_entry(
-                &slot,
-                "Gemini 4 Hydrogen (Orchestrator)",
-                false,
-                200_000,
-                65_536,
-                true,
-                true,
-            ),
+        let mut entry = build_synthetic_model_entry(
+            &slot,
+            "Gemini 4 Hydrogen (Orchestrator)",
+            false,
+            200_000,
+            65_536,
+            true,
+            true,
         );
+        attach_provider_and_icon(
+            &mut entry,
+            "MODEL_PROVIDER_GOOGLE",
+            learned_icons.resolve("gemini-flash-worker-agy", "MODEL_PROVIDER_GOOGLE"),
+        );
+        models_obj.insert("gemini-flash-worker-agy".to_owned(), entry);
     }
 
     if added_slugs.is_empty() {
-        return;
+        return assigned_slots;
     }
 
     append_to_agent_model_sorts(root, &added_slugs);
@@ -614,6 +740,8 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) {
     if cfg.group_thinking_levels {
         inject_grouped_models(root, &variant_meta);
     }
+
+    assigned_slots
 }
 
 fn inject_grouped_models(root: &mut Map<String, Value>, variants: &[VariantEntry<'_>]) {
@@ -1559,5 +1687,165 @@ mod tests {
         assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-high"]["thinkingLevel"], json!("HIGH"));
         assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-max"]["thinkingLevel"], json!(11));
         assert_eq!(upstream["models"]["custom-cpa-gemini-4-neon-minimal"]["thinkingLevel"], json!(4));
+    }
+
+    #[test]
+    fn inherits_icon_details_and_provider_from_google_catalog_including_disabled_entries() {
+        let gemini_icon = json!({ "uri": "https://example.com/gemini.svg", "darkUri": "https://example.com/gemini-dark.svg" });
+        let claude_icon = json!({ "uri": "https://example.com/claude.svg", "darkUri": "https://example.com/claude-dark.svg" });
+        let mut upstream = json!({
+            "models": {
+                "gemini-4-hydrogen-xhigh": {
+                    "model": "MODEL_PLACEHOLDER_M1",
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                    "iconDetails": gemini_icon
+                },
+                "claude-opus-5-5-disabled": {
+                    "model": "MODEL_PLACEHOLDER_M2",
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                    "disabled": true,
+                    "iconDetails": claude_icon
+                }
+            }
+        });
+        let mut cfg = sample_cfg();
+        cfg.hide_background_in_picker = true;
+        cfg.models = vec![
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen (Tiered High)"),
+        ]
+        .into_iter()
+        .map(|(id, name)| CustomModelConfig {
+            id: format!("cpa/{id}"),
+            remote_id: "cpa".to_owned(),
+            upstream_model: id.to_owned(),
+            display_name: name.to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        })
+        .collect();
+
+        merge_catalog(&mut upstream, &cfg);
+
+        assert_eq!(
+            upstream["models"]["custom-cpa-gemini-4-neon-high"]["modelProvider"],
+            json!("MODEL_PROVIDER_GOOGLE")
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-gemini-4-neon-high"]["iconDetails"],
+            gemini_icon
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-claude-opus-5-5-high"]["modelProvider"],
+            json!("MODEL_PROVIDER_ANTHROPIC")
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-claude-opus-5-5-high"]["iconDetails"],
+            claude_icon
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-claude-sonnet-5-5-high"]["modelProvider"],
+            json!("MODEL_PROVIDER_ANTHROPIC")
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-claude-sonnet-5-5-high"]["iconDetails"],
+            claude_icon
+        );
+        assert!(upstream["models"].get("custom-cpa-gemini-4-hydrogen-tiered-high").is_none());
+    }
+
+    #[test]
+    fn picker_models_past_32_skipped_native_models_receive_slots_and_slot_map() {
+        use crate::routing::{RouteDecision, resolve_route};
+
+        let mut cfg = sample_cfg();
+        cfg.models.clear();
+        let mut upstream_models = Map::new();
+        for i in 0..35 {
+            let native_id = format!("native-dup-{i:02}");
+            upstream_models.insert(
+                native_id.clone(),
+                json!({
+                    "model": format!("MODEL_PLACEHOLDER_M{}", 10 + i),
+                    "displayName": format!("Native Dup {i:02}")
+                }),
+            );
+            cfg.models.push(CustomModelConfig {
+                id: format!("cpa/{native_id}"),
+                remote_id: "cpa".to_owned(),
+                upstream_model: native_id,
+                display_name: format!("Native Dup {i:02}"),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            });
+        }
+        for (id, name) in [("gpt-5.6-terra", "GPT 5.6 Terra"), ("gpt-6-luna", "GPT 6.0 Luna")] {
+            cfg.models.push(CustomModelConfig {
+                id: format!("cpa/{id}"),
+                remote_id: "cpa".to_owned(),
+                upstream_model: id.to_owned(),
+                display_name: name.to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            });
+        }
+
+        let mut upstream = json!({
+            "models": upstream_models,
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }]
+        });
+        let slots = merge_catalog(&mut upstream, &cfg);
+
+        assert!(upstream["models"].get("custom-cpa-gpt-5-6-terra").is_some());
+        assert!(upstream["models"].get("custom-cpa-gpt-6-luna").is_some());
+        let sort_ids = upstream["agentModelSorts"][0]["groups"][0]["modelIds"]
+            .as_array()
+            .expect("modelIds");
+        assert!(sort_ids.contains(&json!("custom-cpa-gpt-5-6-terra")));
+        assert!(sort_ids.contains(&json!("custom-cpa-gpt-6-luna")));
+
+        let terra_slot = upstream["models"]["custom-cpa-gpt-5-6-terra"]["model"]
+            .as_str()
+            .expect("terra slot")
+            .to_ascii_lowercase();
+        let luna_slot = upstream["models"]["custom-cpa-gpt-6-luna"]["model"]
+            .as_str()
+            .expect("luna slot")
+            .to_ascii_lowercase();
+        assert_eq!(slots.get(&terra_slot).map(String::as_str), Some("cpa/gpt-5.6-terra"));
+        assert_eq!(slots.get(&luna_slot).map(String::as_str), Some("cpa/gpt-6-luna"));
+
+        for (slot_key, expected_id) in [(&terra_slot, "cpa/gpt-5.6-terra"), (&luna_slot, "cpa/gpt-6-luna")] {
+            let mapped_id = slots.get(slot_key).expect("mapped model id");
+            match resolve_route(&cfg, mapped_id, false) {
+                RouteDecision::Remote { chain, .. } => {
+                    assert_eq!(chain[0].model.id, *expected_id);
+                }
+                RouteDecision::Account { .. } => panic!("expected remote route for {mapped_id}"),
+            }
+        }
     }
 }

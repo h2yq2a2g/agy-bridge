@@ -183,7 +183,8 @@ async fn handle_cloud_code_catalog(
         Err(err) => {
             warn!(error = %err, "cloud code catalog upstream failed, serving remote models only");
             let mut fallback = json!({ "models": {}, "agentModelSorts": [] });
-            merge_catalog(&mut fallback, &cfg);
+            let slots = merge_catalog(&mut fallback, &cfg);
+            state.set_catalog_slots(slots);
             return json_ok(&fallback);
         }
     };
@@ -205,7 +206,8 @@ async fn handle_cloud_code_catalog(
     };
     let native_entries = extract_native_catalog_models(&doc);
     state.traffic.record_native_catalog(&native_entries);
-    merge_catalog(&mut doc, &cfg);
+    let slots = merge_catalog(&mut doc, &cfg);
+    state.set_catalog_slots(slots);
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     state.traffic.record(
@@ -323,14 +325,18 @@ async fn handle_cloud_code_generation(
         .to_owned();
 
     let is_web_search = detect_web_search(&parsed);
-    state
-        .traffic
-        .record_native_hit(&requested_model, is_background_model(&requested_model));
+    let slot_model = state.resolve_catalog_slot(&requested_model);
+    if slot_model.is_none() {
+        state
+            .traffic
+            .record_native_hit(&requested_model, is_background_model(&requested_model));
+    }
     let cfg = state.config_snapshot();
-    if cfg.auto_map_native && !has_synced_model_for_native(&cfg, &requested_model) {
+    if slot_model.is_none() && cfg.auto_map_native && !has_synced_model_for_native(&cfg, &requested_model) {
         state.trigger_auto_sync("unknown-native-model");
     }
-    let decision = resolve_route(&cfg, &requested_model, is_web_search);
+    let route_model = slot_model.as_deref().unwrap_or(&requested_model);
+    let decision = resolve_route(&cfg, route_model, is_web_search);
 
     match decision {
         RouteDecision::Account { matched_rule } => {
@@ -357,7 +363,7 @@ async fn handle_cloud_code_generation(
                 state,
                 &cfg,
                 &chain,
-                &requested_model,
+                route_model,
                 path_and_query,
                 gemini_payload,
                 is_stream,
@@ -385,9 +391,19 @@ async fn handle_standard_gemini_generation(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
     };
     let is_web_search = detect_web_search(&parsed);
+    let slot_model = state.resolve_catalog_slot(model_name);
+    if slot_model.is_none() {
+        state
+            .traffic
+            .record_native_hit(model_name, is_background_model(model_name));
+    }
     let cfg = state.config_snapshot();
+    if slot_model.is_none() && cfg.auto_map_native && !has_synced_model_for_native(&cfg, model_name) {
+        state.trigger_auto_sync("unknown-native-model");
+    }
+    let route_model = slot_model.as_deref().unwrap_or(model_name);
 
-    match resolve_route(&cfg, model_name, is_web_search) {
+    match resolve_route(&cfg, route_model, is_web_search) {
         RouteDecision::Account { matched_rule } => {
             stream_account_passthrough(
                 state,
@@ -410,7 +426,7 @@ async fn handle_standard_gemini_generation(
                 state,
                 &cfg,
                 &chain,
-                model_name,
+                route_model,
                 path_and_query,
                 payload,
                 is_stream,

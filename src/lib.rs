@@ -49,6 +49,7 @@ pub struct AppState {
     store: ConfigStore,
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
+    catalog_slots: RwLock<HashMap<String, String>>,
     auto_sync_last: RwLock<Option<Instant>>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
@@ -98,6 +99,7 @@ impl AppState {
             store,
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
+            catalog_slots: RwLock::new(HashMap::new()),
             auto_sync_last: RwLock::new(None),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
@@ -182,6 +184,23 @@ impl AppState {
         if let Ok(mut guard) = self.preferred_cloud_code.write() {
             *guard = origin;
         }
+    }
+
+    /// Cache the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
+    pub fn set_catalog_slots(&self, slots: HashMap<String, String>) {
+        if let Ok(mut guard) = self.catalog_slots.write() {
+            *guard = slots;
+        }
+    }
+
+    /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
+    #[must_use]
+    pub fn resolve_catalog_slot(&self, requested: &str) -> Option<String> {
+        let key = requested
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        self.catalog_slots.read().ok()?.get(&key).cloned()
     }
 
     /// Clear the auto-sync cooldown so the next catalog request refreshes remote models immediately.

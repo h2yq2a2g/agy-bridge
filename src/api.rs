@@ -20,7 +20,9 @@ use crate::config::{
     AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
 };
 use crate::proxy::is_loopback_host;
-use crate::routing::{RouteDecision, resolve_route};
+use crate::routing::{
+    RouteDecision, classify_native_match, has_enabled_exact_rule, has_exact_remote_model, resolve_route,
+};
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -229,7 +231,11 @@ pub async fn fetch_remote_models(
     }
 }
 
-fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered: &[DiscoveredModel]) -> (usize, usize) {
+fn merge_discovered_models(
+    next: &mut BridgeConfig,
+    remote_id: &str,
+    discovered: &[DiscoveredModel],
+) -> (usize, usize, usize) {
     let mut existing_indices: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, m) in next.models.iter().enumerate() {
         if m.remote_id == remote_id {
@@ -245,6 +251,7 @@ fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered:
     let mut seen_in_batch = HashSet::new();
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut disabled = 0usize;
     for item in discovered {
         let clean_id = item.id.trim().trim_start_matches("models/");
         let norm = clean_id.to_ascii_lowercase();
@@ -291,7 +298,7 @@ fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered:
             upstream_model: clean_id.to_owned(),
             display_name: item.display_name.clone(),
             enabled: true,
-            show_in_picker: true,
+            show_in_picker: !crate::routing::is_non_text_model(&norm),
             effort_group: None,
             native_roles: Vec::new(),
             fallback_models: Vec::new(),
@@ -302,7 +309,25 @@ fn merge_discovered_models(next: &mut BridgeConfig, remote_id: &str, discovered:
         });
         added += 1;
     }
-    (added, updated)
+
+    // Only auto-disable stale models when the remote returned a valid non-empty list.
+    if !seen_in_batch.is_empty() {
+        for m in &mut next.models {
+            if m.remote_id == remote_id && m.enabled {
+                let norm = m
+                    .upstream_model
+                    .trim()
+                    .trim_start_matches("models/")
+                    .to_ascii_lowercase();
+                if !seen_in_batch.contains(&norm) {
+                    m.enabled = false;
+                    disabled += 1;
+                }
+            }
+        }
+    }
+
+    (added, updated, disabled)
 }
 
 /// Fetch and merge models from all enabled remotes using a custom request timeout,
@@ -311,7 +336,7 @@ pub async fn sync_all_enabled_remotes_with_timeout(
     state: &AppState,
     reason: &str,
     timeout: Duration,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let remotes: Vec<RemoteConfig> = state
         .config_snapshot()
         .remotes
@@ -319,7 +344,7 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         .filter(|r| r.enabled && !r.base_url.trim().is_empty())
         .collect();
     if remotes.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
 
     let mut batches = Vec::with_capacity(remotes.len());
@@ -332,27 +357,29 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         }
     }
     if batches.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
 
     let mut next = state.config_snapshot();
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut disabled = 0usize;
     for (remote_id, discovered) in &batches {
-        let (a, u) = merge_discovered_models(&mut next, remote_id, discovered);
+        let (a, u, d) = merge_discovered_models(&mut next, remote_id, discovered);
         added += a;
         updated += u;
+        disabled += d;
     }
 
-    if (added > 0 || updated > 0) && state.update_config(next).is_ok() {
-        tracing::info!(reason, added, updated, "auto-synced remote models");
+    if (added > 0 || updated > 0 || disabled > 0) && state.update_config(next).is_ok() {
+        tracing::info!(reason, added, updated, disabled, "auto-synced remote models");
         state.logs.push(
             "bridge",
             "INFO",
-            &format!("auto-sync ({reason}) added {added}, updated {updated} remote model(s)"),
+            &format!("auto-sync ({reason}) added {added}, updated {updated}, disabled {disabled} remote model(s)"),
         );
     }
-    (added, updated)
+    (added, updated, disabled)
 }
 
 /// Fetch and merge models from all enabled remotes without overwriting existing model settings.
@@ -383,7 +410,7 @@ pub async fn sync_remote_models(
     };
 
     let mut next = state.config_snapshot();
-    let (added, updated) = merge_discovered_models(&mut next, &remote_id, &discovered);
+    let (added, updated, disabled) = merge_discovered_models(&mut next, &remote_id, &discovered);
 
     if let Err(err) = state.update_config(next) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
@@ -393,6 +420,7 @@ pub async fn sync_remote_models(
         "config": saved.redacted(),
         "added": added,
         "updated": updated,
+        "disabled": disabled,
         "total": discovered.len()
     }))
     .into_response()
@@ -429,6 +457,9 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
         .into_iter()
         .map(|item| {
             let decision = resolve_route(&cfg, &item.id, false);
+            let has_exact_remote = has_exact_remote_model(&cfg, &item.id);
+            let match_status = classify_native_match(&cfg, &item.id, &decision);
+            let has_exact_rule = has_enabled_exact_rule(&cfg, &item.id);
             let (resolved_target, resolved_model, resolved_model_id, matched_rule) = match decision {
                 RouteDecision::Account { matched_rule } => {
                     ("account", "google_account".to_owned(), None, matched_rule)
@@ -448,6 +479,9 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
                 "category": item.category,
                 "isBackground": is_background_model(&item.id) || item.category == "background",
                 "hits": item.hits,
+                "hasExactRemote": has_exact_remote,
+                "matchStatus": match_status,
+                "hasExactRule": has_exact_rule,
                 "resolvedTarget": resolved_target,
                 "resolvedModel": resolved_model,
                 "resolvedModelId": resolved_model_id,
@@ -727,4 +761,86 @@ fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Respons
 
 fn api_error(status: StatusCode, message: &str) -> Response<Body> {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discovered(id: &str, cw: Option<u32>) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            context_window: cw,
+            max_output_tokens: Some(65_536),
+            supports_images: Some(true),
+            supports_thinking: Some(true),
+        }
+    }
+
+    #[test]
+    fn merge_discovered_disables_stale_models_and_keeps_user_edits() {
+        let mut cfg = BridgeConfig {
+            models: vec![
+                CustomModelConfig {
+                    id: "cpa/kept".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "kept".to_owned(),
+                    display_name: "My Custom Display".to_owned(),
+                    enabled: true,
+                    show_in_picker: false,
+                    effort_group: None,
+                    native_roles: vec![crate::config::NativeRole::Orchestrator],
+                    fallback_models: vec!["cpa/other".to_owned()],
+                    context_window: 100_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/removed".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "removed".to_owned(),
+                    display_name: "Removed Model".to_owned(),
+                    enabled: true,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+            ],
+            ..BridgeConfig::default()
+        };
+
+        let (added, updated, disabled) = merge_discovered_models(
+            &mut cfg,
+            "cpa",
+            &[
+                discovered("kept", Some(500_000)),
+                discovered("fresh", None),
+                discovered("gpt-image-2.6", None),
+            ],
+        );
+        assert_eq!((added, updated, disabled), (2, 1, 1));
+        assert_eq!(cfg.models[0].display_name, "My Custom Display");
+        assert!(!cfg.models[0].show_in_picker);
+        assert_eq!(cfg.models[0].context_window, 500_000);
+        assert_eq!(cfg.models[0].native_roles, vec![crate::config::NativeRole::Orchestrator]);
+        assert!(!cfg.models[1].enabled);
+        assert!(cfg.models[2].enabled);
+        assert!(cfg.models[2].show_in_picker);
+        assert!(cfg.models[3].enabled);
+        assert!(!cfg.models[3].show_in_picker);
+
+        // Empty batch must not wipe models on transient remote errors.
+        let (a2, u2, d2) = merge_discovered_models(&mut cfg, "cpa", &[]);
+        assert_eq!((a2, u2, d2), (0, 0, 0));
+        assert!(cfg.models[0].enabled);
+        assert!(cfg.models[2].enabled);
+        assert!(cfg.models[3].enabled);
+    }
 }

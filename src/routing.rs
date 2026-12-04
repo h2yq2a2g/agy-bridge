@@ -129,6 +129,58 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
     RouteDecision::Account { matched_rule: None }
 }
 
+/// Return `true` if any enabled remote provides an exact 1:1 `upstream_model` matching `native_id`.
+#[must_use]
+pub fn has_exact_remote_model(cfg: &BridgeConfig, native_id: &str) -> bool {
+    match_auto_map_remote(cfg, strip_models_prefix(native_id)).is_some()
+}
+
+/// Return `true` if any enabled exact `ModelPattern` rule targets `native_id`.
+#[must_use]
+pub fn has_enabled_exact_rule(cfg: &BridgeConfig, native_id: &str) -> bool {
+    cfg.rules.iter().any(|r| {
+        r.enabled && r.kind == RuleKind::ModelPattern && rule_specificity(native_id, &r.pattern) == 3
+    })
+}
+
+/// Classify how `decision` matched `native_id`: `"exact"`, `"manual"`, `"fallback"`, or `"account"`.
+#[must_use]
+pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &RouteDecision) -> &'static str {
+    let RouteDecision::Remote { matched_rule, .. } = decision else {
+        return "account";
+    };
+    if let Some(exact_rule) = cfg.rules.iter().find(|r| {
+        r.enabled
+            && r.kind == RuleKind::ModelPattern
+            && r.target == RouteTarget::Remote
+            && rule_specificity(native_id, &r.pattern) == 3
+    }) {
+        if let Some(tid) = exact_rule
+            .target_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && cfg.models.iter().any(|m| {
+                m.enabled
+                    && m.id == tid
+                    && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+            })
+        {
+            return "manual";
+        }
+        return if has_exact_remote_model(cfg, native_id) {
+            "exact"
+        } else {
+            "fallback"
+        };
+    }
+    if matched_rule.is_none() || matched_rule.as_deref() == Some("auto-map") {
+        "exact"
+    } else {
+        "fallback"
+    }
+}
+
 fn match_auto_map_remote<'a>(cfg: &'a BridgeConfig, normalized_native: &str) -> Option<&'a CustomModelConfig> {
     let target = normalized_native.to_ascii_lowercase();
     cfg.models.iter().find(|m| {
@@ -174,23 +226,32 @@ fn apply_rule(
             matched_rule: Some(rule.label.clone()),
         },
         RouteTarget::Remote => {
+            let pick_fallback = || {
+                match_auto_map_remote(cfg, normalized_native)
+                    .or_else(|| match_role_fallback(cfg, normalized_native).map(|(m, _)| m))
+                    .or_else(|| pick_auto_remote_fallback(cfg, normalized_native))
+            };
             let explicit_id = rule
                 .target_model_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let model = if let Some(target_id) = explicit_id {
-                let Some(model) = cfg.models.iter().find(|m| m.enabled && m.id == target_id) else {
+            let (model, used_fallback) = if let Some(target_id) = explicit_id {
+                if let Some(model) = cfg.models.iter().find(|m| {
+                    m.enabled
+                        && m.id == target_id
+                        && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+                }) {
+                    (model, false)
+                } else if let Some(chosen) = pick_fallback() {
+                    (chosen, true)
+                } else {
                     return RouteDecision::Account {
-                        matched_rule: Some(format!("{} (target disabled)", rule.label)),
+                        matched_rule: Some(format!("{} (no remote model)", rule.label)),
                     };
-                };
-                model
-            } else if let Some(chosen) = match_auto_map_remote(cfg, normalized_native)
-                .or_else(|| match_role_fallback(cfg, normalized_native).map(|(m, _)| m))
-                .or_else(|| pick_auto_remote_fallback(cfg, normalized_native))
-            {
-                chosen
+                }
+            } else if let Some(chosen) = pick_fallback() {
+                (chosen, false)
             } else {
                 return RouteDecision::Account {
                     matched_rule: Some(format!("{} (no remote model)", rule.label)),
@@ -202,15 +263,22 @@ fn apply_rule(
                     matched_rule: Some(format!("{} (remote disabled)", rule.label)),
                 };
             }
+            let matched_label = if used_fallback {
+                format!("{} (fallback)", rule.label)
+            } else {
+                rule.label.clone()
+            };
             RouteDecision::Remote {
                 chain,
-                matched_rule: Some(rule.label.clone()),
+                matched_rule: Some(matched_label),
             }
         }
     }
 }
 
-fn is_non_text_model(upstream_lower: &str) -> bool {
+/// Return `true` when `upstream_lower` identifies an image, TTS, audio, video, or embedding model.
+#[must_use]
+pub fn is_non_text_model(upstream_lower: &str) -> bool {
     ["image", "imagen", "tts", "audio", "embedding", "veo"]
         .iter()
         .any(|kw| upstream_lower.contains(kw))
@@ -224,6 +292,54 @@ fn find_text_candidate<'a>(
         .iter()
         .find(|(_, u)| !is_non_text_model(u) && !u.starts_with("tab_") && pred(u))
         .map(|(m, _)| *m)
+}
+
+fn pick_family_candidate<'a>(
+    candidates: &[(&'a CustomModelConfig, String)],
+    native_lower: &str,
+) -> Option<&'a CustomModelConfig> {
+    if native_lower.contains("flash") {
+        return None;
+    }
+    const CLAUDE_FAMILIES: &[(&str, &[&str])] = &[
+        ("opus", &["opus", "claude"]),
+        ("sonnet", &["sonnet", "claude"]),
+        ("haiku", &["haiku", "claude"]),
+        ("claude", &["claude"]),
+    ];
+    for (needle, hints) in CLAUDE_FAMILIES {
+        if native_lower.contains(needle) {
+            for hint in *hints {
+                if let Some(found) = find_text_candidate(candidates, |u| u.contains(hint)) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+    }
+
+    const GEMINI_FAMILIES: &[(&str, &[&str])] = &[
+        ("orchestrator", &["orchestrator", "neon", "argon", "carbon"]),
+        ("carbon", &["carbon"]),
+        ("neon", &["neon"]),
+        ("argon", &["argon"]),
+        ("hydrogen", &["hydrogen"]),
+        ("pro", &[]),
+    ];
+    for (needle, hints) in GEMINI_FAMILIES {
+        if native_lower.contains(needle) {
+            for hint in *hints {
+                if let Some(found) = find_text_candidate(candidates, |u| u.contains(hint) && !u.contains("flash")) {
+                    return Some(found);
+                }
+            }
+            if *needle != "hydrogen" {
+                return find_text_candidate(candidates, |u| u.contains("pro") && !u.contains("flash"));
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn pick_auto_remote_fallback<'a>(
@@ -247,7 +363,8 @@ fn pick_auto_remote_fallback<'a>(
         find_text_candidate(&candidates, |u| u.contains("flash-lite") || u.contains("flash_lite"))
             .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash")))
     } else {
-        find_text_candidate(&candidates, |u| u.contains("flash") && !u.contains("lite"))
+        pick_family_candidate(&candidates, &native_lower)
+            .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash") && !u.contains("lite")))
             .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash")))
     }
     .or_else(|| find_text_candidate(&candidates, |_| true))
@@ -789,5 +906,151 @@ mod tests {
             }
             RouteDecision::Account { .. } => panic!("expected flash-lite auto fallback for unknown tab_*"),
         }
+    }
+
+    #[test]
+    fn family_aware_fallback_keeps_claude_and_pro_out_of_flash() {
+        let mut cfg = test_cfg();
+        cfg.models.insert(
+            0,
+            CustomModelConfig {
+                id: "cpa/gemini-2.5-flash".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-2.5-flash".to_owned(),
+                display_name: "Gemini 2.5 Flash".to_owned(),
+                enabled: true,
+                show_in_picker: false,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+        );
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-pro-orchestrator-neon".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-pro-orchestrator-neon".to_owned(),
+            display_name: "Orchestrator (Neon)".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules[0].enabled = false;
+        cfg.rules[2].enabled = true;
+        cfg.rules[2].target = RouteTarget::Remote;
+        cfg.rules[2].target_model_id = None;
+
+        match resolve_route(&cfg, "claude-opus-6-high", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/opus-high");
+                assert_eq!(matched_rule.as_deref(), Some("Catch All"));
+            }
+            RouteDecision::Account { .. } => panic!("expected family-aware opus fallback"),
+        }
+
+        match resolve_route(&cfg, "gemini-pro-orchestrator", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-pro-orchestrator-neon");
+                assert_eq!(matched_rule.as_deref(), Some("Catch All"));
+            }
+            RouteDecision::Account { .. } => panic!("expected family-aware orchestrator fallback"),
+        }
+    }
+
+    #[test]
+    fn classifies_exact_manual_fallback_and_account_matches() {
+        let mut cfg = test_cfg();
+        cfg.rules[0].enabled = true;
+        cfg.rules[0].target = RouteTarget::Remote;
+        cfg.rules[0].target_model_id = None;
+        cfg.rules[2].enabled = true;
+        cfg.rules[2].target = RouteTarget::Remote;
+        cfg.rules[2].target_model_id = None;
+        cfg.rules.push(InterceptRule {
+            id: "manual-orch".to_owned(),
+            label: "Manual Orch".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-pro-orchestrator".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/opus-high".to_owned()),
+        });
+        cfg.rules.push(InterceptRule {
+            id: "acc-carbon".to_owned(),
+            label: "Acc Carbon".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-4-carbon-high".to_owned(),
+            target: RouteTarget::Account,
+            target_model_id: None,
+        });
+
+        assert!(has_exact_remote_model(&cfg, "claude-opus-5-5-high"));
+        assert!(!has_exact_remote_model(&cfg, "gemini-pro-orchestrator"));
+        assert!(has_enabled_exact_rule(&cfg, "gemini-pro-orchestrator"));
+        assert!(has_enabled_exact_rule(&cfg, "gemini-4-carbon-high"));
+        assert!(!has_enabled_exact_rule(&cfg, "claude-opus-5-5-high"));
+
+        let d_exact = resolve_route(&cfg, "claude-opus-5-5-high", false);
+        assert_eq!(classify_native_match(&cfg, "claude-opus-5-5-high", &d_exact), "exact");
+
+        let d_manual = resolve_route(&cfg, "gemini-pro-orchestrator", false);
+        assert_eq!(classify_native_match(&cfg, "gemini-pro-orchestrator", &d_manual), "manual");
+
+        let d_fallback = resolve_route(&cfg, "gemini-3.5-flash-lite", false);
+        assert_eq!(classify_native_match(&cfg, "gemini-3.5-flash-lite", &d_fallback), "fallback");
+
+        let d_account = resolve_route(&cfg, "gemini-4-carbon-high", false);
+        assert_eq!(classify_native_match(&cfg, "gemini-4-carbon-high", &d_account), "account");
+    }
+
+    #[test]
+    fn disabled_exact_rule_target_falls_back_to_remote_instead_of_account() {
+        let mut cfg = test_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/stale-orch".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "stale-orch".to_owned(),
+            display_name: "Stale Orch".to_owned(),
+            enabled: false,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules.push(InterceptRule {
+            id: "exact-stale".to_owned(),
+            label: "Exact Stale".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-pro-orchestrator".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/stale-orch".to_owned()),
+        });
+
+        let decision = resolve_route(&cfg, "gemini-pro-orchestrator", false);
+        match &decision {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/hydrogen-low");
+                assert_eq!(matched_rule.as_deref(), Some("Exact Stale (fallback)"));
+            }
+            RouteDecision::Account { .. } => {
+                panic!("disabled exact rule target must fall back to remote instead of leaking to Account");
+            }
+        }
+        assert_eq!(classify_native_match(&cfg, "gemini-pro-orchestrator", &decision), "fallback");
     }
 }

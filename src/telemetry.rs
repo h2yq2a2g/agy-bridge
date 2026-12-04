@@ -208,7 +208,12 @@ impl TrafficLog {
     /// Record a live generation request for a native model (captures hidden background models too).
     pub fn record_native_hit(&self, model_id: &str, is_background: bool) {
         let clean = model_id.trim().trim_start_matches("models/");
-        if clean.is_empty() || clean.starts_with("custom-") || clean == "unknown" || is_disabled_model_id(clean) {
+        if clean.is_empty()
+            || clean.starts_with("custom-")
+            || clean.to_ascii_lowercase().starts_with("model_placeholder_")
+            || clean == "unknown"
+            || is_disabled_model_id(clean)
+        {
             return;
         }
         let now_ms = current_time_ms();

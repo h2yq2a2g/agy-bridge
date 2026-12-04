@@ -61,6 +61,13 @@
       </div>
     </div>
 
+    <div id="proxy-bypass-banner" class="notice notice-danger hidden" role="alert">
+      <div class="notice-row">
+        <span id="proxy-bypass-text" data-i18n="banner.proxyBypass">Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-relaunch-bypass" data-i18n="action.relaunch">Relaunch Antigravity</button>
+      </div>
+    </div>
+
     <!-- TAB 1: ROUTING -->
     <section class="panel" id="tab-routing">
       <div id="master-account-banner" class="notice notice-warn hidden" role="status">
@@ -138,22 +145,32 @@
             <button type="button" class="seg-btn native-cat-btn is-remote" data-cat="chat" data-i18n="cat.chat">Chat</button>
             <button type="button" class="seg-btn native-cat-btn" data-cat="agent" data-i18n="cat.agent">Orchestrator &amp; Worker</button>
             <button type="button" class="seg-btn native-cat-btn" data-cat="background" data-i18n="cat.bg">Background</button>
+            <button type="button" class="seg-btn native-cat-btn hidden" id="cat-btn-mismatch" data-cat="mismatch" data-i18n="cat.mismatch">Missing on Server</button>
             <button type="button" class="seg-btn native-cat-btn" data-cat="all" data-i18n="cat.all">All</button>
           </div>
           <input type="search" id="native-filter" data-i18n-placeholder="ph.searchModels" placeholder="Search models..." style="width:180px" />
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-native" data-i18n="action.refresh">Refresh</button>
         </div>
       </div>
 
       <div id="routing-quickbar" class="toolbar-strip">
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-routing" data-i18n="routing.resetPreset">Default Preset</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-auto-all-remote" data-i18n="routing.autoAllRemote">100% Remote (Auto)</button>
+          <span class="badge badge-neutral hidden" id="routing-coverage-badge"></span>
         </div>
-        <div class="inline-actions">
-          <span class="toolbar-label" data-i18n="routing.batch">Set visible:</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-batch-remote" data-i18n="routing.allRemote">All Remote</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-batch-account" data-i18n="routing.allAccount">All Account</button>
+      </div>
+
+      <div id="mismatch-card" class="card mismatch-card hidden">
+        <div class="mismatch-head">
+          <div>
+            <strong id="mismatch-title"></strong>
+            <p class="muted" data-i18n="mismatch.desc">Antigravity calls or lists these models, but your remote server lacks an exact match. Choose a replacement below.</p>
+          </div>
+          <label class="check-inline hidden" id="mismatch-bg-wrap">
+            <input type="checkbox" id="chk-mismatch-bg" />
+            <span id="mismatch-bg-label"></span>
+          </label>
         </div>
+        <div id="mismatch-list" class="mismatch-list"></div>
       </div>
 
       <div class="card table-wrap">
@@ -191,59 +208,26 @@
         </div>
       </div>
 
-      <!-- Progressive Disclosure: Advanced Options & Custom Rules -->
+      <!-- Progressive Disclosure: Custom Rules -->
       <details class="disclosure spacer-top" id="advanced-routing-details">
         <summary class="disclosure-summary">
           <div class="disclosure-title">
-            <span data-i18n="adv.title">Advanced Routing &amp; Menu Options</span>
+            <span data-i18n="adv.title">Custom Rules &amp; Overrides</span>
             <span class="badge badge-neutral mono" id="adv-summary-badge"></span>
           </div>
           <span class="disclosure-chevron" aria-hidden="true"></span>
         </summary>
 
         <div class="disclosure-body">
-          <div class="toggle-strip">
-            <label class="check-inline">
-              <input type="checkbox" id="chk-auto-map" />
-              <span data-i18n="opt.autoMap">Auto-match models with the same name to Remote</span>
-            </label>
-            <label class="check-inline">
-              <input type="checkbox" id="chk-hide-bg" />
-              <span data-i18n="opt.hideBg">Hide background utility models from picker</span>
-            </label>
-            <label class="check-inline">
-              <input type="checkbox" id="chk-hide-dups" />
-              <span data-i18n="opt.hideDups">Hide duplicate Remote items when auto-matched</span>
-            </label>
-          </div>
-
-          <div id="routing-quick-rules" class="toolbar-strip">
-            <div class="inline-actions">
-              <div class="quick-rule">
-                <span data-i18n="routing.webSearch">Web Search</span>
-                <div class="segmented" role="group" aria-label="Web Search route">
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-auto" data-i18n="mode.auto">Auto</button>
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-acc" data-i18n="mode.account">Account</button>
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-search-rem" data-i18n="mode.remote">Remote</button>
-                </div>
-              </div>
-              <div class="quick-rule">
-                <span data-i18n="routing.bgFlash">Background Fallback</span>
-                <div class="segmented" role="group" aria-label="Background Fallback route">
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-auto" data-i18n="mode.auto">Auto</button>
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-acc" data-i18n="mode.account">Account</button>
-                  <button type="button" class="seg-btn seg-btn-xs" id="qr-bg-rem" data-i18n="mode.remote">Remote</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div class="section-head">
             <div>
               <h2 data-i18n="rules.title">Pattern &amp; Web Search Rules</h2>
               <p class="muted" data-i18n="rules.desc">Route groups of models (like <code>*flash*</code>) or Web Search requests with one rule.</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-add-rule" data-i18n="rules.add">Add Rule</button>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-routing" data-i18n="routing.resetPreset">Default Preset</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-add-rule" data-i18n="rules.add">Add Rule</button>
+            </div>
           </div>
 
           <div class="card table-wrap">
@@ -345,17 +329,6 @@
           <h2 data-i18n="ext.title">Synced Models</h2>
           <p class="muted" data-i18n="ext.desc">Enable models to use them in Routing, show them in Antigravity's menu, or assign them as Orchestrator / Worker.</p>
         </div>
-        <div class="inline-actions">
-          <input type="search" id="models-filter" data-i18n-placeholder="ph.searchModels" placeholder="Search models..." style="width:180px" />
-          <label class="check-inline">
-            <input type="checkbox" id="chk-group-thinking" />
-            <span data-i18n="ext.groupThinking">Group thinking levels</span>
-          </label>
-          <label class="check-inline">
-            <input type="checkbox" id="chk-ext-advanced" />
-            <span data-i18n="ext.advanced">Advanced columns</span>
-          </label>
-        </div>
       </div>
 
       <div id="ext-quick-bar" class="toolbar-strip">
@@ -365,11 +338,10 @@
             <button type="button" class="seg-btn ext-state-btn" data-state="enabled" data-i18n="ext.filterEnabled">Enabled</button>
           </div>
           <select id="ext-provider-filter" class="qr-model hidden" aria-label="Filter by provider"></select>
+          <input type="search" id="models-filter" data-i18n-placeholder="ph.searchModels" placeholder="Search models..." style="width:180px" />
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all" data-i18n="ext.enableAll">Enable Visible</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-disable-all" data-i18n="ext.disableAll">Disable Visible</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-add-model" data-i18n="ext.addManual">Add Model</button>
         </div>
       </div>
 
@@ -404,9 +376,9 @@
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th data-i18n="col.model">Model</th>
-              <th class="col-adv hidden" style="width:110px" data-i18n="col.inMenu">In Menu</th>
-              <th class="col-adv hidden" style="width:220px" data-i18n="col.fallback">Backup Model</th>
-              <th class="col-adv hidden" style="width:48px"></th>
+              <th style="width:110px" data-i18n="col.inMenu">In Menu</th>
+              <th style="width:220px" data-i18n="col.fallback">Backup Model</th>
+              <th style="width:48px"></th>
             </tr>
           </thead>
           <tbody id="models-tbody"></tbody>
@@ -423,7 +395,6 @@
         </div>
         <div class="inline-actions">
           <button type="button" class="btn btn-primary" id="btn-toggle-logs" aria-expanded="false" aria-controls="detailed-logs-panel" data-i18n="logs.open">View Detailed Logs</button>
-          <button type="button" class="btn btn-secondary" id="btn-refresh-traffic" data-i18n="action.refresh">Refresh</button>
           <button type="button" class="btn btn-ghost" id="btn-clear-traffic" data-i18n="action.clear">Clear</button>
         </div>
       </div>
@@ -469,61 +440,91 @@
     <section class="panel hidden" id="tab-settings">
       <div class="section-head">
         <div>
-          <h1 data-i18n="set.agyTitle">Antigravity App</h1>
-          <p class="muted" data-i18n="set.agyDesc">Launch Antigravity connected to this bridge without modifying its app files.</p>
+          <h1 data-i18n="set.statusTitle">Status &amp; Updates</h1>
+          <p class="muted" data-i18n="set.statusDesc">App connection health and bridge updates.</p>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary" id="btn-export-config" data-i18n="set.export">Export Config</button>
-          <button type="button" class="btn btn-primary" id="btn-launch-2" data-i18n="action.launch">Launch Antigravity</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-check-update" data-i18n="update.check">Check for Updates</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" id="btn-install-update" data-i18n="update.install">Update &amp; Restart</button>
         </div>
       </div>
 
       <div class="card kv-card" id="agy-status-card">
-        <div class="kv-row"><span data-i18n="set.status">Status</span><span class="mono" id="st-found">—</span></div>
-        <div class="kv-row"><span data-i18n="set.version">Version</span><span class="mono" id="st-version">—</span></div>
-        <div class="kv-row"><span data-i18n="set.exe">App Path</span><span class="mono" id="st-exe">—</span></div>
-        <div class="kv-row"><span data-i18n="set.route">Account Route</span><span class="mono" id="st-route">—</span></div>
-        <div class="kv-row"><span data-i18n="set.bridgeUrl">Bridge Address</span><span class="mono" id="st-proxy">—</span></div>
+        <div class="kv-row"><span>Antigravity</span><span class="mono" id="st-agy-summary">—</span></div>
+        <div class="kv-row"><span data-i18n="set.proxyConn">Bridge Connection</span><span class="mono" id="st-proxy-conn">—</span></div>
+        <div class="kv-row"><span>agy-bridge</span><span class="mono" id="upd-summary">—</span></div>
+        <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
       </div>
 
       <div class="section-head spacer-top">
         <div>
-          <h2 data-i18n="update.title">Software Updates</h2>
-          <p class="muted" data-i18n="update.desc">Checks GitHub Releases and installs updates automatically while keeping your settings.</p>
-        </div>
-        <div class="inline-actions">
-          <button type="button" class="btn btn-secondary" id="btn-check-update" data-i18n="update.check">Check for Updates</button>
-          <button type="button" class="btn btn-primary hidden" id="btn-install-update" data-i18n="update.install">Update &amp; Restart</button>
+          <h2 data-i18n="set.menuTitle">Antigravity Menu &amp; Auto-Match</h2>
+          <p class="muted" data-i18n="set.menuDesc">Applies immediately to routing. Reload Antigravity if you change menu options.</p>
         </div>
       </div>
 
-      <div class="card kv-card" id="update-card">
-        <div class="kv-row"><span data-i18n="update.current">Current Version</span><span class="mono" id="upd-current">—</span></div>
-        <div class="kv-row"><span data-i18n="update.latest">Latest Release</span><span class="mono" id="upd-latest">—</span></div>
-        <div class="kv-row"><span data-i18n="set.status">Status</span><span class="mono" id="upd-state">—</span></div>
-        <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
+      <div class="card setting-toggle-list">
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-auto-map" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.autoMap">Auto-match models with the same name to Remote</strong>
+            <span class="muted" data-i18n="opt.autoMapSub">Automatically route native Antigravity models when your remote server provides the exact same ID.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-group-thinking" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="ext.groupThinking">Group thinking levels</strong>
+            <span class="muted" data-i18n="opt.groupThinkingSub">Collapse Low / Medium / High variants into one submenu entry in Antigravity's model picker.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-hide-dups" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.hideDups">Hide duplicate Remote items when auto-matched</strong>
+            <span class="muted" data-i18n="opt.hideDupsSub">Keep only the native item in Antigravity's picker when a remote model has the same ID.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-hide-bg" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.hideBg">Hide background utility models from picker</strong>
+            <span class="muted" data-i18n="opt.hideBgSub">Exclude tab autocomplete, sonar, tiered, and flash-lite helper models from the main chat dropdown.</span>
+          </div>
+        </label>
       </div>
 
-      <form id="settings-form" class="card form-card spacer-top">
-        <h3 data-i18n="set.bridgeTitle">Bridge Settings</h3>
-        <div class="form-grid">
-          <label class="field">
-            <span data-i18n="set.port">Local Port (restart required)</span>
-            <input type="number" id="cfg-port" min="1024" max="65535" class="mono" />
-          </label>
-          <label class="field">
-            <span data-i18n="set.timeout">Request Timeout (seconds)</span>
-            <input type="number" id="cfg-timeout" min="15" max="600" class="mono" />
-          </label>
-          <label class="field">
-            <span data-i18n="set.agyFolder">Custom Antigravity Folder (optional)</span>
-            <input type="text" id="cfg-agy-path" class="mono" placeholder="C:\Users\...\Programs\Antigravity" />
-          </label>
+      <details class="disclosure spacer-top" id="advanced-settings-details">
+        <summary class="disclosure-summary">
+          <div class="disclosure-title">
+            <span data-i18n="set.advTitle">Advanced &amp; Bridge Settings</span>
+          </div>
+          <span class="disclosure-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="disclosure-body">
+          <div class="kv-row adv-kv-row"><span data-i18n="set.exe">App Path</span><span class="mono" id="st-exe">—</span></div>
+          <form id="settings-form" class="adv-settings-form">
+            <div class="form-grid">
+              <label class="field">
+                <span data-i18n="set.port">Local Port (restart required)</span>
+                <input type="number" id="cfg-port" min="1024" max="65535" class="mono" />
+              </label>
+              <label class="field">
+                <span data-i18n="set.timeout">Request Timeout (seconds)</span>
+                <input type="number" id="cfg-timeout" min="15" max="600" class="mono" />
+              </label>
+              <label class="field">
+                <span data-i18n="set.agyFolder">Custom Antigravity Folder (optional)</span>
+                <input type="text" id="cfg-agy-path" class="mono" placeholder="C:\Users\...\Programs\Antigravity" />
+              </label>
+            </div>
+            <div class="form-actions form-actions-split">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-export-config" data-i18n="set.export">Export Config</button>
+              <button type="submit" class="btn btn-primary btn-sm" data-i18n="set.save">Save Settings</button>
+            </div>
+          </form>
         </div>
-        <div class="form-actions">
-          <button type="submit" class="btn btn-primary" data-i18n="set.save">Save Settings</button>
-        </div>
-      </form>
+      </details>
     </section>
   </main>
 

@@ -8,6 +8,7 @@
       'mode.remote': 'Remote',
       'mode.account': 'Account',
       'action.launch': 'Launch Antigravity',
+      'action.relaunch': 'Relaunch Antigravity',
       'action.switchRemote': 'Switch to Remote',
       'action.refresh': 'Refresh',
       'action.clear': 'Clear',
@@ -24,6 +25,7 @@
       'tab.settings': 'Settings',
       'banner.auth': 'Session expired. Open the panel from the system tray icon to sign in again.',
       'banner.masterAccount': 'Master mode is set to Account — all per-model Remote rules below are paused.',
+      'banner.proxyBypass': 'Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).',
       'setup.title': 'Quick Setup',
       'setup.desc': 'Complete these 3 steps once to route Antigravity through your external models.',
       'setup.s1.title': 'Connect a provider',
@@ -45,9 +47,22 @@
       'routing.override': 'Override',
       'routing.resetAuto': 'Reset to auto',
       'routing.resetPreset': 'Default Preset',
+      'routing.autoAllRemote': '100% Remote (Auto)',
       'routing.batch': 'Visible:',
       'routing.allRemote': 'All Remote',
       'routing.allAccount': 'All Account',
+      'cov.allRemote': '100% Remote',
+      'cov.mixed': 'Mixed routing',
+      'cov.account': 'Account only',
+      'mismatch.desc': 'Antigravity calls or lists these models, but your remote server lacks an exact match. Choose a replacement below.',
+      'mismatch.showBg': 'Show unused background ({n})',
+      'mismatch.fallbackState': 'Not on server · fallback →',
+      'mismatch.accountState': 'Not on server · using Account quota',
+      'mismatch.titleOne': '1 model not found on remote server',
+      'mismatch.titleMany': '{n} models not found on remote server',
+      'chip.exact': 'Exact 1:1',
+      'chip.fallback': 'Fallback (missing on server)',
+      'chip.missingAccount': 'Not on server',
       'roles.cardTitle': 'Extra Models in Agent Pickers',
       'roles.cardDesc': 'Models routed above auto-appear in Antigravity. Add extra synced models here if needed.',
       'roles.none': 'Auto from routing rules above',
@@ -55,6 +70,7 @@
       'cat.chat': 'Chat',
       'cat.agent': 'Orchestrator & Worker',
       'cat.bg': 'Background',
+      'cat.mismatch': 'Missing on Server',
       'cat.all': 'All',
       'ph.searchModels': 'Search models...',
       'col.model': 'Model',
@@ -72,10 +88,15 @@
       'col.sentTo': 'Sent To',
       'col.status': 'Status',
       'col.speed': 'Speed',
-      'adv.title': 'Advanced Routing & Menu Options',
+      'adv.title': 'Custom Rules & Overrides',
       'opt.autoMap': 'Auto-match models with the same name to Remote',
+      'opt.autoMapSub': 'Route native Antigravity models automatically when your remote server has the exact same ID.',
+      'opt.groupThinkingSub': 'Collapse Low / Medium / High variants into one submenu entry in Antigravity.',
       'opt.hideBg': 'Hide background utility models from picker',
+      'opt.hideBgSub': 'Exclude tab autocomplete, sonar, tiered, and flash-lite helpers from the main chat menu.',
       'opt.hideDups': 'Hide duplicate Remote items when auto-matched',
+      'opt.hideDupsSub': 'Keep only the native item in Antigravity when a remote model shares the same ID.',
+      'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
       'rules.add': 'Add Rule',
@@ -128,6 +149,11 @@
       'logs.title': 'Runtime Console Logs',
       'logs.clear': 'Clear Logs',
       'logs.empty': 'No console logs captured yet. Launch Antigravity or send a request to inspect live output.',
+      'set.statusTitle': 'Status & Updates',
+      'set.statusDesc': 'App connection health and bridge software updates.',
+      'set.menuTitle': 'Antigravity Menu & Auto-Match',
+      'set.menuDesc': 'Routing applies immediately. Reload Antigravity if you change menu options.',
+      'set.advTitle': 'Advanced & Bridge Settings',
       'set.agyTitle': 'Antigravity App',
       'set.agyDesc': 'Launch Antigravity connected to this bridge without modifying its app files.',
       'set.export': 'Export Config',
@@ -135,6 +161,9 @@
       'set.version': 'Version',
       'set.exe': 'App Path',
       'set.route': 'Account Route',
+      'set.proxyConn': 'Bridge Connection',
+      'set.connOk': 'Connected via bridge',
+      'set.connBypass': 'Bypassing bridge (relaunch needed)',
       'set.bridgeUrl': 'Bridge Address',
       'set.detected': 'Detected',
       'set.notFound': 'Not found',
@@ -166,9 +195,12 @@
       'select.autoMount': 'Auto (1:1)',
       'toast.saved': 'Saved',
       'toast.syncFirst': 'Sync remote models first in Providers & Models',
+      'toast.noEnabledRemote': 'Add or enable a provider in Providers & Models first',
       'toast.batchRemote': 'Visible models routed to Remote',
       'toast.batchAccount': 'Visible models set to Account',
       'toast.presetRestored': 'Restored default routing preset',
+      'toast.allRemoteClean': '100% Remote routing enabled',
+      'toast.allRemoteMismatches': '100% Remote active ({n} mismatched model(s) ready to pick below)',
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
@@ -176,6 +208,7 @@
       'mode.remote': 'Remote',
       'mode.account': 'Tài khoản',
       'action.launch': 'Mở Antigravity',
+      'action.relaunch': 'Mở lại qua Bridge',
       'action.switchRemote': 'Bật lại Remote',
       'action.refresh': 'Làm mới',
       'action.clear': 'Xóa',
@@ -192,6 +225,7 @@
       'tab.settings': 'Cài đặt',
       'banner.auth': 'Phiên đăng nhập đã hết hạn. Hãy mở lại từ biểu tượng khay hệ thống.',
       'banner.masterAccount': 'Chế độ tổng đang ở Tài khoản — toàn bộ quy tắc Remote bên dưới đang tạm bỏ qua.',
+      'banner.proxyBypass': 'Antigravity đang gọi thẳng Google và bỏ qua agy-bridge (thường xảy ra sau khi app tự cập nhật).',
       'setup.title': 'Thiết lập nhanh',
       'setup.desc': 'Làm 3 bước này 1 lần để Antigravity dùng model từ nguồn ngoài.',
       'setup.s1.title': 'Kết nối nguồn API',
@@ -213,9 +247,22 @@
       'routing.override': 'Ghi đè',
       'routing.resetAuto': 'Về tự động',
       'routing.resetPreset': 'Preset mặc định',
+      'routing.autoAllRemote': '100% Remote (Tự động)',
       'routing.batch': 'Đang hiện:',
       'routing.allRemote': 'Remote hết',
       'routing.allAccount': 'Tài khoản hết',
+      'cov.allRemote': '100% Remote',
+      'cov.mixed': 'Hỗn hợp',
+      'cov.account': 'Chỉ dùng Tài khoản',
+      'mismatch.desc': 'Antigravity đòi các model này nhưng server Remote chưa có đúng tên. Chọn model thay thế bên dưới.',
+      'mismatch.showBg': 'Hiện model nền chưa gọi ({n})',
+      'mismatch.fallbackState': 'Server chưa có · đang fallback →',
+      'mismatch.accountState': 'Server chưa có · đang dùng quota Tài khoản',
+      'mismatch.titleOne': '1 model lệch tên / server chưa có',
+      'mismatch.titleMany': '{n} model lệch tên / server chưa có',
+      'chip.exact': 'Khớp 1:1',
+      'chip.fallback': 'Lệch tên · Fallback',
+      'chip.missingAccount': 'Server chưa có',
       'roles.cardTitle': 'Model thêm vào menu Agent',
       'roles.cardDesc': 'Model điều hướng ở trên tự hiện trong Antigravity; thêm model ngoài ở đây nếu cần.',
       'roles.none': 'Tự động theo điều hướng ở trên',
@@ -223,6 +270,7 @@
       'cat.chat': 'Chat',
       'cat.agent': 'Orchestrator & Worker',
       'cat.bg': 'Chạy nền',
+      'cat.mismatch': 'Lệch tên',
       'cat.all': 'Tất cả',
       'ph.searchModels': 'Tìm model...',
       'col.model': 'Model',
@@ -240,10 +288,15 @@
       'col.sentTo': 'Chuyển tới',
       'col.status': 'Mã',
       'col.speed': 'Tốc độ',
-      'adv.title': 'Tùy chọn nâng cao & Quy tắc',
+      'adv.title': 'Quy tắc tùy chỉnh',
       'opt.autoMap': 'Tự động khớp model trùng tên sang Remote',
+      'opt.autoMapSub': 'Tự động điều hướng sang Remote khi server ngoài có đúng mã model mà Antigravity gọi.',
+      'opt.groupThinkingSub': 'Gom các bản Low / Medium / High thành một mục chọn mức thinking trong menu Antigravity.',
       'opt.hideBg': 'Ẩn model chạy nền khỏi menu chọn',
+      'opt.hideBgSub': 'Ẩn tab autocomplete, sonar, tiered và flash-lite khỏi menu chat chính.',
       'opt.hideDups': 'Ẩn mục Remote bị trùng khi đã tự khớp',
+      'opt.hideDupsSub': 'Chỉ giữ lại mục gốc của Antigravity nếu đã có model Remote trùng tên.',
+      'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
       'rules.add': 'Thêm quy tắc',
@@ -296,6 +349,11 @@
       'logs.title': 'Log console trực tiếp',
       'logs.clear': 'Xóa log',
       'logs.empty': 'Chưa có log nào. Mở Antigravity hoặc gửi yêu cầu để xem log chi tiết.',
+      'set.statusTitle': 'Trạng thái & Cập nhật',
+      'set.statusDesc': 'Tình trạng kết nối Antigravity và bản cập nhật agy-bridge.',
+      'set.menuTitle': 'Menu Antigravity & Tự động khớp',
+      'set.menuDesc': 'Điều hướng có hiệu lực ngay; cần Reload Antigravity nếu đổi tùy chọn hiển thị menu.',
+      'set.advTitle': 'Cài đặt nâng cao',
       'set.agyTitle': 'Ứng dụng Antigravity',
       'set.agyDesc': 'Mở Antigravity kết nối sẵn qua cầu nối mà không chỉnh sửa file cài đặt.',
       'set.export': 'Xuất cấu hình',
@@ -303,6 +361,9 @@
       'set.version': 'Phiên bản',
       'set.exe': 'Đường dẫn app',
       'set.route': 'Tuyến tài khoản',
+      'set.proxyConn': 'Kết nối Bridge',
+      'set.connOk': 'Đang đi qua Bridge',
+      'set.connBypass': 'Đang đi thẳng Google (cần mở lại)',
       'set.bridgeUrl': 'Địa chỉ cầu nối',
       'set.detected': 'Đã tìm thấy',
       'set.notFound': 'Chưa tìm thấy',
@@ -334,9 +395,12 @@
       'select.autoMount': 'Tự động (1:1)',
       'toast.saved': 'Đã lưu',
       'toast.syncFirst': 'Hãy đồng bộ model trước trong tab Nguồn & Model',
+      'toast.noEnabledRemote': 'Hãy thêm hoặc bật một nguồn Remote trong tab Nguồn & Model trước',
       'toast.batchRemote': 'Đã chuyển các model đang hiện sang Remote',
       'toast.batchAccount': 'Đã chuyển các model đang hiện về Tài khoản',
       'toast.presetRestored': 'Đã khôi phục preset mặc định',
+      'toast.allRemoteClean': 'Đã bật điều hướng 100% Remote',
+      'toast.allRemoteMismatches': 'Đã bật 100% Remote (còn {n} model lệch tên cần chọn thay thế bên dưới)',
     },
   };
 
@@ -349,9 +413,10 @@
   let logSourceFilter = 'all';
   let latestLogEntries = [];
   let latestUpdateStatus = null;
-  let showExtAdvanced = false;
   let extStateFilter = 'all';
   let extProviderFilter = 'all';
+  let showUnusedBgMismatches = false;
+  let antigravityPollTick = 0;
   let setupDismissed = localStorage.getItem('agy_bridge_setup_dismissed') === '1';
   const expandedRemoteEdits = new Set();
   const remoteStatusMap = {};
@@ -413,7 +478,14 @@
 
   function isBgModel(id) {
     const s = String(id || '').toLowerCase();
-    return s.includes('flash-lite') || s.startsWith('tab_') || s.endsWith('-sonar') || s.includes('embedding') || s === 'gemini-2.5-flash' || s === 'gemini-2.5-flash-thinking' || s === 'gemini-3-flash';
+    return s.includes('flash-lite')
+      || s.includes('-tiered')
+      || s.startsWith('tab_')
+      || s.endsWith('-sonar')
+      || s.includes('embedding')
+      || s === 'gemini-2.5-flash'
+      || s === 'gemini-2.5-flash-thinking'
+      || s === 'gemini-3-flash';
   }
 
   function isAgentNative(m) {
@@ -438,6 +510,10 @@
       if (el.classList.contains('nm-ovr')) {
         return { selector: `#native-models-tbody tr[data-native-id="${CSS.escape(nativeRow.dataset.nativeId)}"] .nm-ovr[data-src="${CSS.escape(el.dataset.src)}"]` };
       }
+    }
+    const mmRow = el.closest('.mismatch-row[data-native-id]');
+    if (mmRow && el.classList.contains('mm-pick')) {
+      return { selector: `#mismatch-list .mismatch-row[data-native-id="${CSS.escape(mmRow.dataset.nativeId)}"] .mm-pick` };
     }
     return null;
   }
@@ -481,7 +557,8 @@
   function renderAll() {
     renderHeader();
     renderSetupGuide();
-    renderRoutingQuickbar();
+    renderCoverageBadge();
+    renderMismatchCard();
     renderRules();
     renderRemotes();
     renderExternalModels();
@@ -500,7 +577,7 @@
       await refreshNativeModels(true);
     }
     restoreFocusState(focusSnap, scrollY);
-    showToast(notice);
+    if (notice) showToast(notice);
   }
 
   function renderHeader() {
@@ -538,8 +615,58 @@
     $('btn-step-launch').classList.toggle('hidden', hasNative);
   }
 
-  function modelOptionsHtml(selectedId, emptyLabel = t('select.model')) {
+  function modelOptionsHtml(selectedId, emptyLabel = t('select.model'), excludeId = null) {
     const models = (config?.models || []).filter((m) => m.enabled);
+    const opts = [`<option value="">${esc(emptyLabel)}</option>`];
+    for (const m of models) {
+      if (excludeId && m.id === excludeId) continue;
+      const sel = m.id === selectedId ? ' selected' : '';
+      opts.push(`<option value="${esc(m.id)}"${sel}>${esc(m.displayName)}</option>`);
+    }
+    return opts.join('');
+  }
+
+  function isNonTextRemoteModel(idOrUpstream) {
+    const s = String(idOrUpstream || '').toLowerCase();
+    return ['image', 'imagen', 'tts', 'audio', 'embedding', 'veo'].some((kw) => s.includes(kw));
+  }
+
+  function suggestedRemoteModels(nativeId) {
+    const models = (config?.models || []).filter((m) => m.enabled);
+    const needle = String(nativeId || '').trim().replace(/^models\//i, '').toLowerCase();
+    const wantsNonText = isNonTextRemoteModel(needle);
+    const wantsLite = needle.includes('lite') || needle.startsWith('tab_');
+    const wantsFlash = needle.includes('flash');
+    const wantsOrch = needle.includes('orchestrator');
+    const wantsWorker = needle.includes('worker');
+    const families = ['opus', 'sonnet', 'haiku', 'claude', 'orchestrator', 'carbon', 'neon', 'argon', 'hydrogen', 'pro', 'flash', 'lite', 'thinking'];
+    const tokens = needle.split(/[^a-z0-9]+/).filter((x) => x.length >= 2 && !['gemini', 'model', 'preview', 'agy'].includes(x));
+
+    return models
+      .map((m) => {
+        const u = m.upstreamModel.trim().replace(/^models\//i, '').toLowerCase();
+        let score = 0;
+        if (u === needle) score += 1000;
+        if (!wantsNonText && isNonTextRemoteModel(u)) score -= 500;
+        if (u.startsWith('tab_') && !needle.startsWith('tab_')) score -= 100;
+        if (wantsLite && (u.includes('flash-lite') || u.includes('flash_lite'))) score += 220;
+        if (!wantsFlash && !wantsLite && u.includes('flash') && (needle.includes('opus') || needle.includes('sonnet') || needle.includes('claude') || needle.includes('pro') || wantsOrch)) score -= 40;
+        for (const fam of families) {
+          if (needle.includes(fam) && u.includes(fam)) score += fam === 'claude' ? 60 : 120;
+        }
+        if (wantsOrch && (u.includes('orchestrator') || u.includes('neon') || u.includes('argon') || u.includes('carbon'))) score += 110;
+        if (wantsWorker && (u.includes('flash') || u.includes('hydrogen'))) score += 80;
+        for (const tok of tokens) {
+          if (u.includes(tok)) score += 25;
+        }
+        return { m, score };
+      })
+      .sort((a, b) => b.score - a.score || a.m.displayName.localeCompare(b.m.displayName))
+      .map((x) => x.m);
+  }
+
+  function modelOptionsForNativeHtml(nativeId, selectedId, emptyLabel = t('select.model')) {
+    const models = suggestedRemoteModels(nativeId);
     const opts = [`<option value="">${esc(emptyLabel)}</option>`];
     for (const m of models) {
       const sel = m.id === selectedId ? ' selected' : '';
@@ -646,94 +773,257 @@
     await saveConfig(next, target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → ${t('mode.account')}`);
   }
 
+  function getMismatchedModels() {
+    return nativeModelsCache
+      .filter((m) => !m.hasExactRemote && m.matchStatus !== 'manual' && !(m.matchStatus === 'account' && m.hasExactRule))
+      .sort((a, b) => {
+        const aHit = a.hits > 0 ? 1 : 0;
+        const bHit = b.hits > 0 ? 1 : 0;
+        if (aHit !== bHit) return bHit - aHit;
+        const aBg = a.isBackground ? 1 : 0;
+        const bBg = b.isBackground ? 1 : 0;
+        if (aBg !== bBg) return aBg - bBg;
+        return (b.hits - a.hits) || a.id.localeCompare(b.id);
+      });
+  }
+
   function visibleNativeModels() {
     const q = ($('native-filter')?.value || '').trim().toLowerCase();
+    const mismatchedIds = nativeCategory === 'mismatch'
+      ? new Set(getMismatchedModels().map((x) => x.id))
+      : null;
     return nativeModelsCache.filter((m) => {
       const agent = isAgentNative(m);
       if (nativeCategory === 'chat' && (m.isBackground || agent)) return false;
       if (nativeCategory === 'agent' && !agent) return false;
       if (nativeCategory === 'background' && !m.isBackground) return false;
+      if (mismatchedIds && !mismatchedIds.has(m.id)) return false;
       if (!q) return true;
       return m.id.toLowerCase().includes(q) || (m.displayName || '').toLowerCase().includes(q);
     });
   }
 
-  function findQuickRule(kind) {
-    const rules = config?.rules || [];
-    if (kind === 'web_search') return rules.find((r) => r.kind === 'web_search') || null;
-    return rules.find((r) => r.id === 'rule-background-flash')
-      || rules.find((r) => r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*'))
-      || null;
-  }
-
-  function renderRoutingQuickbar() {
-    if (!config) return;
-    const groups = [
-      { kind: 'web_search', auto: 'qr-search-auto', acc: 'qr-search-acc', rem: 'qr-search-rem' },
-      { kind: 'bg_flash', auto: 'qr-bg-auto', acc: 'qr-bg-acc', rem: 'qr-bg-rem' },
-    ];
-    for (const g of groups) {
-      const r = findQuickRule(g.kind);
-      const active = !!(r && r.enabled);
-      const isAccount = active && r.target === 'account';
-      const isRemote = active && r.target === 'remote';
-      const isAuto = !active;
-      $(g.auto).className = `seg-btn seg-btn-xs ${isAuto ? 'is-auto' : ''}`;
-      $(g.acc).className = `seg-btn seg-btn-xs ${isAccount ? 'is-account' : ''}`;
-      $(g.rem).className = `seg-btn seg-btn-xs ${isRemote ? 'is-remote' : ''}`;
+  function renderCoverageBadge() {
+    const badge = $('routing-coverage-badge');
+    const mmBtn = $('cat-btn-mismatch');
+    const mm = getMismatchedModels();
+    if (mmBtn) {
+      mmBtn.classList.toggle('hidden', mm.length === 0 && nativeCategory !== 'mismatch');
+      mmBtn.textContent = mm.length ? `${t('cat.mismatch')} (${mm.length})` : t('cat.mismatch');
     }
-  }
-
-  async function setQuickRule(kind, target) {
-    const next = structuredClone(config);
-    const rule = kind === 'web_search'
-      ? next.rules.find((r) => r.kind === 'web_search')
-      : next.rules.find((r) => r.id === 'rule-background-flash')
-        || next.rules.find((r) => r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*'));
-
-    if (target === 'auto') {
-      if (!rule) return;
-      rule.enabled = false;
-      rule.targetModelId = null;
-      await saveConfig(next);
+    if (!badge || !config) return;
+    const hasModels = (config.models || []).some((m) => m.enabled);
+    if (!hasModels && config.masterMode === 'remote') {
+      badge.classList.add('hidden');
       return;
     }
-
-    if (target === 'remote' && !(next.models || []).some((m) => m.enabled)) {
-      showToast(t('toast.syncFirst'));
+    badge.classList.remove('hidden');
+    if (config.masterMode === 'account') {
+      badge.className = 'badge badge-warn';
+      badge.textContent = t('cov.account');
       return;
     }
-
-    if (rule) {
-      rule.enabled = true;
-      rule.target = target;
-      rule.targetModelId = null;
+    const rules = config.rules || [];
+    const hasCatchAllRemote = rules.some((r) => r.enabled && r.kind === 'model_pattern' && r.pattern.trim() === '*' && r.target === 'remote');
+    const hasWebSearchRemote = rules.some((r) => r.enabled && r.kind === 'web_search' && r.target === 'remote');
+    const hasAccountOverride = rules.some((r) => r.enabled && r.kind === 'model_pattern' && r.target === 'account')
+      || nativeModelsCache.some((m) => m.resolvedTarget === 'account');
+    if (config.autoMapNative !== false && hasCatchAllRemote && hasWebSearchRemote && !hasAccountOverride) {
+      badge.className = 'badge badge-ok';
+      badge.textContent = t('cov.allRemote');
     } else {
-      next.rules.push(kind === 'web_search'
-        ? {
-          id: 'rule-web-search',
-          label: 'Web Search (Grounding)',
-          enabled: true,
-          kind: 'web_search',
-          pattern: '',
-          target,
-          targetModelId: null,
+      badge.className = 'badge badge-warn';
+      badge.textContent = t('cov.mixed');
+    }
+  }
+
+  function renderMismatchCard() {
+    const card = $('mismatch-card');
+    const list = $('mismatch-list');
+    if (!card || !list || !config) return;
+    const hasRemoteModels = (config.models || []).some((m) => m.enabled);
+    if (config.masterMode === 'account' || !hasRemoteModels) {
+      card.classList.add('hidden');
+      return;
+    }
+    const allMismatches = getMismatchedModels();
+    const priority = allMismatches.filter((m) => !m.isBackground || m.hits > 0);
+    const unusedBg = allMismatches.filter((m) => m.isBackground && m.hits === 0);
+    if (!priority.length) {
+      card.classList.add('hidden');
+      return;
+    }
+
+    const shown = showUnusedBgMismatches ? [...priority, ...unusedBg] : priority;
+    card.classList.remove('hidden');
+    $('mismatch-title').textContent = priority.length === 1
+      ? t('mismatch.titleOne')
+      : t('mismatch.titleMany').replace('{n}', String(priority.length));
+
+    const bgWrap = $('mismatch-bg-wrap');
+    if (bgWrap) {
+      bgWrap.classList.toggle('hidden', unusedBg.length === 0);
+      if (unusedBg.length > 0) {
+        $('chk-mismatch-bg').checked = showUnusedBgMismatches;
+        $('mismatch-bg-label').textContent = t('mismatch.showBg').replace('{n}', String(unusedBg.length));
+      }
+    }
+
+    list.innerHTML = shown.map((m) => {
+      const primaryTitle = m.displayName && m.displayName !== m.id ? m.displayName : m.id;
+      const metaTags = [];
+      if (primaryTitle !== m.id) metaTags.push(`<code class="mono">${esc(m.id)}</code>`);
+      if (isAgentNative(m)) metaTags.push('<span class="rule-chip">Agent</span>');
+      if (m.hits > 0) metaTags.push(`<span class="badge badge-neutral mono">${m.hits} req</span>`);
+      const statusHtml = m.resolvedTarget === 'remote'
+        ? `${esc(t('mismatch.fallbackState'))} <span class="mono">${esc(m.resolvedModel)}</span>`
+        : esc(t('mismatch.accountState'));
+      return `
+        <div class="mismatch-row" data-native-id="${esc(m.id)}">
+          <div class="mismatch-info">
+            <div class="mismatch-title-row">
+              <strong>${esc(primaryTitle)}</strong>
+              ${metaTags.join('')}
+            </div>
+            <div class="mismatch-status">${statusHtml}</div>
+          </div>
+          <select class="mm-pick mismatch-select" aria-label="Replacement for ${esc(m.id)}">
+            ${modelOptionsForNativeHtml(m.id, '', t('select.model'))}
+          </select>
+        </div>`;
+    }).join('');
+
+    list.querySelectorAll('.mismatch-row').forEach((row) => {
+      const nativeId = row.dataset.nativeId;
+      row.querySelector('.mm-pick')?.addEventListener('change', async (e) => {
+        const chosen = e.target.value;
+        if (!chosen) return;
+        try {
+          await upsertNativeRule(nativeId, 'remote', chosen);
+        } catch (err) {
+          showToast(err.message);
+          refreshNativeModels(true);
         }
-        : {
+      });
+    });
+  }
+
+  async function enableAllRemoteAuto() {
+    if (!config) return;
+    const btn = $('btn-auto-all-remote');
+    if (btn) btn.disabled = true;
+    try {
+      let working = structuredClone(config);
+      if (!(working.models || []).some((m) => m.enabled)) {
+        const syncTargets = (working.remotes || []).filter((r) => r.enabled && r.baseUrl && r.baseUrl.trim());
+        if (!syncTargets.length) {
+          showToast(t('toast.noEnabledRemote'));
+          switchTab('providers');
+          return;
+        }
+        for (const rem of syncTargets) {
+          try {
+            const res = await api(`/api/remotes/${encodeURIComponent(rem.id)}/sync`, { method: 'POST' });
+            remoteStatusMap[rem.id] = { state: 'ok', modelCount: res.total };
+            if (res.config) working = structuredClone(res.config);
+          } catch { /* try remaining remotes */ }
+        }
+        if (!(working.models || []).some((m) => m.enabled)) {
+          showToast(t('toast.syncFirst'));
+          return;
+        }
+      }
+
+      const enabledIds = new Set(working.models.filter((m) => m.enabled).map((m) => m.id));
+      working.masterMode = 'remote';
+      working.autoMapNative = true;
+      working.hideBackgroundInPicker = true;
+      working.hideMappedDuplicatesInPicker = true;
+
+      const keptRules = [];
+      for (const r of (working.rules || [])) {
+        if (r.kind === 'model_pattern') {
+          const pat = r.pattern.trim();
+          if (pat !== '*' && !pat.includes('*') && r.target === 'account') {
+            continue;
+          }
+          if (r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
+            r.targetModelId = null;
+          }
+          if (pat !== '*' && r.target === 'account') {
+            r.enabled = false;
+          }
+        }
+        keptRules.push(r);
+      }
+      working.rules = keptRules;
+
+      const ensureRemoteRule = (matcher, template) => {
+        const existing = working.rules.find(matcher);
+        if (existing) {
+          existing.enabled = true;
+          existing.target = 'remote';
+          if (existing.targetModelId && !enabledIds.has(existing.targetModelId)) {
+            existing.targetModelId = null;
+          }
+        } else {
+          working.rules.push(template);
+        }
+      };
+
+      ensureRemoteRule(
+        (r) => r.id === 'rule-background-flash' || (r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*')),
+        {
           id: 'rule-background-flash',
           label: 'Background fallback (*flash*, tab_*)',
           enabled: true,
           kind: 'model_pattern',
           pattern: '*flash*, tab_*',
-          target,
+          target: 'remote',
           targetModelId: null,
-        });
+        },
+      );
+      ensureRemoteRule(
+        (r) => r.kind === 'web_search',
+        {
+          id: 'rule-web-search',
+          label: 'Web Search (Grounding)',
+          enabled: true,
+          kind: 'web_search',
+          pattern: '',
+          target: 'remote',
+          targetModelId: null,
+        },
+      );
+      ensureRemoteRule(
+        (r) => r.id === 'rule-catch-all' || (r.kind === 'model_pattern' && r.pattern.trim() === '*'),
+        {
+          id: 'rule-catch-all',
+          label: 'All other native models (*)',
+          enabled: true,
+          kind: 'model_pattern',
+          pattern: '*',
+          target: 'remote',
+          targetModelId: null,
+        },
+      );
+
+      await saveConfig(working, '');
+      const mmCount = getMismatchedModels().filter((m) => !m.isBackground || m.hits > 0).length;
+      showToast(
+        mmCount > 0
+          ? t('toast.allRemoteMismatches').replace('{n}', String(mmCount))
+          : t('toast.allRemoteClean'),
+      );
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
     }
-    await saveConfig(next);
   }
 
   async function resetRoutingPreset() {
-    if (!config) return;
+    if (!config || !window.confirm(t('confirm.resetPreset'))) return;
     const next = structuredClone(config);
     const hasRemoteModels = (next.models || []).some((m) => m.enabled);
     next.masterMode = 'remote';
@@ -776,9 +1066,6 @@
     const tbody = $('native-models-tbody');
     if (!tbody) return;
     const rows = visibleNativeModels();
-    const hasRows = rows.length > 0;
-    if ($('btn-batch-remote')) $('btn-batch-remote').disabled = !hasRows;
-    if ($('btn-batch-account')) $('btn-batch-account').disabled = !hasRows;
 
     if (!nativeModelsCache.length) {
       tbody.innerHTML = `<tr><td colspan="3" class="empty-row">${esc(t('native.empty'))}</td></tr>`;
@@ -798,6 +1085,12 @@
       const exactOverride = findExactNativeRule(config, m.id);
       if (exactOverride?.enabled) {
         metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
+      } else if (m.matchStatus === 'exact') {
+        metaParts.push(`<span class="rule-chip rule-chip-exact">${esc(t('chip.exact'))}</span>`);
+      } else if (m.matchStatus === 'fallback') {
+        metaParts.push(`<span class="rule-chip rule-chip-warn">${esc(t('chip.fallback'))}</span>`);
+      } else if (m.matchStatus === 'account' && !m.hasExactRemote) {
+        metaParts.push(`<span class="rule-chip rule-chip-warn">${esc(t('chip.missingAccount'))}</span>`);
       } else if (m.matchedRule) {
         metaParts.push(`<span class="rule-chip">${esc(m.matchedRule)}</span>`);
       }
@@ -816,7 +1109,7 @@
           </td>
           <td>
             <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote model for ${esc(m.id)}">
-              ${modelOptionsHtml(isRemote ? (m.resolvedModelId || '') : '')}
+              ${modelOptionsForNativeHtml(m.id, isRemote ? (m.resolvedModelId || '') : '')}
             </select>
           </td>
         </tr>`;
@@ -908,7 +1201,9 @@
 
   async function refreshNativeModels(force = false) {
     const tbody = $('native-models-tbody');
-    if (!force && document.activeElement && tbody && tbody.contains(document.activeElement)) {
+    const mmCard = $('mismatch-card');
+    const focused = document.activeElement;
+    if (!force && focused && ((tbody && tbody.contains(focused)) || (mmCard && mmCard.contains(focused)))) {
       return;
     }
     let data;
@@ -919,14 +1214,12 @@
     }
     nativeModelsCache = data.models || [];
     renderSetupGuide();
+    renderCoverageBadge();
+    renderMismatchCard();
     renderNativeTable();
   }
 
   function renderRules() {
-    if ($('chk-auto-map')) $('chk-auto-map').checked = config?.autoMapNative !== false;
-    if ($('chk-hide-bg')) $('chk-hide-bg').checked = config?.hideBackgroundInPicker !== false;
-    if ($('chk-hide-dups')) $('chk-hide-dups').checked = config?.hideMappedDuplicatesInPicker !== false;
-
     const rules = config?.rules || [];
     const enabledCount = rules.filter((r) => r.enabled).length;
     const autoState = config?.autoMapNative !== false ? 'Auto-match ON' : 'Auto-match OFF';
@@ -992,7 +1285,6 @@
               body: JSON.stringify({ target: src, targetModelId }),
             });
             renderRules();
-            renderRoutingQuickbar();
             await refreshNativeModels(true);
             showToast(`${r.label} → ${src === 'remote' ? t('mode.remote') : t('mode.account')}`);
           } catch (err) {
@@ -1009,7 +1301,6 @@
             body: JSON.stringify({ target: 'remote', targetModelId: val }),
           });
           renderRules();
-          renderRoutingQuickbar();
           await refreshNativeModels(true);
           showToast(t('toast.saved'));
         } catch (err) {
@@ -1044,7 +1335,8 @@
     renderAll();
     await refreshNativeModels(true);
     const updatedPart = res.updated ? `, ~${res.updated}` : '';
-    showToast(`Synced ${res.total} model(s) (+${res.added}${updatedPart})`);
+    const disabledPart = res.disabled ? `, -${res.disabled}` : '';
+    showToast(`Synced ${res.total} model(s) (+${res.added}${updatedPart}${disabledPart})`);
   }
 
   function renderRemotes() {
@@ -1148,8 +1440,21 @@
 
       card.querySelector('.rem-del').addEventListener('click', async () => {
         const next = structuredClone(config);
+        const removedIds = new Set(next.models.filter((m) => m.remoteId === id).map((m) => m.id));
         next.remotes = next.remotes.filter((r) => r.id !== id);
         next.models = next.models.filter((m) => m.remoteId !== id);
+        const hasAnyEnabled = next.models.some((m) => m.enabled);
+        for (const m of next.models) {
+          if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
+            m.fallbackModels = m.fallbackModels.filter((fid) => !removedIds.has(fid));
+          }
+        }
+        for (const r of next.rules) {
+          if (r.targetModelId && removedIds.has(r.targetModelId)) {
+            r.targetModelId = null;
+            if (!hasAnyEnabled) r.target = 'account';
+          }
+        }
         delete remoteStatusMap[id];
         expandedRemoteEdits.delete(id);
         try { await saveConfig(next); } catch (err) { showToast(err.message); }
@@ -1172,10 +1477,6 @@
   }
 
   function renderExternalModels() {
-    $('chk-group-thinking').checked = !!config?.groupThinkingLevels;
-    $('chk-ext-advanced').checked = showExtAdvanced;
-    document.querySelectorAll('#models-table .col-adv').forEach((el) => el.classList.toggle('hidden', !showExtAdvanced));
-
     const remotes = config?.remotes || [];
     const provSel = $('ext-provider-filter');
     if (provSel) {
@@ -1203,7 +1504,7 @@
       toggleAll.indeterminate = models.some((m) => m.enabled) && !toggleAll.checked;
     }
 
-    const colSpan = showExtAdvanced ? 5 : 2;
+    const colSpan = 5;
     if (!allModels.length) {
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.empty'))}</td></tr>`;
       $('nm-fallback').innerHTML = modelOptionsHtml('');
@@ -1216,14 +1517,12 @@
 
     tbody.innerHTML = models.map((m) => {
       const fb = (m.fallbackModels || [])[0] || '';
+      const validFb = fb && fb !== m.id ? fb : '';
       const roles = m.nativeRoles || [];
       const roleChips = [
         roles.includes('orchestrator') ? '<span class="rule-chip">Orchestrator</span>' : '',
         roles.includes('executor') ? '<span class="rule-chip">Worker</span>' : '',
       ].filter(Boolean).join('');
-      const hiddenTag = !m.showInPicker && !showExtAdvanced
-        ? `<span class="rule-chip">${esc(t('ext.hiddenMenu'))}</span>`
-        : '';
       return `
         <tr data-model-id="${esc(m.id)}">
           <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''} aria-label="Enable ${esc(m.displayName)}" /></td>
@@ -1232,18 +1531,18 @@
               <strong>${esc(m.displayName)}</strong>
               ${isBgModel(m.upstreamModel) ? '<span class="badge badge-neutral" style="margin-left:6px">bg</span>' : ''}
             </div>
-            <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}${hiddenTag}</div>
+            <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}</div>
           </td>
-          <td class="col-adv ${showExtAdvanced ? '' : 'hidden'}">
+          <td>
             <label class="check-inline">
               <input type="checkbox" class="m-picker" ${m.showInPicker ? 'checked' : ''} />
               <span>${esc(t('ext.show'))}</span>
             </label>
           </td>
-          <td class="col-adv ${showExtAdvanced ? '' : 'hidden'}">
-            <select class="m-fb" aria-label="Backup for ${esc(m.displayName)}">${modelOptionsHtml(fb)}</select>
+          <td>
+            <select class="m-fb" aria-label="Backup for ${esc(m.displayName)}">${modelOptionsHtml(validFb, t('select.model'), m.id)}</select>
           </td>
-          <td class="col-adv ${showExtAdvanced ? '' : 'hidden'}">
+          <td>
             <button type="button" class="btn-icon m-del" title="${esc(t('action.remove'))}">&times;</button>
           </td>
         </tr>`;
@@ -1264,6 +1563,7 @@
       });
 
       row.querySelector('.m-fb').addEventListener('change', async (e) => {
+        if (e.target.value === id) return;
         const next = structuredClone(config);
         const model = next.models.find((m) => m.id === id);
         model.fallbackModels = e.target.value ? [e.target.value] : [];
@@ -1273,10 +1573,16 @@
       row.querySelector('.m-del').addEventListener('click', async () => {
         const next = structuredClone(config);
         next.models = next.models.filter((m) => m.id !== id);
+        const hasAnyEnabled = next.models.some((m) => m.enabled);
+        for (const m of next.models) {
+          if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
+            m.fallbackModels = m.fallbackModels.filter((fid) => fid !== id);
+          }
+        }
         for (const r of next.rules) {
           if (r.targetModelId === id) {
-            r.target = 'account';
             r.targetModelId = null;
+            if (!hasAnyEnabled) r.target = 'account';
           }
         }
         try { await saveConfig(next); } catch (err) { showToast(err.message); }
@@ -1310,12 +1616,15 @@
         const srcCls = ev.targetKind === 'remote' ? 'badge-remote' : ev.targetKind === 'account' ? 'badge-account' : 'badge-neutral';
         const stCls = ev.status >= 400 ? 'badge-danger' : 'badge-neutral';
         const wsBadge = ev.isWebSearch ? `<span class="rule-chip rule-chip-search">${esc(t('act.webSearch'))}</span>` : '';
+        const errLine = ev.error
+          ? `<div class="traffic-err mono" title="${esc(ev.error)}">${esc(ev.error)}</div>`
+          : '';
         return `
           <tr>
             <td class="mono muted">${fmtTime(ev.timestampMs)}</td>
             <td class="mono">${esc(ev.requestedModel)}${wsBadge}</td>
             <td><span class="badge ${srcCls}">${esc(ev.targetKind)}</span></td>
-            <td class="mono">${esc(ev.routedTo)}</td>
+            <td><div class="mono">${esc(ev.routedTo)}</div>${errLine}</td>
             <td>${ev.matchedRule ? esc(ev.matchedRule) : '<span class="muted">—</span>'}</td>
             <td><span class="badge mono ${stCls}">${ev.status}</span></td>
             <td class="mono">${ev.latencyMs}ms</td>
@@ -1327,11 +1636,22 @@
   async function refreshAntigravity() {
     try {
       const st = await api('/api/antigravity');
-      $('st-found').textContent = st.found ? t('set.detected') : t('set.notFound');
-      $('st-version').textContent = st.version || '—';
-      $('st-exe').textContent = st.executable || '—';
-      $('st-route').textContent = st.detectedLogRoute || '—';
-      $('st-proxy').textContent = st.proxyUrl || '—';
+      const agySummary = $('st-agy-summary');
+      if (agySummary) {
+        agySummary.textContent = st.found
+          ? (st.version ? `${t('set.detected')} · v${st.version}` : t('set.detected'))
+          : t('set.notFound');
+      }
+      if ($('st-exe')) $('st-exe').textContent = st.executable || '—';
+      const connEl = $('st-proxy-conn');
+      if (connEl) {
+        connEl.textContent = st.proxyConnected === true
+          ? t('set.connOk')
+          : st.proxyConnected === false
+            ? t('set.connBypass')
+            : '—';
+      }
+      $('proxy-bypass-banner')?.classList.toggle('hidden', st.proxyConnected !== false);
       if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
         $('route-badge').textContent = st.detectedLogRoute;
         $('route-badge').classList.remove('hidden');
@@ -1375,13 +1695,16 @@
   function renderUpdateStatus(st) {
     if (!st) return;
     latestUpdateStatus = st;
-    $('upd-current').textContent = `v${st.currentVersion}`;
-    $('upd-latest').textContent = st.latestVersion ? `v${st.latestVersion}` : '—';
 
     const stateText = st.state === 'error'
       ? (st.error || 'Error')
       : (t(`update.st.${st.state}`) || st.state);
-    $('upd-state').textContent = stateText;
+    const updSummary = $('upd-summary');
+    if (updSummary) {
+      updSummary.textContent = st.updateAvailable && st.latestVersion
+        ? `v${st.currentVersion} → v${st.latestVersion} (${stateText})`
+        : `v${st.currentVersion} · ${stateText}`;
+    }
 
     const installBtn = $('btn-install-update');
     const busy = st.state === 'downloading' || st.state === 'installing';
@@ -1451,6 +1774,10 @@
 
   function renderSettings() {
     if (!config) return;
+    if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
+    if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
+    if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
+    if ($('chk-hide-bg')) $('chk-hide-bg').checked = config.hideBackgroundInPicker !== false;
     $('cfg-port').value = config.server.port;
     $('cfg-timeout').value = config.server.upstreamTimeoutSec;
     $('cfg-agy-path').value = config.antigravityResources || '';
@@ -1509,10 +1836,13 @@
   ['mode-remote', 'mode-account'].forEach((id) => {
     $(id).addEventListener('click', async () => {
       const mode = $(id).dataset.mode;
+      if (config?.masterMode === mode) return;
       try {
         await api('/api/mode', { method: 'POST', body: JSON.stringify({ masterMode: mode }) });
         config.masterMode = mode;
         renderHeader();
+        renderCoverageBadge();
+        renderMismatchCard();
         await refreshNativeModels(true);
         showToast(`${mode === 'remote' ? t('mode.remote') : t('mode.account')}`);
       } catch (err) { showToast(err.message); }
@@ -1525,11 +1855,12 @@
     try {
       const res = await api('/api/antigravity/launch', { method: 'POST' });
       showToast(`Launched ${res.executable}`);
+      setTimeout(refreshAntigravity, 3500);
     } catch (err) { showToast(err.message); }
   }
   $('btn-launch').addEventListener('click', triggerLaunch);
-  $('btn-launch-2').addEventListener('click', triggerLaunch);
   $('btn-step-launch').addEventListener('click', triggerLaunch);
+  $('btn-relaunch-bypass')?.addEventListener('click', triggerLaunch);
 
   $('btn-dismiss-setup').addEventListener('click', () => {
     setupDismissed = true;
@@ -1582,83 +1913,12 @@
   });
 
   $('native-filter').addEventListener('input', renderNativeTable);
-  $('btn-refresh-native').addEventListener('click', () => refreshNativeModels(true));
 
-  $('qr-search-auto')?.addEventListener('click', () => setQuickRule('web_search', 'auto').catch((e) => showToast(e.message)));
-  $('qr-search-acc')?.addEventListener('click', () => setQuickRule('web_search', 'account').catch((e) => showToast(e.message)));
-  $('qr-search-rem')?.addEventListener('click', () => setQuickRule('web_search', 'remote').catch((e) => showToast(e.message)));
-  $('qr-bg-auto')?.addEventListener('click', () => setQuickRule('bg_flash', 'auto').catch((e) => showToast(e.message)));
-  $('qr-bg-acc')?.addEventListener('click', () => setQuickRule('bg_flash', 'account').catch((e) => showToast(e.message)));
-  $('qr-bg-rem')?.addEventListener('click', () => setQuickRule('bg_flash', 'remote').catch((e) => showToast(e.message)));
   $('btn-reset-routing')?.addEventListener('click', () => resetRoutingPreset().catch((e) => showToast(e.message)));
-
-  $('btn-batch-remote')?.addEventListener('click', async () => {
-    const rows = visibleNativeModels();
-    if (!rows.length) return;
-    const next = structuredClone(config);
-    const enabled = next.models.filter((m) => m.enabled);
-    if (!enabled.length) {
-      showToast(t('toast.syncFirst'));
-      return;
-    }
-    const bgRule = next.rules.find((r) => r.id === 'rule-background-flash')
-      || next.rules.find((r) => r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*'));
-    const bgFallbackId = bgRule?.target === 'remote' && bgRule.targetModelId && enabled.some((em) => em.id === bgRule.targetModelId)
-      ? bgRule.targetModelId
-      : null;
-    for (const m of rows) {
-      const exactRemote = findExactRemoteModel(next, m.id);
-      if (next.autoMapNative !== false && exactRemote && !hasBlockingAccountWildcard(next, m.id)) {
-        removeExactNativeRules(next, m.id);
-        continue;
-      }
-      const exact = findExactNativeRule(next, m.id);
-      const keepValid = exact?.targetModelId && enabled.some((em) => em.id === exact.targetModelId) ? exact.targetModelId : null;
-      const targetModelId = exactRemote?.id || keepValid || (m.isBackground ? bgFallbackId : null) || enabled[0].id;
-      if (exact) {
-        exact.enabled = true;
-        exact.target = 'remote';
-        exact.targetModelId = targetModelId;
-      } else {
-        next.rules.unshift({
-          id: `rule-native-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          label: `Native: ${m.id}`,
-          enabled: true,
-          kind: 'model_pattern',
-          pattern: m.id,
-          target: 'remote',
-          targetModelId,
-        });
-      }
-    }
-    try { await saveConfig(next, t('toast.batchRemote')); } catch (err) { showToast(err.message); }
-  });
-
-  $('btn-batch-account')?.addEventListener('click', async () => {
-    const rows = visibleNativeModels();
-    if (!rows.length) return;
-    const next = structuredClone(config);
-    for (const m of rows) {
-      const exact = next.rules.find(
-        (r) => r.kind === 'model_pattern' && r.pattern.trim().toLowerCase() === m.id.toLowerCase(),
-      );
-      if (exact) {
-        exact.enabled = true;
-        exact.target = 'account';
-        exact.targetModelId = null;
-      } else {
-        next.rules.unshift({
-          id: `rule-native-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          label: `Native: ${m.id}`,
-          enabled: true,
-          kind: 'model_pattern',
-          pattern: m.id,
-          target: 'account',
-          targetModelId: null,
-        });
-      }
-    }
-    try { await saveConfig(next, t('toast.batchAccount')); } catch (err) { showToast(err.message); }
+  $('btn-auto-all-remote')?.addEventListener('click', () => enableAllRemoteAuto());
+  $('chk-mismatch-bg')?.addEventListener('change', (e) => {
+    showUnusedBgMismatches = e.target.checked;
+    renderMismatchCard();
   });
 
   $('chk-auto-map').addEventListener('change', async (e) => {
@@ -1756,12 +2016,6 @@
     next.groupThinkingLevels = e.target.checked;
     try { await saveConfig(next); } catch (err) { showToast(err.message); }
   });
-  $('chk-ext-advanced').addEventListener('change', (e) => {
-    showExtAdvanced = e.target.checked;
-    renderExternalModels();
-  });
-  $('btn-enable-all').addEventListener('click', () => setVisibleModelsEnabled(true));
-  $('btn-disable-all').addEventListener('click', () => setVisibleModelsEnabled(false));
   $('chk-toggle-all-models').addEventListener('change', (e) => setVisibleModelsEnabled(e.target.checked));
   $('btn-clear-roles').addEventListener('click', async () => {
     const next = structuredClone(config);
@@ -1798,10 +2052,6 @@
     } catch (err) { showToast(err.message); }
   });
 
-  $('btn-refresh-traffic').addEventListener('click', () => {
-    refreshTraffic();
-    if (logsOpen) refreshLogs();
-  });
   $('btn-clear-traffic').addEventListener('click', async () => {
     await api('/api/traffic', { method: 'DELETE' });
     refreshTraffic();
@@ -1868,9 +2118,11 @@
   loadAll().catch((err) => showToast(err.message));
   setInterval(() => {
     if (document.visibilityState === 'visible') {
-      refreshTraffic();
+      if (activeTab === 'routing' || activeTab === 'activity') refreshTraffic();
       if (activeTab === 'routing') refreshNativeModels();
       if (activeTab === 'activity' && logsOpen) refreshLogs();
+      antigravityPollTick = (antigravityPollTick + 1) % 5;
+      if (antigravityPollTick === 0) refreshAntigravity();
     }
   }, 2000);
 })();
