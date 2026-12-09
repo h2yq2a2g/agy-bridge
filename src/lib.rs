@@ -395,6 +395,7 @@ impl AppState {
                         }
                         let should_sync = rev_changed
                             || !cdp_active
+                            || cdp_targets == 0 && last_cdp_sync_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                             || pid_first_seen.elapsed() < Duration::from_secs(30)
                             || last_cdp_sync_at
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
@@ -410,7 +411,8 @@ impl AppState {
                             .await
                             {
                                 Ok((live_count, _injected)) => {
-                                    cdp_active = live_count > 0;
+                                    // Keep cdp_active = true when live_count == 0 (windows closed to tray).
+                                    cdp_active = true;
                                     cdp_targets = live_count;
                                 }
                                 Err(_) => {
@@ -485,13 +487,30 @@ impl AppState {
 
                     let cfg = state.config_snapshot();
                     let visuals_need_cdp = visuals_require_cdp(&cfg, state.data_dir());
-                    let should_auto_hook = cfg.auto_hook_antigravity
+                    let auto_hook_candidate = cfg.auto_hook_antigravity
+                        && !tracked_launched_by_bridge
                         && !state.launch_in_flight.load(Ordering::Acquire)
                         && last_auto_hook_pid != Some(pid)
                         && last_auto_hook_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-                        && (hook_state == HookState::Unhooked
-                            || (hook_state == HookState::ProxyOnly && visuals_need_cdp));
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    let has_visible_window = if auto_hook_candidate
+                        && matches!(hook_state, HookState::Unhooked | HookState::ProxyOnly)
+                    {
+                        antigravity::process_has_visible_window(pid)
+                    } else {
+                        true
+                    };
+                    let should_auto_hook = should_trigger_auto_hook(
+                        cfg.auto_hook_antigravity,
+                        tracked_launched_by_bridge,
+                        state.launch_in_flight.load(Ordering::Acquire),
+                        last_auto_hook_pid == Some(pid),
+                        last_auto_hook_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
+                        hook_state,
+                        tracked_cdp_port.is_some(),
+                        visuals_need_cdp,
+                        has_visible_window,
+                    );
 
                     if let Ok(mut mon) = state.live_monitor.write() {
                         mon.running = true;
@@ -806,6 +825,31 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
         })
         .await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn should_trigger_auto_hook(
+    auto_hook_enabled: bool,
+    launched_by_bridge: bool,
+    launch_in_flight: bool,
+    already_attempted_pid: bool,
+    in_cooldown: bool,
+    hook_state: HookState,
+    has_cdp_port: bool,
+    visuals_need_cdp: bool,
+    has_visible_window: bool,
+) -> bool {
+    if !auto_hook_enabled
+        || launched_by_bridge
+        || launch_in_flight
+        || already_attempted_pid
+        || in_cooldown
+        || !has_visible_window
+    {
+        return false;
+    }
+    hook_state == HookState::Unhooked
+        || (hook_state == HookState::ProxyOnly && !has_cdp_port && visuals_need_cdp)
 }
 
 fn visuals_require_cdp(cfg: &BridgeConfig, data_dir: &Path) -> bool {
@@ -1312,5 +1356,32 @@ mod integration_tests {
         assert_eq!(events.len(), 1);
         assert!(events[0].is_web_search);
         assert_eq!(events[0].matched_rule.as_deref(), Some("auto-map"));
+    }
+
+    #[test]
+    fn auto_hook_respects_tray_hidden_and_bridge_launched_sessions() {
+        // Unhooked session with a visible window triggers auto-hook.
+        assert!(should_trigger_auto_hook(
+            true, false, false, false, false, HookState::Unhooked, false, false, true
+        ));
+        // Unhooked session hidden in tray (no visible window) does not pop back up.
+        assert!(!should_trigger_auto_hook(
+            true, false, false, false, false, HookState::Unhooked, false, false, false
+        ));
+        // Bridge-launched session sitting in tray (cdp_port present, cdp_targets == 0) never re-launches.
+        assert!(!should_trigger_auto_hook(
+            true, true, false, false, false, HookState::ProxyOnly, true, true, false
+        ));
+        // Hooked session never triggers auto-hook.
+        assert!(!should_trigger_auto_hook(
+            true, true, false, false, false, HookState::Hooked, true, true, true
+        ));
+        // ProxyOnly without CDP port triggers auto-hook only when visuals are enabled and window is visible.
+        assert!(should_trigger_auto_hook(
+            true, false, false, false, false, HookState::ProxyOnly, false, true, true
+        ));
+        assert!(!should_trigger_auto_hook(
+            true, false, false, false, false, HookState::ProxyOnly, false, false, true
+        ));
     }
 }

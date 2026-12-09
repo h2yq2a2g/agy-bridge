@@ -1757,7 +1757,9 @@
       const parts = [t(`hook.detail.${hs}`)];
       if (st.pid) parts.push(`PID ${st.pid}`);
       if (st.cdpPort) parts.push(`CDP :${st.cdpPort}`);
-      if (st.cdpTargets) parts.push(`${st.cdpTargets} window(s)`);
+      if (st.cdpActive) {
+        parts.push(st.cdpTargets > 0 ? `${st.cdpTargets} window(s)` : 'tray');
+      }
       badge.title = parts.join(' · ');
     }
 
@@ -1781,8 +1783,9 @@
 
     const hookEl = $('st-hook-status');
     if (hookEl) {
+      const targetInfo = st.cdpTargets > 0 ? st.cdpTargets : 'tray';
       const cdpPart = st.cdpActive
-        ? ` · CDP :${st.cdpPort || '?'} (${st.cdpTargets || 0})`
+        ? ` · CDP :${st.cdpPort || '?'} (${targetInfo})`
         : '';
       hookEl.textContent = `${t(`hook.detail.${hs}`)}${cdpPart}`;
     }

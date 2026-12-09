@@ -267,6 +267,64 @@ pub fn find_running_antigravity_pid() -> Option<u32> {
     }
 }
 
+/// Return `true` when `pid` owns at least one visible top-level window (i.e. not hidden in tray).
+#[must_use]
+pub fn process_has_visible_window(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        struct WindowSearch {
+            target_pid: u32,
+            found: bool,
+        }
+
+        #[expect(
+            unsafe_code,
+            reason = "Win32 EnumWindows checks whether the target Antigravity PID owns a visible window"
+        )]
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: lparam points to a live WindowSearch initialized by process_has_visible_window for the synchronous EnumWindows call.
+            let state = unsafe { &mut *(lparam as *mut WindowSearch) };
+            // SAFETY: hwnd is a valid window handle supplied by EnumWindows.
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                let mut win_pid = 0_u32;
+                // SAFETY: win_pid is a valid stack u32 pointer for GetWindowThreadProcessId.
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &raw mut win_pid);
+                }
+                if win_pid == state.target_pid {
+                    state.found = true;
+                    return 0;
+                }
+            }
+            1
+        }
+
+        let mut search = WindowSearch {
+            target_pid: pid,
+            found: false,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Win32 EnumWindows iterates top-level windows synchronously without allocating"
+        )]
+        // SAFETY: enum_cb has matching calling convention and search stays alive on stack for the entire EnumWindows call.
+        unsafe {
+            EnumWindows(Some(enum_cb), (&raw mut search) as LPARAM);
+        }
+        search.found
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Extract `--remote-debugging-port=<N>` from a process command line if present.
 #[must_use]
 pub fn parse_cdp_port_from_cmdline(cmdline: &str) -> Option<u16> {
