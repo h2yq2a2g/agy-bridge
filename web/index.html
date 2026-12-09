@@ -18,6 +18,7 @@
         <div class="brand-text">
           <span class="brand-name">agy-bridge</span>
           <span class="mono badge badge-neutral" id="proxy-addr">127.0.0.1:24190</span>
+          <span class="badge badge-neutral" id="agy-live-badge"><span class="live-dot" aria-hidden="true"></span><span id="agy-live-text">Antigravity: —</span></span>
           <span class="mono badge badge-neutral hidden" id="route-badge"></span>
         </div>
       </div>
@@ -451,6 +452,7 @@
 
       <div class="card kv-card" id="agy-status-card">
         <div class="kv-row"><span>Antigravity</span><span class="mono" id="st-agy-summary">—</span></div>
+        <div class="kv-row"><span data-i18n="set.hookStatus">Hook Status</span><span class="mono" id="st-hook-status">—</span></div>
         <div class="kv-row"><span data-i18n="set.proxyConn">Bridge Connection</span><span class="mono" id="st-proxy-conn">—</span></div>
         <div class="kv-row"><span>agy-bridge</span><span class="mono" id="upd-summary">—</span></div>
         <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
@@ -464,6 +466,13 @@
       </div>
 
       <div class="card setting-toggle-list">
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-auto-hook" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.autoHook">Auto-hook Antigravity when launched directly</strong>
+            <span class="muted" data-i18n="opt.autoHookSub">Automatically restart and attach bridge + visual hooks if Antigravity starts without agy-bridge.</span>
+          </div>
+        </label>
         <label class="setting-toggle-item">
           <input type="checkbox" id="chk-auto-map" />
           <div class="setting-toggle-copy">

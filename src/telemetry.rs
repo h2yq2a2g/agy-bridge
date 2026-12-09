@@ -269,6 +269,17 @@ impl TrafficLog {
             guard.events.clear();
         }
     }
+
+    /// Timestamp (`ms` since UNIX epoch) of the most recently recorded proxy request, if any.
+    #[must_use]
+    pub fn last_request_ms(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .ok()?
+            .events
+            .front()
+            .map(|e| e.timestamp_ms)
+    }
 }
 
 fn current_time_ms() -> u64 {

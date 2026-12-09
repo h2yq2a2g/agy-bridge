@@ -251,6 +251,9 @@ pub struct BridgeConfig {
     pub hide_mapped_duplicates_in_picker: bool,
     /// Group custom effort variants (`-low/-medium/-high/-xhigh/-max`) into native `groupedModels` submenus.
     pub group_thinking_levels: bool,
+    /// Automatically re-launch an unhooked running Antigravity Desktop instance via agy-bridge.
+    #[serde(default = "default_true")]
+    pub auto_hook_antigravity: bool,
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_resources: Option<String>,
@@ -273,6 +276,7 @@ impl Default for BridgeConfig {
             hide_background_in_picker: true,
             hide_mapped_duplicates_in_picker: true,
             group_thinking_levels: true,
+            auto_hook_antigravity: true,
             antigravity_resources: None,
             wallpaper: WallpaperConfig::default(),
             chat_effects: ChatEffectsConfig::default(),

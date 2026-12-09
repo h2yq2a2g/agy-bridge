@@ -1250,7 +1250,7 @@ pub async fn sync_cdp_targets(
     js: &str,
     rev: u64,
     applied: &mut HashMap<String, (String, u64)>,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<(usize, usize), String> {
     let list_url = format!("http://127.0.0.1:{cdp_port}/json/list");
     let resp = http
         .get(&list_url)
@@ -1288,7 +1288,7 @@ pub async fn sync_cdp_targets(
         }
     }
     applied.retain(|id, _| live_ids.contains(id));
-    Ok(injected)
+    Ok((live_ids.len(), injected))
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -28,6 +28,7 @@ use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+use crate::antigravity::{HookState, LiveMonitorSnapshot, RuntimeHookRecord};
 use crate::config::{BridgeConfig, ChatParticlePreset, ConfigStore};
 use crate::error::Result;
 use crate::logs::RuntimeLog;
@@ -59,7 +60,9 @@ pub struct AppState {
     sessions: RwLock<HashMap<String, Instant>>,
     bound_port: AtomicU16,
     cdp_port: AtomicU16,
-    cdp_generation: AtomicU64,
+    launch_in_flight: AtomicBool,
+    live_monitor: RwLock<LiveMonitorSnapshot>,
+    last_launched_hook: RwLock<Option<RuntimeHookRecord>>,
     wallpaper_rev: AtomicU64,
     wallpaper_file_rev: AtomicU64,
     mascot_file_rev: AtomicU64,
@@ -105,6 +108,7 @@ impl AppState {
             .map_err(|e| error::BridgeError::Upstream(format!("http client init failed: {e}")))?;
 
         let native_cache = store.data_dir().join("native_models.json");
+        let saved_hook = antigravity::load_runtime_hook(store.data_dir());
         Ok(Self {
             store,
             config: RwLock::new(cfg),
@@ -116,7 +120,9 @@ impl AppState {
             sessions: RwLock::new(HashMap::new()),
             bound_port: AtomicU16::new(port),
             cdp_port: AtomicU16::new(0),
-            cdp_generation: AtomicU64::new(0),
+            launch_in_flight: AtomicBool::new(false),
+            live_monitor: RwLock::new(LiveMonitorSnapshot::default()),
+            last_launched_hook: RwLock::new(saved_hook),
             wallpaper_rev: AtomicU64::new(1),
             wallpaper_file_rev: AtomicU64::new(1),
             mascot_file_rev: AtomicU64::new(1),
@@ -210,6 +216,20 @@ impl AppState {
         self.wallpaper_notify.notify_waiters();
     }
 
+    /// Wake the background Antigravity monitor without forcing a CSS revision bump.
+    pub fn notify_monitor(&self) {
+        self.wallpaper_notify.notify_waiters();
+    }
+
+    /// Latest live Antigravity process and hook status maintained by the background monitor.
+    #[must_use]
+    pub fn live_antigravity_snapshot(&self) -> LiveMonitorSnapshot {
+        self.live_monitor
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// Increment both file version (forcing `<video>` source reload) and CSS revision.
     pub fn bump_wallpaper_file_rev(&self) {
         self.wallpaper_file_rev.fetch_add(1, Ordering::AcqRel);
@@ -233,37 +253,30 @@ impl AppState {
         self.bump_wallpaper_rev();
     }
 
-    /// Launch Antigravity connected to the local proxy, optionally enabling loopback CDP
-    /// injection when custom background, chat mascot, or custom chat particle effects are active.
+    /// Launch Antigravity connected to the local proxy with loopback CDP enabled so live
+    /// background, mascot, and chat effects can attach immediately or on demand.
     ///
     /// # Errors
-    /// Returns [`error::BridgeError::Antigravity`] if launching Antigravity fails.
-    pub fn launch_antigravity_app(self: &Arc<Self>) -> Result<String> {
-        let cfg = self.config_snapshot();
-        let has_wallpaper = cfg.wallpaper.enabled
-            && cfg
-                .wallpaper
-                .filename
-                .as_deref()
-                .and_then(|name| wallpaper::wallpaper_path(self.data_dir(), name))
-                .is_some_and(|p| p.is_file());
-        let has_mascot = cfg.chat_effects.mascot_enabled
-            && cfg
-                .chat_effects
-                .mascot_filename
-                .as_deref()
-                .and_then(|name| wallpaper::wallpaper_path(self.data_dir(), name))
-                .is_some_and(|p| p.is_file());
-        let wants_cdp = has_wallpaper
-            || has_mascot
-            || cfg.chat_effects.particle_preset != ChatParticlePreset::Native;
-        let chosen_cdp = if wants_cdp {
-            antigravity::reserve_loopback_port()
-        } else {
-            None
-        };
+    /// Returns [`error::BridgeError::Antigravity`] if launching Antigravity fails or a launch is already in progress.
+    pub fn launch_antigravity_app(&self) -> Result<String> {
+        if self
+            .launch_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(error::BridgeError::Antigravity(
+                "Antigravity launch already in progress".to_owned(),
+            ));
+        }
+        let _guard = InFlightGuard(&self.launch_in_flight);
 
-        let exe = antigravity::launch_with_proxy_options(
+        let cfg = self.config_snapshot();
+        let chosen_cdp = antigravity::reserve_loopback_port();
+        if let Ok(mut mon) = self.live_monitor.write() {
+            mon.hook_state = HookState::Hooking;
+        }
+
+        let launched = antigravity::launch_with_proxy_detailed(
             cfg.antigravity_resources.as_deref(),
             &self.proxy_url(),
             Some(Arc::clone(&self.logs)),
@@ -271,73 +284,291 @@ impl AppState {
         )?;
 
         self.reset_auto_sync_cooldown();
-        let cdp_gen = self.cdp_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(port) = chosen_cdp {
-            self.cdp_port.store(port, Ordering::Release);
-            let state = Arc::clone(self);
-            tokio::spawn(async move {
-                let mut applied: HashMap<String, (String, u64)> = HashMap::new();
-                let mut cached_rev = 0_u64;
-                let mut cached_js = String::new();
-                let started = Instant::now();
-                let mut consecutive_failures = 0_u8;
+        let rec = RuntimeHookRecord {
+            pid: launched.pid,
+            cdp_port: chosen_cdp,
+            proxy_url: self.proxy_url(),
+            launched_at_ms: system_time_ms(SystemTime::now()),
+        };
+        antigravity::save_runtime_hook(self.data_dir(), &rec);
+        if let Ok(mut guard) = self.last_launched_hook.write() {
+            *guard = Some(rec);
+        }
+        self.cdp_port.store(chosen_cdp.unwrap_or(0), Ordering::Release);
+        if let Ok(mut mon) = self.live_monitor.write() {
+            mon.running = true;
+            mon.pid = Some(launched.pid);
+            mon.hook_state = HookState::Hooking;
+            mon.proxy_connected = Some(true);
+            mon.cdp_port = chosen_cdp;
+            mon.cdp_active = false;
+            mon.cdp_targets = 0;
+        }
+        self.bump_wallpaper_rev();
 
-                loop {
-                    if state.cdp_generation.load(Ordering::Acquire) != cdp_gen {
-                        break;
-                    }
-                    let rev = state.wallpaper_rev.load(Ordering::Acquire);
-                    if rev != cached_rev {
-                        let snap = state.config_snapshot();
-                        let media_url = state.wallpaper_media_url();
-                        let mascot_url = state.mascot_media_url();
-                        cached_js = wallpaper::build_injection_js(
-                            &snap.wallpaper,
-                            &snap.chat_effects,
-                            state.data_dir(),
-                            Some(&media_url),
-                            Some(&mascot_url),
+        Ok(launched.executable)
+    }
+
+    /// Spawn the continuous Antigravity monitor that tracks ON/OFF state, re-attaches CDP,
+    /// and auto-hooks unhooked Antigravity instances when `autoHookAntigravity` is enabled.
+    pub fn spawn_antigravity_monitor(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut is_initial_scan = true;
+            let mut tracked_pid: Option<u32> = None;
+            let mut pid_first_seen = Instant::now();
+            let mut pid_seen_wall = SystemTime::now();
+            let mut tracked_cdp_port: Option<u16> = None;
+            let mut tracked_launched_by_bridge = false;
+            let mut cdp_active = false;
+            let mut cdp_targets = 0usize;
+            let mut applied: HashMap<String, (String, u64)> = HashMap::new();
+            let mut cached_rev = 0_u64;
+            let mut cached_js = String::new();
+            let mut last_cdp_sync_at: Option<Instant> = None;
+            let mut last_auto_hook_pid: Option<u32> = None;
+            let mut last_auto_hook_at: Option<Instant> = None;
+            let mut prev_logged_state: Option<HookState> = None;
+
+            loop {
+                let running_pid = antigravity::find_running_antigravity_pid();
+                let mut sleep_dur = Duration::from_secs(2);
+
+                if let Some(pid) = running_pid {
+                    if tracked_pid != Some(pid) {
+                        tracked_pid = Some(pid);
+                        pid_first_seen = Instant::now();
+                        pid_seen_wall = SystemTime::now();
+                        applied.clear();
+                        cdp_active = false;
+                        cdp_targets = 0;
+                        last_cdp_sync_at = None;
+
+                        let hook_rec = state
+                            .last_launched_hook
+                            .read()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(rec) = hook_rec
+                            && rec.pid == pid
+                            && rec.proxy_url == state.proxy_url()
+                        {
+                            tracked_cdp_port = rec.cdp_port;
+                            tracked_launched_by_bridge = true;
+                        } else {
+                            tracked_launched_by_bridge = false;
+                            tracked_cdp_port = tokio::task::spawn_blocking(move || {
+                                antigravity::inspect_process_cdp_port(pid)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        }
+                        state
+                            .cdp_port
+                            .store(tracked_cdp_port.unwrap_or(0), Ordering::Release);
+                        state.logs.push(
+                            "bridge",
+                            "INFO",
+                            &format!(
+                                "detected Antigravity (pid={pid}, cdp_port={})",
+                                tracked_cdp_port.map_or_else(|| "none".to_owned(), |p| p.to_string())
+                            ),
                         );
-                        cached_rev = rev;
                     }
-                    match wallpaper::sync_cdp_targets(
-                        &state.http,
-                        port,
-                        &cached_js,
-                        cached_rev,
-                        &mut applied,
-                    )
-                    .await
-                    {
-                        Ok(_) => consecutive_failures = 0,
-                        Err(_) => {
-                            if started.elapsed() >= Duration::from_secs(45) {
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                if consecutive_failures >= 6 {
-                                    break;
+
+                    if let Some(port) = tracked_cdp_port {
+                        let rev = state.wallpaper_rev.load(Ordering::Acquire);
+                        let rev_changed = rev != cached_rev;
+                        if rev_changed {
+                            let snap = state.config_snapshot();
+                            let media_url = state.wallpaper_media_url();
+                            let mascot_url = state.mascot_media_url();
+                            cached_js = wallpaper::build_injection_js(
+                                &snap.wallpaper,
+                                &snap.chat_effects,
+                                state.data_dir(),
+                                Some(&media_url),
+                                Some(&mascot_url),
+                            );
+                            cached_rev = rev;
+                        }
+                        let should_sync = rev_changed
+                            || !cdp_active
+                            || pid_first_seen.elapsed() < Duration::from_secs(30)
+                            || last_cdp_sync_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
+                        if should_sync {
+                            last_cdp_sync_at = Some(Instant::now());
+                            match wallpaper::sync_cdp_targets(
+                                &state.http,
+                                port,
+                                &cached_js,
+                                cached_rev,
+                                &mut applied,
+                            )
+                            .await
+                            {
+                                Ok((live_count, _injected)) => {
+                                    cdp_active = live_count > 0;
+                                    cdp_targets = live_count;
+                                }
+                                Err(_) => {
+                                    if pid_first_seen.elapsed() >= Duration::from_secs(15)
+                                        || last_cdp_sync_at.is_some() && !cdp_active
+                                    {
+                                        cdp_active = false;
+                                        cdp_targets = 0;
+                                    }
                                 }
                             }
                         }
-                    }
-                    let poll_interval = if started.elapsed() < Duration::from_secs(30) {
-                        Duration::from_secs(2)
                     } else {
-                        Duration::from_secs(15)
+                        cdp_active = false;
+                        cdp_targets = 0;
+                    }
+
+                    let min_log_time = if is_initial_scan || tracked_launched_by_bridge {
+                        None
+                    } else {
+                        Some(
+                            pid_seen_wall
+                                .checked_sub(Duration::from_secs(3))
+                                .unwrap_or(pid_seen_wall),
+                        )
                     };
-                    tokio::select! {
-                        _ = state.wallpaper_notify.notified() => {}
-                        _ = tokio::time::sleep(poll_interval) => {}
+                    let (log_route, log_proxy) =
+                        antigravity::inspect_ls_log_since(&state.proxy_url(), min_log_time);
+                    let pid_seen_ms = system_time_ms(pid_seen_wall);
+                    let traffic_hit = state
+                        .traffic
+                        .last_request_ms()
+                        .is_some_and(|ms| ms >= pid_seen_ms.saturating_sub(3000));
+
+                    let proxy_connected = if log_proxy == Some(false) {
+                        Some(false)
+                    } else if log_proxy == Some(true)
+                        || traffic_hit
+                        || tracked_launched_by_bridge
+                        || cdp_active
+                    {
+                        Some(true)
+                    } else if pid_first_seen.elapsed() >= Duration::from_secs(7) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+
+                    let hook_state = if proxy_connected == Some(true) && cdp_active {
+                        HookState::Hooked
+                    } else if proxy_connected == Some(true)
+                        && tracked_cdp_port.is_some()
+                        && pid_first_seen.elapsed() < Duration::from_secs(15)
+                    {
+                        HookState::Hooking
+                    } else if proxy_connected == Some(true) {
+                        HookState::ProxyOnly
+                    } else if proxy_connected == Some(false) {
+                        HookState::Unhooked
+                    } else {
+                        HookState::Hooking
+                    };
+
+                    if prev_logged_state != Some(hook_state) {
+                        state.logs.push(
+                            "bridge",
+                            "INFO",
+                            &format!("Antigravity hook state -> {hook_state:?} (pid={pid})"),
+                        );
+                        prev_logged_state = Some(hook_state);
+                    }
+
+                    let cfg = state.config_snapshot();
+                    let visuals_need_cdp = visuals_require_cdp(&cfg, state.data_dir());
+                    let should_auto_hook = cfg.auto_hook_antigravity
+                        && !state.launch_in_flight.load(Ordering::Acquire)
+                        && last_auto_hook_pid != Some(pid)
+                        && last_auto_hook_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        && (hook_state == HookState::Unhooked
+                            || (hook_state == HookState::ProxyOnly && visuals_need_cdp));
+
+                    if let Ok(mut mon) = state.live_monitor.write() {
+                        mon.running = true;
+                        mon.pid = Some(pid);
+                        mon.hook_state = if should_auto_hook {
+                            HookState::Hooking
+                        } else {
+                            hook_state
+                        };
+                        mon.proxy_connected = proxy_connected;
+                        mon.detected_log_route = log_route;
+                        mon.cdp_port = tracked_cdp_port;
+                        mon.cdp_active = cdp_active;
+                        mon.cdp_targets = cdp_targets;
+                    }
+
+                    if should_auto_hook {
+                        last_auto_hook_pid = Some(pid);
+                        last_auto_hook_at = Some(Instant::now());
+                        state.logs.push(
+                            "bridge",
+                            "INFO",
+                            &format!("auto-hooking Antigravity (pid={pid}, prev={hook_state:?})"),
+                        );
+                        let launch_state = Arc::clone(&state);
+                        match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app())
+                            .await
+                        {
+                            Ok(Ok(exe)) => {
+                                state.logs.push(
+                                    "bridge",
+                                    "INFO",
+                                    &format!("auto-hooked Antigravity cleanly: {exe}"),
+                                );
+                                sleep_dur = Duration::from_millis(700);
+                            }
+                            Ok(Err(err)) => {
+                                state.logs.push(
+                                    "bridge",
+                                    "WARN",
+                                    &format!("auto-hook failed: {err}"),
+                                );
+                            }
+                            Err(err) => {
+                                state.logs.push(
+                                    "bridge",
+                                    "WARN",
+                                    &format!("auto-hook task error: {err}"),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    if tracked_pid.take().is_some() {
+                        state.logs.push("bridge", "INFO", "Antigravity stopped (OFF)");
+                    }
+                    tracked_cdp_port = None;
+                    tracked_launched_by_bridge = false;
+                    cdp_active = false;
+                    cdp_targets = 0;
+                    applied.clear();
+                    last_cdp_sync_at = None;
+                    prev_logged_state = None;
+                    state.cdp_port.store(0, Ordering::Release);
+                    if let Ok(mut mon) = state.live_monitor.write() {
+                        *mon = LiveMonitorSnapshot::default();
                     }
                 }
-                if state.cdp_generation.load(Ordering::Acquire) == cdp_gen {
-                    state.cdp_port.store(0, Ordering::Release);
-                }
-            });
-        } else {
-            self.cdp_port.store(0, Ordering::Release);
-        }
 
-        Ok(exe)
+                is_initial_scan = false;
+                tokio::select! {
+                    _ = state.wallpaper_notify.notified() => {}
+                    _ = state.shutdown.notified() => break,
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+        });
     }
 
     /// Whether `/api/*` enforces the local session cookie.
@@ -575,6 +806,30 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
         })
         .await?;
     Ok(())
+}
+
+fn visuals_require_cdp(cfg: &BridgeConfig, data_dir: &Path) -> bool {
+    let has_wallpaper = cfg.wallpaper.enabled
+        && cfg
+            .wallpaper
+            .filename
+            .as_deref()
+            .and_then(|name| wallpaper::wallpaper_path(data_dir, name))
+            .is_some_and(|p| p.is_file());
+    let has_mascot = cfg.chat_effects.mascot_enabled
+        && cfg
+            .chat_effects
+            .mascot_filename
+            .as_deref()
+            .and_then(|name| wallpaper::wallpaper_path(data_dir, name))
+            .is_some_and(|p| p.is_file());
+    has_wallpaper || has_mascot || cfg.chat_effects.particle_preset != ChatParticlePreset::Native
+}
+
+fn system_time_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn random_hex(num_bytes: usize) -> String {

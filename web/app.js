@@ -9,6 +9,7 @@
       'mode.account': 'Account',
       'action.launch': 'Launch Antigravity',
       'action.relaunch': 'Relaunch Antigravity',
+      'action.hookNow': 'Hook Antigravity',
       'action.switchRemote': 'Switch to Remote',
       'action.refresh': 'Refresh',
       'action.clear': 'Clear',
@@ -89,6 +90,8 @@
       'col.status': 'Status',
       'col.speed': 'Speed',
       'adv.title': 'Custom Rules & Overrides',
+      'opt.autoHook': 'Auto-hook Antigravity when launched directly',
+      'opt.autoHookSub': 'Automatically restart and attach bridge + visual hooks if Antigravity starts without agy-bridge.',
       'opt.autoMap': 'Auto-match models with the same name to Remote',
       'opt.autoMapSub': 'Route native Antigravity models automatically when your remote server has the exact same ID.',
       'opt.groupThinkingSub': 'Collapse Low / Medium / High variants into one submenu entry in Antigravity.',
@@ -191,12 +194,25 @@
       'set.agyDesc': 'Launch Antigravity connected to this bridge without modifying its app files.',
       'set.export': 'Export Config',
       'set.status': 'Status',
+      'set.hookStatus': 'Hook Status',
+      'set.running': 'Running',
+      'set.stopped': 'Stopped',
       'set.version': 'Version',
       'set.exe': 'App Path',
       'set.route': 'Account Route',
       'set.proxyConn': 'Bridge Connection',
       'set.connOk': 'Connected via bridge',
-      'set.connBypass': 'Bypassing bridge (relaunch needed)',
+      'set.connBypass': 'Bypassing bridge (unhooked)',
+      'hook.off': 'Antigravity: OFF',
+      'hook.hooked': 'ON · Hooked',
+      'hook.proxy_only': 'ON · Proxy only',
+      'hook.unhooked': 'ON · Unhooked',
+      'hook.hooking': 'Hooking...',
+      'hook.detail.off': 'Antigravity is not running',
+      'hook.detail.hooked': 'Proxy + Visual/CDP attached',
+      'hook.detail.proxy_only': 'Proxy attached (no CDP debugger port)',
+      'hook.detail.unhooked': 'Bypassing bridge (relaunch to hook)',
+      'hook.detail.hooking': 'Attaching bridge & CDP...',
       'set.bridgeUrl': 'Bridge Address',
       'set.detected': 'Detected',
       'set.notFound': 'Not found',
@@ -242,6 +258,7 @@
       'mode.account': 'Tài khoản',
       'action.launch': 'Mở Antigravity',
       'action.relaunch': 'Mở lại qua Bridge',
+      'action.hookNow': 'Hook Antigravity',
       'action.switchRemote': 'Bật lại Remote',
       'action.refresh': 'Làm mới',
       'action.clear': 'Xóa',
@@ -322,6 +339,8 @@
       'col.status': 'Mã',
       'col.speed': 'Tốc độ',
       'adv.title': 'Quy tắc tùy chỉnh',
+      'opt.autoHook': 'Tự động hook khi Antigravity tự mở bên ngoài',
+      'opt.autoHookSub': 'Tự khởi động lại và gắn bridge + hiệu ứng nền/mascot nếu Antigravity đang chạy mà chưa đi qua agy-bridge.',
       'opt.autoMap': 'Tự động khớp model trùng tên sang Remote',
       'opt.autoMapSub': 'Tự động điều hướng sang Remote khi server ngoài có đúng mã model mà Antigravity gọi.',
       'opt.groupThinkingSub': 'Gom các bản Low / Medium / High thành một mục chọn mức thinking trong menu Antigravity.',
@@ -424,12 +443,25 @@
       'set.agyDesc': 'Mở Antigravity kết nối sẵn qua cầu nối mà không chỉnh sửa file cài đặt.',
       'set.export': 'Xuất cấu hình',
       'set.status': 'Trạng thái',
+      'set.hookStatus': 'Trạng thái Hook',
+      'set.running': 'Đang chạy',
+      'set.stopped': 'Đã tắt (OFF)',
       'set.version': 'Phiên bản',
       'set.exe': 'Đường dẫn app',
       'set.route': 'Tuyến tài khoản',
       'set.proxyConn': 'Kết nối Bridge',
       'set.connOk': 'Đang đi qua Bridge',
-      'set.connBypass': 'Đang đi thẳng Google (cần mở lại)',
+      'set.connBypass': 'Đang đi thẳng Google (chưa hook)',
+      'hook.off': 'Antigravity: Tắt',
+      'hook.hooked': 'ON · Đã hook',
+      'hook.proxy_only': 'ON · Chỉ Proxy (thiếu CDP)',
+      'hook.unhooked': 'ON · Chưa hook',
+      'hook.hooking': 'Đang hook...',
+      'hook.detail.off': 'Antigravity đang tắt',
+      'hook.detail.hooked': 'Đã nối Proxy + CDP nền/mascot',
+      'hook.detail.proxy_only': 'Đã nối Proxy (chưa có cổng CDP)',
+      'hook.detail.unhooked': 'Chưa đi qua Bridge (bấm Hook hoặc bật tự động)',
+      'hook.detail.hooking': 'Đang gắn Proxy & CDP...',
       'set.bridgeUrl': 'Địa chỉ cầu nối',
       'set.detected': 'Đã tìm thấy',
       'set.notFound': 'Chưa tìm thấy',
@@ -484,6 +516,8 @@
   let showUnusedBgMismatches = false;
   let antigravityPollTick = 0;
   let cdpActive = false;
+  let agyRunning = false;
+  let latestAntigravity = null;
   let wallpaperImageRev = 1;
   let mascotImageRev = 1;
   let setupDismissed = localStorage.getItem('agy_bridge_setup_dismissed') === '1';
@@ -1702,31 +1736,83 @@
     } catch { /* ignore transient poll failures */ }
   }
 
-  async function refreshAntigravity() {
-    try {
-      const st = await api('/api/antigravity');
-      const agySummary = $('st-agy-summary');
-      if (agySummary) {
-        agySummary.textContent = st.found
-          ? (st.version ? `${t('set.detected')} · v${st.version}` : t('set.detected'))
-          : t('set.notFound');
-      }
-      if ($('st-exe')) $('st-exe').textContent = st.executable || '—';
-      const connEl = $('st-proxy-conn');
-      if (connEl) {
-        connEl.textContent = st.proxyConnected === true
+  function renderAntigravityLive(st) {
+    if (!st) return;
+    latestAntigravity = st;
+    agyRunning = !!st.running;
+    cdpActive = !!st.cdpActive;
+
+    const hs = st.hookState || (st.running ? (st.proxyConnected === false ? 'unhooked' : (st.cdpActive ? 'hooked' : 'proxy_only')) : 'off');
+    const badge = $('agy-live-badge');
+    const liveText = $('agy-live-text');
+    if (badge && liveText) {
+      badge.className = 'badge';
+      if (hs === 'hooked') badge.classList.add('badge-ok');
+      else if (hs === 'unhooked') badge.classList.add('badge-offline');
+      else if (hs === 'proxy_only' || hs === 'hooking') badge.classList.add('badge-warn');
+      else badge.classList.add('badge-neutral');
+      if (hs === 'hooking') badge.classList.add('is-hooking');
+
+      liveText.textContent = t(`hook.${hs}`);
+      const parts = [t(`hook.detail.${hs}`)];
+      if (st.pid) parts.push(`PID ${st.pid}`);
+      if (st.cdpPort) parts.push(`CDP :${st.cdpPort}`);
+      if (st.cdpTargets) parts.push(`${st.cdpTargets} window(s)`);
+      badge.title = parts.join(' · ');
+    }
+
+    const launchBtn = $('btn-launch');
+    if (launchBtn) {
+      launchBtn.textContent = hs === 'unhooked' || hs === 'proxy_only'
+        ? t('action.hookNow')
+        : hs === 'hooked' || hs === 'hooking'
+          ? t('action.relaunch')
+          : t('action.launch');
+    }
+
+    const agySummary = $('st-agy-summary');
+    if (agySummary) {
+      const stateLabel = st.running ? `${t('set.running')} (PID ${st.pid ?? '?'})` : t('set.stopped');
+      const verLabel = st.found
+        ? (st.version ? `v${st.version}` : t('set.detected'))
+        : t('set.notFound');
+      agySummary.textContent = `${stateLabel} · ${verLabel}`;
+    }
+
+    const hookEl = $('st-hook-status');
+    if (hookEl) {
+      const cdpPart = st.cdpActive
+        ? ` · CDP :${st.cdpPort || '?'} (${st.cdpTargets || 0})`
+        : '';
+      hookEl.textContent = `${t(`hook.detail.${hs}`)}${cdpPart}`;
+    }
+
+    if ($('st-exe')) $('st-exe').textContent = st.executable || '—';
+    const connEl = $('st-proxy-conn');
+    if (connEl) {
+      connEl.textContent = !st.running
+        ? '—'
+        : st.proxyConnected === true
           ? t('set.connOk')
           : st.proxyConnected === false
             ? t('set.connBypass')
-            : '—';
-      }
-      cdpActive = !!st.cdpActive;
-      renderWallpaper();
-      $('proxy-bypass-banner')?.classList.toggle('hidden', st.proxyConnected !== false);
-      if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
-        $('route-badge').textContent = st.detectedLogRoute;
-        $('route-badge').classList.remove('hidden');
-      }
+            : t('hook.hooking');
+    }
+
+    $('proxy-bypass-banner')?.classList.toggle('hidden', !(st.running && (hs === 'unhooked' || st.proxyConnected === false)));
+    if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
+      $('route-badge').textContent = st.detectedLogRoute;
+      $('route-badge').classList.remove('hidden');
+    }
+
+    renderWallpaper();
+    renderChatEffects();
+  }
+
+  async function refreshAntigravity() {
+    try {
+      const st = await api('/api/antigravity');
+      renderAntigravityLive(st);
     } catch { /* ignore */ }
   }
 
@@ -2009,7 +2095,7 @@
     if ($('wp-blur')) $('wp-blur').value = blur;
     if ($('wp-blur-val')) $('wp-blur-val').textContent = `${blur}px`;
     if ($('wp-relaunch-hint')) {
-      $('wp-relaunch-hint').classList.toggle('hidden', !(wp.enabled && hasImg && !cdpActive));
+      $('wp-relaunch-hint').classList.toggle('hidden', !(wp.enabled && hasImg && agyRunning && !cdpActive));
     }
   }
 
@@ -2059,12 +2145,13 @@
 
     const activeNeedsCdp = (fx.mascotEnabled && hasMascot) || preset !== 'native';
     if ($('fx-relaunch-hint')) {
-      $('fx-relaunch-hint').classList.toggle('hidden', !(activeNeedsCdp && !cdpActive));
+      $('fx-relaunch-hint').classList.toggle('hidden', !(activeNeedsCdp && agyRunning && !cdpActive));
     }
   }
 
   function renderSettings() {
     if (!config) return;
+    if ($('chk-auto-hook')) $('chk-auto-hook').checked = config.autoHookAntigravity !== false;
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
@@ -2116,6 +2203,7 @@
       localStorage.setItem('agy_bridge_lang', lang);
       applyStaticI18n();
       renderAll();
+      if (latestAntigravity) renderAntigravityLive(latestAntigravity);
       refreshAntigravity();
       if (logsOpen) refreshLogs();
     });
@@ -2148,9 +2236,11 @@
     try {
       const res = await api('/api/antigravity/launch', { method: 'POST' });
       cdpActive = !!res.cdpActive;
+      agyRunning = true;
       renderWallpaper();
       renderChatEffects();
       showToast(`Launched ${res.executable}`);
+      setTimeout(refreshAntigravity, 1200);
       setTimeout(refreshAntigravity, 3500);
     } catch (err) { showToast(err.message); }
   }
@@ -2217,6 +2307,14 @@
     renderMismatchCard();
   });
 
+  $('chk-auto-hook')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.autoHookAntigravity = e.target.checked;
+    try {
+      await saveConfig(next);
+      setTimeout(refreshAntigravity, 600);
+    } catch (err) { showToast(err.message); }
+  });
   $('chk-auto-map').addEventListener('change', async (e) => {
     const next = structuredClone(config);
     next.autoMapNative = e.target.checked;
@@ -2434,7 +2532,7 @@
       if ((config.wallpaper?.blurPx || 0) > 0 && isStaticImageFilename(config.wallpaper?.filename)) {
         await renderAndUploadBlurredImage(config.wallpaper.blurPx).catch(() => {});
       }
-      showToast(cdpActive ? t('toast.saved') : t('wp.savedHint'));
+      showToast(cdpActive || !agyRunning ? t('toast.saved') : t('wp.savedHint'));
     } catch (err) {
       showToast(err.message);
     }
@@ -2457,7 +2555,7 @@
     next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
     next.wallpaper.enabled = e.target.checked;
     try {
-      await saveConfig(next, e.target.checked && !cdpActive ? t('wp.savedHint') : t('toast.saved'));
+      await saveConfig(next, e.target.checked && agyRunning && !cdpActive ? t('wp.savedHint') : t('toast.saved'));
     } catch (err) {
       showToast(err.message);
     }
@@ -2506,7 +2604,7 @@
       mascotImageRev += 1;
       config = data;
       renderSettings();
-      showToast(cdpActive ? t('toast.saved') : t('fx.savedHint'));
+      showToast(cdpActive || !agyRunning ? t('toast.saved') : t('fx.savedHint'));
     } catch (err) {
       showToast(err.message);
     }
@@ -2529,7 +2627,7 @@
   ].forEach(({ id, field, hintOnEnable }) => {
     $(id)?.addEventListener('change', (e) => {
       const checked = e.target.checked;
-      const msg = hintOnEnable && checked && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+      const msg = hintOnEnable && checked && agyRunning && !cdpActive ? t('fx.savedHint') : t('toast.saved');
       saveChatEffectsUpdate((fx) => { fx[field] = checked; }, msg);
     });
   });
@@ -2552,7 +2650,7 @@
 
   $('fx-preset')?.addEventListener('change', (e) => {
     const val = e.target.value;
-    const msg = val !== 'native' && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+    const msg = val !== 'native' && agyRunning && !cdpActive ? t('fx.savedHint') : t('toast.saved');
     saveChatEffectsUpdate((fx) => { fx.particlePreset = val; }, msg);
   });
   $('fx-color')?.addEventListener('change', (e) => {
@@ -2582,7 +2680,7 @@
       if (activeTab === 'routing' || activeTab === 'activity') refreshTraffic();
       if (activeTab === 'routing') refreshNativeModels();
       if (activeTab === 'activity' && logsOpen) refreshLogs();
-      antigravityPollTick = (antigravityPollTick + 1) % 5;
+      antigravityPollTick = (antigravityPollTick + 1) % 2;
       if (antigravityPollTick === 0) refreshAntigravity();
     }
   }, 2000);

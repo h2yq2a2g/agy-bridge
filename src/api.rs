@@ -162,12 +162,15 @@ pub async fn put_config(
     let existing = state.config_snapshot();
     let visual_changed =
         incoming.wallpaper != existing.wallpaper || incoming.chat_effects != existing.chat_effects;
+    let auto_hook_changed = incoming.auto_hook_antigravity != existing.auto_hook_antigravity;
     ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
     if let Err(err) = state.update_config(incoming) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     if visual_changed {
         state.bump_wallpaper_rev();
+    } else if auto_hook_changed {
+        state.notify_monitor();
     }
     let saved = state.config_snapshot();
     Json(saved.redacted()).into_response()
@@ -590,30 +593,50 @@ pub async fn install_update(
     }
 }
 
-/// `GET /api/antigravity` — inspect local Antigravity Desktop install and proxy URL.
+/// `GET /api/antigravity` — inspect local Antigravity Desktop install and live hook telemetry.
 pub async fn get_antigravity(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
     let cfg = state.config_snapshot();
     let mut status = detect_status(cfg.antigravity_resources.as_deref(), &state.proxy_url());
-    status.cdp_active = state.cdp_port() != 0;
+    let live = state.live_antigravity_snapshot();
+    status.running = live.running;
+    status.pid = live.pid;
+    status.hook_state = live.hook_state;
+    status.cdp_port = live.cdp_port;
+    status.cdp_active = live.cdp_active;
+    status.cdp_targets = live.cdp_targets;
+    status.auto_hook = cfg.auto_hook_antigravity;
+    if live.running {
+        status.proxy_connected = live.proxy_connected;
+        if live.detected_log_route.is_some() {
+            status.detected_log_route = live.detected_log_route;
+        }
+    }
     Json(status).into_response()
 }
 
-/// `POST /api/antigravity/launch` — launch Antigravity Desktop with 0-patch proxy env vars.
+/// `POST /api/antigravity/launch` — launch Antigravity Desktop with 0-patch proxy env vars and CDP.
 pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    match state.launch_antigravity_app() {
-        Ok(exe) => Json(json!({
-            "ok": true,
-            "executable": exe,
-            "cdpActive": state.cdp_port() != 0
-        }))
-        .into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    let launch_state = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app()).await {
+        Ok(Ok(exe)) => {
+            let live = state.live_antigravity_snapshot();
+            Json(json!({
+                "ok": true,
+                "executable": exe,
+                "cdpActive": live.cdp_active,
+                "cdpPort": live.cdp_port,
+                "hookState": live.hook_state,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("launch task failed: {err}")),
     }
 }
 

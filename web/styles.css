@@ -621,6 +621,30 @@ select.qr-model {
   border-color: #5c4f37;
 }
 
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.badge-ok .live-dot { background: #5cc992; }
+.badge-warn .live-dot { background: #e3b341; }
+.badge-offline .live-dot { background: #e06c75; }
+.badge-neutral .live-dot { background: var(--ink-muted); }
+
+.badge.is-hooking .live-dot {
+  animation: live-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
+  border-color: #5c4f37;
+}
+
 .rule-chip-exact {
   background: #1d2a24;
   border-color: #324f42;

@@ -1,5 +1,6 @@
 //! Antigravity Desktop installation detection, 0-patch launcher, and log diagnostics.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::net::TcpListener;
@@ -9,14 +10,58 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{BridgeError, Result};
 use crate::logs::RuntimeLog;
 
 static LAUNCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+const RUNTIME_HOOK_FILE: &str = "runtime_hook.json";
 
-/// Detected Antigravity Desktop installation details.
+/// Live bridge attachment state for the running Antigravity Desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookState {
+    #[default]
+    Off,
+    Hooked,
+    ProxyOnly,
+    Unhooked,
+    Hooking,
+}
+
+/// Process details returned when launching Antigravity Desktop.
+#[derive(Debug, Clone)]
+pub struct LaunchResult {
+    pub executable: String,
+    pub pid: u32,
+}
+
+/// Persisted hook metadata so an `agy-bridge` restart can re-attach to a running Antigravity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeHookRecord {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
+    pub proxy_url: String,
+    pub launched_at_ms: u64,
+}
+
+/// Latest Antigravity process and hook status maintained by the background monitor.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMonitorSnapshot {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub hook_state: HookState,
+    pub proxy_connected: Option<bool>,
+    pub detected_log_route: Option<String>,
+    pub cdp_port: Option<u16>,
+    pub cdp_active: bool,
+    pub cdp_targets: usize,
+}
+
+/// Detected Antigravity Desktop installation details and live hook telemetry.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityStatus {
@@ -25,9 +70,17 @@ pub struct AntigravityStatus {
     pub resources_dir: Option<String>,
     pub version: Option<String>,
     pub has_asar: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub hook_state: HookState,
     pub detected_log_route: Option<String>,
     pub proxy_connected: Option<bool>,
     pub cdp_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
+    pub cdp_targets: usize,
+    pub auto_hook: bool,
     pub proxy_url: String,
 }
 
@@ -52,9 +105,15 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             resources_dir: Some(resources.display().to_string()),
             version,
             has_asar: resources.join("app.asar").is_file(),
+            running: false,
+            pid: None,
+            hook_state: HookState::Off,
             detected_log_route: log_route,
             proxy_connected,
             cdp_active: false,
+            cdp_port: None,
+            cdp_targets: 0,
+            auto_hook: true,
             proxy_url: proxy_url.to_owned(),
         },
         None => AntigravityStatus {
@@ -63,9 +122,15 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             resources_dir: None,
             version: None,
             has_asar: false,
+            running: false,
+            pid: None,
+            hook_state: HookState::Off,
             detected_log_route: log_route,
             proxy_connected,
             cdp_active: false,
+            cdp_port: None,
+            cdp_targets: 0,
+            auto_hook: true,
             proxy_url: proxy_url.to_owned(),
         },
     }
@@ -98,12 +163,171 @@ pub fn launch_with_proxy_with_logs(
 ///
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
+/// Persist the latest bridge launch PID & CDP port so restarts can seamlessly re-attach.
+pub fn save_runtime_hook(data_dir: &Path, record: &RuntimeHookRecord) {
+    let Ok(json) = serde_json::to_string_pretty(record) else {
+        return;
+    };
+    let _ = fs::create_dir_all(data_dir);
+    let target = data_dir.join(RUNTIME_HOOK_FILE);
+    let tmp = data_dir.join(format!("{RUNTIME_HOOK_FILE}.tmp"));
+    if fs::write(&tmp, format!("{json}\n")).is_ok()
+        && fs::rename(&tmp, &target).is_err()
+    {
+        let _ = fs::remove_file(&target);
+        let _ = fs::rename(&tmp, &target);
+    }
+}
+
+/// Load persisted launch PID & CDP port metadata if available.
+#[must_use]
+pub fn load_runtime_hook(data_dir: &Path) -> Option<RuntimeHookRecord> {
+    let raw = fs::read_to_string(data_dir.join(RUNTIME_HOOK_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Choose the root Electron `Antigravity.exe` PID from `(pid, parent_pid)` tuples.
+#[must_use]
+pub fn select_main_antigravity_pid(agy_procs: &[(u32, u32)], ls_parents: &HashSet<u32>) -> Option<u32> {
+    if agy_procs.is_empty() {
+        return None;
+    }
+    if let Some(&(pid, _)) = agy_procs.iter().find(|&&(pid, _)| ls_parents.contains(&pid)) {
+        return Some(pid);
+    }
+    let agy_pids: HashSet<u32> = agy_procs.iter().map(|&(pid, _)| pid).collect();
+    let agy_parents: HashSet<u32> = agy_procs.iter().map(|&(_, ppid)| ppid).collect();
+    if let Some(&(pid, _)) = agy_procs.iter().find(|&&(pid, _)| agy_parents.contains(&pid)) {
+        return Some(pid);
+    }
+    agy_procs
+        .iter()
+        .copied()
+        .filter(|&(_, ppid)| !agy_pids.contains(&ppid))
+        .map(|(pid, _)| pid)
+        .min()
+        .or_else(|| agy_procs.iter().map(|&(pid, _)| pid).min())
+}
+
+/// Detect whether Antigravity Desktop is currently running and return its main Electron PID.
+#[must_use]
+pub fn find_running_antigravity_pid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        #[expect(
+            unsafe_code,
+            reason = "Win32 ToolHelp process snapshot enumerates running Antigravity.exe without spawning shell processes"
+        )]
+        // SAFETY: Snapshot handle is checked against INVALID_HANDLE_VALUE, PROCESSENTRY32W.dwSize is initialized before FFI calls, and handle is closed cleanly.
+        let (agy_procs, ls_parents) = unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            }
+            let mut agy: Vec<(u32, u32)> = Vec::new();
+            let mut ls: HashSet<u32> = HashSet::new();
+            if Process32FirstW(snap, &raw mut entry) != 0 {
+                loop {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    if exe_name.eq_ignore_ascii_case("antigravity.exe") {
+                        agy.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    } else if exe_name.eq_ignore_ascii_case("language_server.exe") {
+                        ls.insert(entry.th32ParentProcessID);
+                    }
+                    if Process32NextW(snap, &raw mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            (agy, ls)
+        };
+        select_main_antigravity_pid(&agy_procs, &ls_parents)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Extract `--remote-debugging-port=<N>` from a process command line if present.
+#[must_use]
+pub fn parse_cdp_port_from_cmdline(cmdline: &str) -> Option<u16> {
+    let needle = "--remote-debugging-port=";
+    let (_, rest) = cmdline.split_once(needle)?;
+    let digits: String = rest
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Perform a one-shot command-line inspection for `pid` to recover its loopback CDP port.
+#[must_use]
+pub fn inspect_process_cdp_port(pid: u32) -> Option<u16> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_cdp_port_from_cmdline(&stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Launch Antigravity Desktop silently with proxy env vars, optional logs, and optional loopback CDP port.
+///
+/// # Errors
+/// Returns [`BridgeError::Antigravity`] if launching Antigravity fails.
 pub fn launch_with_proxy_options(
     explicit_resources: Option<&str>,
     proxy_url: &str,
     logs: Option<Arc<RuntimeLog>>,
     cdp_port: Option<u16>,
 ) -> Result<String> {
+    launch_with_proxy_detailed(explicit_resources, proxy_url, logs, cdp_port).map(|r| r.executable)
+}
+
+/// Launch Antigravity Desktop silently and return both executable path and child PID.
+///
+/// # Errors
+/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
+pub fn launch_with_proxy_detailed(
+    explicit_resources: Option<&str>,
+    proxy_url: &str,
+    logs: Option<Arc<RuntimeLog>>,
+    cdp_port: Option<u16>,
+) -> Result<LaunchResult> {
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
             "Antigravity Desktop executable not found; set antigravityResources in config".to_owned(),
@@ -161,6 +385,7 @@ pub fn launch_with_proxy_options(
     let mut child = cmd
         .spawn()
         .map_err(|e| BridgeError::Antigravity(format!("failed to launch {}: {e}", exe.display())))?;
+    let child_pid = child.id();
 
     if let Some(log_buf) = logs {
         log_buf.push("bridge", "INFO", &format!("launched {} -> {proxy_url}", exe.display()));
@@ -193,7 +418,10 @@ pub fn launch_with_proxy_options(
         }
     }
 
-    Ok(exe.display().to_string())
+    Ok(LaunchResult {
+        executable: exe.display().to_string(),
+        pid: child_pid,
+    })
 }
 
 fn open_child_log_pair(stream_name: &str) -> Option<(File, File)> {
@@ -361,9 +589,25 @@ fn probe_install_root(root: &Path) -> Option<(PathBuf, PathBuf, Option<String>)>
 }
 
 fn inspect_ls_log(proxy_url: &str) -> (Option<String>, Option<bool>) {
+    inspect_ls_log_since(proxy_url, None)
+}
+
+/// Inspect Antigravity's `language_server.log`, returning `(None, None)` if the file predates `min_mtime`.
+#[must_use]
+pub fn inspect_ls_log_since(
+    proxy_url: &str,
+    min_mtime: Option<SystemTime>,
+) -> (Option<String>, Option<bool>) {
     let Some(log_path) = default_ls_log_path() else {
         return (None, None);
     };
+    if let Some(since) = min_mtime
+        && let Ok(meta) = fs::metadata(&log_path)
+        && let Ok(modified) = meta.modified()
+        && modified < since
+    {
+        return (None, None);
+    }
     let Ok(raw) = fs::read_to_string(log_path) else {
         return (None, None);
     };
@@ -383,7 +627,7 @@ fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<boo
     let mut detected_route: Option<String> = None;
     let mut proxy_connected: Option<bool> = None;
 
-    for line in raw.lines().rev().take(250) {
+    for line in raw.lines().rev().take(3000) {
         if detected_route.is_none() {
             if line.contains("CCPA routed this account to AICode")
                 || line.contains("UseAICodeMendel routing switch changed: false -> true")
@@ -393,23 +637,30 @@ fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<boo
                 detected_route = Some("cloud_code".to_owned());
             }
         }
-        if proxy_connected.is_none()
-            && let Some((_, rest)) = line.split_once("URL: ")
-            && let Some(token) = rest.split_whitespace().next()
-        {
-            if !proxy_base.is_empty()
-                && (token.starts_with(proxy_base)
-                    || alt_proxy_base
-                        .as_deref()
-                        .is_some_and(|alt| token.starts_with(alt)))
-            {
-                proxy_connected = Some(true);
-            } else if token.contains("cloudcode-pa.googleapis.com")
-                || token.contains("aicode.googleapis.com")
-                || token.contains("businessaicode.googleapis.com")
-                || token.contains("generativelanguage.googleapis.com")
-            {
-                proxy_connected = Some(false);
+        if proxy_connected.is_none() {
+            let candidate = line
+                .split_once("URL: ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .or_else(|| {
+                    line.split_once("UpdateEndpointURL called with CLOUD_CODE_URL: ")
+                        .and_then(|(_, rest)| rest.trim().trim_matches('"').split_whitespace().next())
+                });
+            if let Some(token) = candidate {
+                let clean = token.trim_matches(['"', '\'']);
+                if !proxy_base.is_empty()
+                    && (clean.starts_with(proxy_base)
+                        || alt_proxy_base
+                            .as_deref()
+                            .is_some_and(|alt| clean.starts_with(alt)))
+                {
+                    proxy_connected = Some(true);
+                } else if clean.contains("cloudcode-pa.googleapis.com")
+                    || clean.contains("aicode.googleapis.com")
+                    || clean.contains("businessaicode.googleapis.com")
+                    || clean.contains("generativelanguage.googleapis.com")
+                {
+                    proxy_connected = Some(false);
+                }
             }
         }
         if detected_route.is_some() && proxy_connected.is_some() {
@@ -518,5 +769,64 @@ mod tests {
             inspect_ls_log_str("unrelated log line", "http://127.0.0.1:24190"),
             (None, None)
         );
+
+        let mut noisy = String::from(
+            "I1209 UpdateEndpointURL called with CLOUD_CODE_URL: \"http://127.0.0.1:24190\"\n",
+        );
+        for i in 0..400 {
+            noisy.push_str(&format!("W1209 extract_searchable_content.go:{i} noise\n"));
+        }
+        assert_eq!(
+            inspect_ls_log_str(&noisy, "http://127.0.0.1:24190"),
+            (None, Some(true))
+        );
+    }
+
+    #[test]
+    fn select_main_antigravity_pid_picks_browser_root_over_renderer_and_sidecar() {
+        let agy_procs = vec![
+            (10172, 13744), // main Electron browser
+            (16068, 10172), // gpu
+            (12864, 10172), // renderer
+            (17244, 2272),  // sidecar/MCP child
+        ];
+        let mut ls_parents = HashSet::new();
+        ls_parents.insert(10172);
+        assert_eq!(select_main_antigravity_pid(&agy_procs, &ls_parents), Some(10172));
+
+        let no_ls = HashSet::new();
+        assert_eq!(select_main_antigravity_pid(&agy_procs, &no_ls), Some(10172));
+        assert_eq!(select_main_antigravity_pid(&[], &no_ls), None);
+    }
+
+    #[test]
+    fn parse_cdp_port_from_cmdline_extracts_valid_ports() {
+        assert_eq!(
+            parse_cdp_port_from_cmdline(
+                r#""C:\Antigravity.exe" --remote-debugging-port=54653 --remote-debugging-address=127.0.0.1"#
+            ),
+            Some(54653)
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port=0"),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --other-flag"),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_hook_record_round_trips_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec = RuntimeHookRecord {
+            pid: 10172,
+            cdp_port: Some(54653),
+            proxy_url: "http://127.0.0.1:24190".to_owned(),
+            launched_at_ms: 1_765_000_000_000,
+        };
+        save_runtime_hook(dir.path(), &rec);
+        assert_eq!(load_runtime_hook(dir.path()), Some(rec));
     }
 }
