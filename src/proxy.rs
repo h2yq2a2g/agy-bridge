@@ -16,7 +16,8 @@ use tracing::{debug, info, warn};
 
 use crate::AppState;
 use crate::catalog::{
-    extract_native_catalog_models, is_background_model, merge_catalog, merge_orchestrator_roles,
+    extract_native_catalog_models, is_background_model, merge_catalog_with_icons,
+    merge_orchestrator_roles,
 };
 use crate::config::{AuthStyle, BridgeConfig, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route};
@@ -223,7 +224,9 @@ async fn handle_cloud_code_catalog(
                 && let Ok(mut doc) = serde_json::from_slice::<Value>(&cached)
             {
                 warn!(error = %err, "catalog decode failed, serving cached catalog + remote models");
-                let slots = merge_catalog(&mut doc, &cfg);
+                let cached_icons = state.catalog_icons();
+                let saved_slots = state.catalog_slots();
+                let (slots, _) = merge_catalog_with_icons(&mut doc, &cfg, Some(&cached_icons), Some(&saved_slots));
                 state.set_catalog_slots(slots);
                 return cached_json_response(
                     &state,
@@ -260,7 +263,10 @@ async fn handle_cloud_code_catalog(
     state.set_cached_native_catalog(&raw);
     let native_entries = extract_native_catalog_models(&doc);
     state.traffic.record_native_catalog(&native_entries);
-    let slots = merge_catalog(&mut doc, &cfg);
+    let cached_icons = state.catalog_icons();
+    let saved_slots = state.catalog_slots();
+    let (slots, live_icons) = merge_catalog_with_icons(&mut doc, &cfg, Some(&cached_icons), Some(&saved_slots));
+    state.merge_catalog_icons(&live_icons);
     state.set_catalog_slots(slots);
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
@@ -293,7 +299,9 @@ fn fallback_catalog_response(
         .cached_native_catalog()
         .and_then(|cached| serde_json::from_slice::<Value>(&cached).ok())
         .unwrap_or_else(|| json!({ "models": {}, "agentModelSorts": [] }));
-    let slots = merge_catalog(&mut doc, cfg);
+    let cached_icons = state.catalog_icons();
+    let saved_slots = state.catalog_slots();
+    let (slots, _) = merge_catalog_with_icons(&mut doc, cfg, Some(&cached_icons), Some(&saved_slots));
     state.set_catalog_slots(slots);
     let bytes = serde_json::to_vec(&doc).unwrap_or_else(|_| b"{\"models\":{}}".to_vec());
     cached_json_response(

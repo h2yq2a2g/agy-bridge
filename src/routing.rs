@@ -276,12 +276,29 @@ fn apply_rule(
     }
 }
 
+fn is_image_model(upstream_lower: &str) -> bool {
+    ["image", "imagen", "nano-banana"]
+        .iter()
+        .any(|kw| upstream_lower.contains(kw))
+}
+
 /// Return `true` when `upstream_lower` identifies an image, TTS, audio, video, or embedding model.
 #[must_use]
 pub fn is_non_text_model(upstream_lower: &str) -> bool {
-    ["image", "imagen", "tts", "audio", "embedding", "veo"]
+    is_image_model(upstream_lower)
+        || ["tts", "audio", "embedding", "veo"]
+            .iter()
+            .any(|kw| upstream_lower.contains(kw))
+}
+
+fn find_image_candidate<'a>(
+    candidates: &[(&'a CustomModelConfig, String)],
+    pred: impl Fn(&str) -> bool,
+) -> Option<&'a CustomModelConfig> {
+    candidates
         .iter()
-        .any(|kw| upstream_lower.contains(kw))
+        .find(|(_, u)| is_image_model(u) && pred(u))
+        .map(|(m, _)| *m)
 }
 
 fn find_text_candidate<'a>(
@@ -357,6 +374,17 @@ fn pick_auto_remote_fallback<'a>(
     }
 
     let native_lower = normalized_native.to_ascii_lowercase();
+    if is_image_model(&native_lower) {
+        return if native_lower.contains("banana") {
+            find_image_candidate(&candidates, |u| u.contains("banana"))
+        } else if native_lower.contains("flash") {
+            find_image_candidate(&candidates, |u| u.contains("flash"))
+        } else {
+            None
+        }
+        .or_else(|| find_image_candidate(&candidates, |_| true));
+    }
+
     let wants_lite = native_lower.contains("lite") || native_lower.starts_with("tab_");
 
     if wants_lite {
@@ -1052,5 +1080,83 @@ mod tests {
             }
         }
         assert_eq!(classify_native_match(&cfg, "gemini-pro-orchestrator", &decision), "fallback");
+    }
+
+    #[test]
+    fn image_fallback_routes_to_image_model_and_text_skips_nano_banana() {
+        let mut cfg = test_cfg();
+        cfg.models.insert(
+            0,
+            CustomModelConfig {
+                id: "cpa/gemini-nano-banana-3".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-nano-banana-3".to_owned(),
+                display_name: "Nano Banana 3".to_owned(),
+                enabled: true,
+                show_in_picker: false,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: false,
+            },
+        );
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.1-flash-image".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.1-flash-image".to_owned(),
+            display_name: "Gemini 3.1 Flash Image".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: false,
+        });
+        cfg.rules[0].enabled = true;
+        cfg.rules[0].pattern = "*flash*, tab_*".to_owned();
+        cfg.rules[0].target = RouteTarget::Remote;
+        cfg.rules[0].target_model_id = None;
+        cfg.rules[2].enabled = true;
+        cfg.rules[2].target = RouteTarget::Remote;
+        cfg.rules[2].target_model_id = None;
+
+        // Unknown flash image model falls back to remote flash-image, not text flash.
+        match resolve_route(&cfg, "gemini-2.5-flash-image", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-3.1-flash-image");
+            }
+            RouteDecision::Account { .. } => panic!("expected flash-image fallback"),
+        }
+
+        // Unknown banana image model prefers remote banana image model.
+        match resolve_route(&cfg, "gemini-nano-banana-4", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-nano-banana-3");
+            }
+            RouteDecision::Account { .. } => panic!("expected banana image fallback"),
+        }
+
+        // Unknown text model must skip nano-banana even when it is first in models.
+        match resolve_route(&cfg, "gemini-unknown-text", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert!(!is_non_text_model(&chain[0].model.upstream_model.to_ascii_lowercase()));
+            }
+            RouteDecision::Account { .. } => panic!("expected text fallback"),
+        }
+
+        // If no remote image model is enabled, an image request does not fall back to a text LLM.
+        cfg.models.retain(|m| !is_image_model(&m.upstream_model.to_ascii_lowercase()));
+        match resolve_route(&cfg, "imagen-4", false) {
+            RouteDecision::Account { .. } => {}
+            RouteDecision::Remote { chain, .. } => {
+                panic!("image request must not fall back to text model {}", chain[0].model.id);
+            }
+        }
     }
 }

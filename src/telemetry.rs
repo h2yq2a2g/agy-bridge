@@ -1,6 +1,6 @@
 //! Prompt-free bounded ring buffer of live proxy traffic events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -95,7 +95,10 @@ impl TrafficLog {
         };
         if let Ok(json) = serde_json::to_string_pretty(list) {
             let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, format!("{json}\n")).is_ok() {
+            if fs::write(&tmp, format!("{json}\n")).is_ok()
+                && fs::rename(&tmp, path).is_err()
+            {
+                let _ = fs::remove_file(path);
                 let _ = fs::rename(&tmp, path);
             }
         }
@@ -174,11 +177,22 @@ impl TrafficLog {
     /// Record native models advertised by Antigravity's upstream `/v1internal:fetchAvailableModels`.
     pub fn record_native_catalog(&self, models: &[(String, String, bool)]) {
         let now_ms = current_time_ms();
+        let active_ids: HashSet<&str> = models
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .filter(|id| !is_disabled_model_id(id))
+            .collect();
         let snapshot = {
             let Ok(mut guard) = self.inner.write() else {
                 return;
             };
-            guard.native_models.retain(|id, _| !is_disabled_model_id(id));
+            if active_ids.is_empty() {
+                guard.native_models.retain(|id, _| !is_disabled_model_id(id));
+            } else {
+                guard
+                    .native_models
+                    .retain(|id, _| active_ids.contains(id.as_str()));
+            }
             for (id, display, in_picker) in models {
                 if is_disabled_model_id(id) {
                     continue;
@@ -287,4 +301,52 @@ fn current_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_stale_native_models_when_catalog_shrinks_without_wiping_on_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("native_models.json");
+        let log = TrafficLog::with_native_cache(cache_path.clone());
+
+        log.record_native_catalog(&[
+            (
+                "claude-opus-5-5-high".to_owned(),
+                "Claude Opus 5.5 (High)".to_owned(),
+                true,
+            ),
+            (
+                "gemini-4-hydrogen-high".to_owned(),
+                "Gemini 4 Hydrogen (High)".to_owned(),
+                true,
+            ),
+        ]);
+        log.record_native_hit("gemini-4-hydrogen-high", false);
+
+        // Switching to a Free-like catalog drops claude-opus-5-5-high while keeping active models + hits.
+        log.record_native_catalog(&[(
+            "gemini-4-hydrogen-high".to_owned(),
+            "Gemini 4 Hydrogen (High)".to_owned(),
+            true,
+        )]);
+
+        let snap = log.native_models_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "gemini-4-hydrogen-high");
+        assert_eq!(snap[0].hits, 1);
+
+        let disk: Vec<ObservedNativeModel> =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache")).expect("json");
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk[0].id, "gemini-4-hydrogen-high");
+        assert_eq!(disk[0].hits, 1);
+
+        // Empty/malformed catalog refresh must not wipe the cache.
+        log.record_native_catalog(&[]);
+        assert_eq!(log.native_models_snapshot().len(), 1);
+    }
 }

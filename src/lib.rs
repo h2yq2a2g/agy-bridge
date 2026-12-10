@@ -25,10 +25,12 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use rand::RngCore;
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::antigravity::{HookState, LiveMonitorSnapshot, RuntimeHookRecord};
+use crate::catalog::LearnedIcons;
 use crate::config::{BridgeConfig, ChatParticlePreset, ConfigStore};
 use crate::error::Result;
 use crate::logs::RuntimeLog;
@@ -40,6 +42,7 @@ const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 pub const CATALOG_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
 const CATALOG_SLOTS_FILE: &str = "catalog_slots.json";
+const CATALOG_ICONS_FILE: &str = "catalog_icons.json";
 
 struct InFlightGuard<'a>(&'a AtomicBool);
 
@@ -55,6 +58,7 @@ pub struct AppState {
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
     catalog_slots: RwLock<HashMap<String, String>>,
+    catalog_icons: RwLock<LearnedIcons>,
     cached_native_catalog: RwLock<Option<Vec<u8>>>,
     cached_load_code_assist: RwLock<Option<Vec<u8>>>,
     auto_sync_last: RwLock<Option<Instant>>,
@@ -112,12 +116,14 @@ impl AppState {
 
         let native_cache = store.data_dir().join("native_models.json");
         let saved_hook = antigravity::load_runtime_hook(store.data_dir());
-        let saved_slots = load_catalog_slots(store.data_dir());
+        let saved_slots: HashMap<String, String> = load_json_file(store.data_dir(), CATALOG_SLOTS_FILE);
+        let saved_icons: LearnedIcons = load_json_file(store.data_dir(), CATALOG_ICONS_FILE);
         Ok(Self {
             store,
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
             catalog_slots: RwLock::new(saved_slots),
+            catalog_icons: RwLock::new(saved_icons),
             cached_native_catalog: RwLock::new(None),
             cached_load_code_assist: RwLock::new(None),
             auto_sync_last: RwLock::new(None),
@@ -624,6 +630,15 @@ impl AppState {
         }
     }
 
+    /// Snapshot the current `placeholder_slot -> custom_model.id` map for sticky slot reuse.
+    #[must_use]
+    pub fn catalog_slots(&self) -> HashMap<String, String> {
+        self.catalog_slots
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// Cache and persist the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
     pub fn set_catalog_slots(&self, slots: HashMap<String, String>) {
         let changed = if let Ok(mut guard) = self.catalog_slots.write() {
@@ -637,7 +652,32 @@ impl AppState {
             false
         };
         if changed {
-            save_catalog_slots(self.store.data_dir(), &slots);
+            save_json_file(self.store.data_dir(), CATALOG_SLOTS_FILE, &slots);
+        }
+    }
+
+    /// Snapshot persisted `iconDetails` tables learned from Google Cloud Code catalogs.
+    #[must_use]
+    pub fn catalog_icons(&self) -> LearnedIcons {
+        self.catalog_icons
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Merge newly learned Google `iconDetails` into the persisted cache when changed.
+    pub fn merge_catalog_icons(&self, newer: &LearnedIcons) {
+        let updated = if let Ok(mut guard) = self.catalog_icons.write() {
+            if guard.merge_from(newer) {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snapshot) = updated {
+            save_json_file(self.store.data_dir(), CATALOG_ICONS_FILE, &snapshot);
         }
     }
 
@@ -912,31 +952,31 @@ fn visuals_require_cdp(cfg: &BridgeConfig, data_dir: &Path) -> bool {
     has_wallpaper || has_mascot || cfg.chat_effects.particle_preset != ChatParticlePreset::Native
 }
 
-fn load_catalog_slots(data_dir: &Path) -> HashMap<String, String> {
-    let Ok(raw) = std::fs::read_to_string(data_dir.join(CATALOG_SLOTS_FILE)) else {
-        return HashMap::new();
+fn load_json_file<T: DeserializeOwned + Default>(data_dir: &Path, filename: &str) -> T {
+    let Ok(raw) = std::fs::read_to_string(data_dir.join(filename)) else {
+        return T::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn save_catalog_slots(data_dir: &Path, slots: &HashMap<String, String>) {
-    let Ok(json) = serde_json::to_string_pretty(slots) else {
+fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
+    let Ok(json) = serde_json::to_string_pretty(value) else {
         return;
     };
     if let Err(err) = std::fs::create_dir_all(data_dir) {
-        tracing::warn!(error = %err, "failed to create data_dir for catalog_slots");
+        tracing::warn!(error = %err, file = %filename, "failed to create data_dir");
         return;
     }
-    let target = data_dir.join(CATALOG_SLOTS_FILE);
-    let tmp = data_dir.join(format!("{CATALOG_SLOTS_FILE}.tmp"));
+    let target = data_dir.join(filename);
+    let tmp = data_dir.join(format!("{filename}.tmp"));
     if let Err(err) = std::fs::write(&tmp, format!("{json}\n")) {
-        tracing::warn!(error = %err, "failed to write catalog_slots tmp file");
+        tracing::warn!(error = %err, file = %filename, "failed to write tmp file");
         return;
     }
     if std::fs::rename(&tmp, &target).is_err() {
         let _ = std::fs::remove_file(&target);
         if let Err(err) = std::fs::rename(&tmp, &target) {
-            tracing::warn!(error = %err, "failed to persist catalog_slots.json");
+            tracing::warn!(error = %err, file = %filename, "failed to persist json file");
         }
     }
 }
@@ -1472,6 +1512,28 @@ mod integration_tests {
         assert_eq!(
             state2.resolve_catalog_slot("MODEL_PLACEHOLDER_M334").as_deref(),
             Some("cpa/gpt-6-luna")
+        );
+    }
+
+    #[test]
+    fn persists_and_reloads_catalog_icons_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store1 = ConfigStore::open_in(dir.path().to_path_buf()).expect("store1");
+        let state1 = AppState::new(store1, false).expect("state1");
+
+        let mut learned = LearnedIcons::default();
+        learned.by_provider.insert(
+            "MODEL_PROVIDER_ANTHROPIC".to_owned(),
+            json!({ "uri": "https://example.com/claude.svg" }),
+        );
+        state1.merge_catalog_icons(&learned);
+        assert!(dir.path().join("catalog_icons.json").is_file());
+
+        let store2 = ConfigStore::open_in(dir.path().to_path_buf()).expect("store2");
+        let state2 = AppState::new(store2, false).expect("state2");
+        assert_eq!(
+            state2.catalog_icons().by_provider.get("MODEL_PROVIDER_ANTHROPIC"),
+            Some(&json!({ "uri": "https://example.com/claude.svg" }))
         );
     }
 }

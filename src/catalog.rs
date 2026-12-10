@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, NativeRole, RouteTarget, RuleKind};
 use crate::routing::rule_specificity;
 
-const PLACEHOLDER_START: u32 = 334;
-const PLACEHOLDER_END: u32 = 365;
+// Antigravity v2.39.0 defines MODEL_PLACEHOLDER_M0..M1650 (highest internal code ref: M737).
+// Keep legacy M334..M365 first for backward compatibility, then spill into clean M800..M1650 (883 slots).
+const PLACEHOLDER_RANGES: &[(u32, u32)] = &[(334, 365), (800, 1650)];
 
 struct VariantEntry<'a> {
     model: &'a CustomModelConfig,
@@ -149,27 +151,24 @@ pub fn strip_display_effort(label: &str) -> String {
     }
 }
 
-/// Allocate deterministic placeholder slots (`MODEL_PLACEHOLDER_M334..M365`) for enabled models.
+/// Allocate deterministic placeholder slots (`M334..M365`, then `M800..M1650`) for enabled models.
 #[must_use]
 pub fn allocate_placeholders(
     models: &[CustomModelConfig],
     used_upstream_slots: &HashSet<String>,
 ) -> HashMap<String, String> {
-    let mut used = used_upstream_slots.clone();
+    let mut used: HashSet<String> = used_upstream_slots
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .collect();
     let mut assigned = HashMap::with_capacity(models.len());
-    let mut next = PLACEHOLDER_START;
 
     for model in models {
         if !model.enabled {
             continue;
         }
-        while next <= PLACEHOLDER_END {
-            let candidate = format!("MODEL_PLACEHOLDER_M{next}");
-            next += 1;
-            if used.insert(candidate.clone()) {
-                assigned.insert(model.id.clone(), candidate);
-                break;
-            }
+        if let Some(candidate) = next_free_placeholder(&mut used) {
+            assigned.insert(model.id.clone(), candidate);
         }
     }
     assigned
@@ -223,11 +222,26 @@ fn is_entry_disabled(entry: &Value) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_allocatable_placeholder(slot: &str) -> Option<(u32, String)> {
+    let upper = slot.trim().to_ascii_uppercase();
+    let num: u32 = upper.strip_prefix("MODEL_PLACEHOLDER_M")?.parse().ok()?;
+    if PLACEHOLDER_RANGES
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&num))
+    {
+        Some((num, upper))
+    } else {
+        None
+    }
+}
+
 fn next_free_placeholder(used_slots: &mut HashSet<String>) -> Option<String> {
-    for n in PLACEHOLDER_START..=PLACEHOLDER_END {
-        let candidate = format!("MODEL_PLACEHOLDER_M{n}");
-        if used_slots.insert(candidate.clone()) {
-            return Some(candidate);
+    for &(start, end) in PLACEHOLDER_RANGES {
+        for n in start..=end {
+            let candidate = format!("MODEL_PLACEHOLDER_M{n}");
+            if used_slots.insert(candidate.clone()) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -433,19 +447,111 @@ fn canonical_icon_base(clean_lower: &str) -> String {
     parse_slug_effort(stripped).map_or_else(|| stripped.to_owned(), |(prefix, _)| prefix.to_owned())
 }
 
-#[derive(Default)]
-struct LearnedIcons {
-    by_exact: HashMap<String, Value>,
-    by_base: HashMap<String, Value>,
-    by_provider: HashMap<String, Value>,
+fn svg_data_uri(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len() + 32);
+    out.push_str("data:image/svg+xml;utf8,");
+    for byte in svg.as_bytes() {
+        match *byte {
+            b'<' => out.push_str("%3C"),
+            b'>' => out.push_str("%3E"),
+            b'"' => out.push_str("%22"),
+            b'#' => out.push_str("%23"),
+            b' ' => out.push_str("%20"),
+            b'%' => out.push_str("%25"),
+            b => out.push(char::from(b)),
+        }
+    }
+    out
+}
+
+fn make_svg_icon(light_svg: &str, dark_svg: Option<&str>) -> Value {
+    let uri = svg_data_uri(light_svg);
+    let dark_uri = dark_svg.map_or_else(|| uri.clone(), svg_data_uri);
+    json!({
+        "uri": uri,
+        "darkUri": dark_uri
+    })
+}
+
+fn dual_tone_svg_icon(svg_with_stroke_placeholder: &str) -> Value {
+    let light = svg_with_stroke_placeholder.replace("{COLOR}", "#111827");
+    let dark = svg_with_stroke_placeholder.replace("{COLOR}", "#F3F4F6");
+    make_svg_icon(&light, Some(&dark))
+}
+
+fn default_provider_icon(provider: &str) -> Option<Value> {
+    match provider {
+        "MODEL_PROVIDER_ANTHROPIC" => Some(make_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g stroke="#D97757" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/><line x1="8.5" y1="3.7" x2="15.5" y2="20.3"/><line x1="20.3" y1="8.5" x2="3.7" y2="15.5"/></g></svg>"##,
+            None,
+        )),
+        "MODEL_PROVIDER_OPENAI" => Some(dual_tone_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{COLOR}" stroke-width="1.8" stroke-linejoin="round"><polygon points="12,3 19.8,7.5 19.8,16.5 12,21 4.2,16.5 4.2,7.5"/><circle cx="12" cy="12" r="3.4"/><path d="M12 3v5.6M19.8 7.5l-4.8 2.8M19.8 16.5L15 13.7M12 21v-5.6M4.2 16.5l4.8-2.8M4.2 7.5L9 10.3"/></svg>"##,
+        )),
+        "MODEL_PROVIDER_XAI" => Some(dual_tone_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{COLOR}" stroke-width="2.4" stroke-linecap="round"><path d="M4.5 19.5L19.5 4.5M5 5l5.5 6.5M19 19l-5.5-6.5"/></svg>"##,
+        )),
+        "MODEL_PROVIDER_DEEPSEEK" => Some(make_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3c2 4.5 4.5 7 9 9-4.5 2-7 4.5-9 9-2-4.5-4.5-7-9-9 4.5-2 7-4.5 9-9z" fill="#4D6BFE"/></svg>"##,
+            None,
+        )),
+        "MODEL_PROVIDER_GLM" => Some(make_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12,3.5 19.5,7.8 19.5,16.2 12,20.5 4.5,16.2 4.5,7.8"/><path d="M12 12h7.5M12 12v8.5"/></svg>"##,
+            None,
+        )),
+        "MODEL_PROVIDER_KIMI" => Some(make_svg_icon(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#6366F1"><path d="M15.5 3.8a8.6 8.6 0 1 0 4.7 13.7A7.2 7.2 0 0 1 15.5 3.8z"/><circle cx="17.8" cy="7.2" r="1.8"/></svg>"##,
+            None,
+        )),
+        _ => None,
+    }
+}
+
+fn merge_icon_map(dst: &mut HashMap<String, Value>, src: &HashMap<String, Value>) -> bool {
+    let mut changed = false;
+    for (key, value) in src {
+        if is_valid_icon_details(value) && dst.get(key) != Some(value) {
+            dst.insert(key.clone(), value.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Persisted `iconDetails` lookup tables learned from Google Cloud Code catalog responses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LearnedIcons {
+    pub by_exact: HashMap<String, Value>,
+    pub by_base: HashMap<String, Value>,
+    pub by_provider: HashMap<String, Value>,
 }
 
 impl LearnedIcons {
-    fn resolve(&self, norm_id: &str, provider: &str) -> Option<&Value> {
+    /// Overlay valid icon entries from `newer`, returning `true` when any mapping changed.
+    pub fn merge_from(&mut self, newer: &Self) -> bool {
+        let c1 = merge_icon_map(&mut self.by_exact, &newer.by_exact);
+        let c2 = merge_icon_map(&mut self.by_base, &newer.by_base);
+        let c3 = merge_icon_map(&mut self.by_provider, &newer.by_provider);
+        c1 || c2 || c3
+    }
+
+    fn resolve(&self, norm_id: &str, provider: &str) -> Option<Value> {
         self.by_exact
             .get(norm_id)
-            .or_else(|| self.by_base.get(&canonical_icon_base(norm_id)))
-            .or_else(|| self.by_provider.get(provider))
+            .filter(|v| is_valid_icon_details(v))
+            .or_else(|| {
+                self.by_base
+                    .get(&canonical_icon_base(norm_id))
+                    .filter(|v| is_valid_icon_details(v))
+            })
+            .or_else(|| {
+                self.by_provider
+                    .get(provider)
+                    .filter(|v| is_valid_icon_details(v))
+            })
+            .cloned()
+            .or_else(|| default_provider_icon(provider))
     }
 }
 
@@ -495,15 +601,29 @@ fn learn_google_icons(models_obj: &Map<String, Value>) -> LearnedIcons {
 
 /// Inject enabled picker models and optional `groupedModels` submenus into `/v1internal:fetchAvailableModels`.
 pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, String> {
+    merge_catalog_with_icons(doc, cfg, None, None).0
+}
+
+/// Inject enabled picker models and optional `groupedModels` submenus while applying cached
+/// Google-learned `iconDetails` (plus built-in SVG fallbacks), reusing persisted sticky slots
+/// when still free, and returning newly learned icons.
+pub fn merge_catalog_with_icons(
+    doc: &mut Value,
+    cfg: &BridgeConfig,
+    cached_icons: Option<&LearnedIcons>,
+    existing_slots: Option<&HashMap<String, String>>,
+) -> (HashMap<String, String>, LearnedIcons) {
     let Some(root) = doc.as_object_mut() else {
-        return HashMap::new();
+        return (HashMap::new(), LearnedIcons::default());
     };
 
     let models_snapshot = root.get("models").and_then(Value::as_object);
     let learned_thinking_levels = models_snapshot
         .map(learn_google_thinking_levels)
         .unwrap_or_default();
-    let learned_icons = models_snapshot.map(learn_google_icons).unwrap_or_default();
+    let live_icons = models_snapshot.map(learn_google_icons).unwrap_or_default();
+    let mut effective_icons = cached_icons.cloned().unwrap_or_default();
+    effective_icons.merge_from(&live_icons);
 
     strip_disabled_catalog_entries(root);
 
@@ -511,7 +631,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         .entry("models")
         .or_insert_with(|| Value::Object(Map::new()));
     let Some(models_obj) = models_map.as_object_mut() else {
-        return HashMap::new();
+        return (HashMap::new(), live_icons);
     };
 
     let mut used_slots = HashSet::new();
@@ -525,7 +645,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
             );
         }
         if let Some(slot) = entry.get("model").and_then(Value::as_str) {
-            used_slots.insert(slot.to_owned());
+            used_slots.insert(slot.trim().to_ascii_uppercase());
         }
         if !is_entry_disabled(entry)
             && let Some(name) = entry.get("displayName").and_then(Value::as_str)
@@ -583,12 +703,56 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         }
     }
 
+    let mut sticky_by_model: HashMap<&str, (u32, String)> = HashMap::new();
+    if let Some(saved) = existing_slots {
+        for (slot_key, model_id) in saved {
+            if let Some((num, upper)) = parse_allocatable_placeholder(slot_key)
+                && !used_slots.contains(&upper)
+            {
+                sticky_by_model
+                    .entry(model_id.as_str())
+                    .and_modify(|cur| {
+                        if num < cur.0 {
+                            *cur = (num, upper.clone());
+                        }
+                    })
+                    .or_insert((num, upper));
+            }
+        }
+    }
+
+    // Two-pass allocation keeps existing sticky/preferred slots from being stolen by newly added models.
+    let mut resolved_slots: Vec<Option<String>> = vec![None; picker_models.len()];
+    for (idx, model) in picker_models.iter().enumerate() {
+        let norm = model
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        let is_agent_native = is_native_orchestrator_id(&norm) || is_native_worker_id(&norm);
+        if is_agent_native
+            && let Some(pref) = preferred_native_slot(&norm)
+            && used_slots.insert(pref.to_owned())
+        {
+            resolved_slots[idx] = Some(pref.to_owned());
+        } else if let Some((_, sticky)) = sticky_by_model.get(model.id.as_str())
+            && used_slots.insert(sticky.clone())
+        {
+            resolved_slots[idx] = Some(sticky.clone());
+        }
+    }
+    for slot_opt in &mut resolved_slots {
+        if slot_opt.is_none() {
+            *slot_opt = next_free_placeholder(&mut used_slots);
+        }
+    }
+
     let mut assigned_slots: HashMap<String, String> = HashMap::with_capacity(picker_models.len());
     let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len() + 2);
     added_slugs.extend(promoted_native_keys);
     let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(picker_models.len());
 
-    for model in &picker_models {
+    for (model, slot_opt) in picker_models.iter().zip(resolved_slots) {
         let norm = model
             .upstream_model
             .trim()
@@ -603,14 +767,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         } else {
             catalog_slug(model)
         };
-        let slot = if is_agent_native
-            && let Some(pref) = preferred_native_slot(&norm)
-            && used_slots.insert(pref.to_owned())
-        {
-            pref.to_owned()
-        } else if let Some(s) = next_free_placeholder(&mut used_slots) {
-            s
-        } else {
+        let Some(slot) = slot_opt else {
             continue;
         };
         assigned_slots.insert(slot.to_ascii_lowercase(), model.id.clone());
@@ -639,7 +796,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         used_labels.insert(display.to_ascii_lowercase());
 
         let provider = infer_model_provider(&norm);
-        let icon_details = learned_icons.resolve(&norm, provider);
+        let icon_details = effective_icons.resolve(&norm, provider);
         let mut entry = build_synthetic_model_entry(
             &slot,
             &display,
@@ -649,7 +806,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
             model.supports_images,
             model.supports_thinking,
         );
-        attach_provider_and_icon(&mut entry, provider, icon_details);
+        attach_provider_and_icon(&mut entry, provider, icon_details.as_ref());
         if let Some((_, meta)) = &parsed
             && let Some(obj) = entry.as_object_mut()
         {
@@ -695,7 +852,9 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         attach_provider_and_icon(
             &mut entry,
             "MODEL_PROVIDER_GOOGLE",
-            learned_icons.resolve("gemini-pro-orchestrator", "MODEL_PROVIDER_GOOGLE"),
+            effective_icons
+                .resolve("gemini-pro-orchestrator", "MODEL_PROVIDER_GOOGLE")
+                .as_ref(),
         );
         models_obj.insert("gemini-pro-orchestrator".to_owned(), entry);
         added_slugs.insert(0, "gemini-pro-orchestrator".to_owned());
@@ -726,7 +885,9 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         attach_provider_and_icon(
             &mut entry,
             "MODEL_PROVIDER_GOOGLE",
-            learned_icons.resolve("gemini-flash-worker-agy", "MODEL_PROVIDER_GOOGLE"),
+            effective_icons
+                .resolve("gemini-flash-worker-agy", "MODEL_PROVIDER_GOOGLE")
+                .as_ref(),
         );
         models_obj.insert("gemini-flash-worker-agy".to_owned(), entry);
     }
@@ -734,7 +895,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
     normalize_remote_routed_quota(models_obj, cfg);
 
     if added_slugs.is_empty() {
-        return assigned_slots;
+        return (assigned_slots, live_icons);
     }
 
     append_to_agent_model_sorts(root, &added_slugs);
@@ -743,7 +904,7 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         inject_grouped_models(root, &variant_meta);
     }
 
-    assigned_slots
+    (assigned_slots, live_icons)
 }
 
 fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &BridgeConfig) {
@@ -1930,5 +2091,160 @@ mod tests {
         assert_eq!(flash["quotaInfo"]["remainingFraction"], json!(0.0));
         assert_eq!(flash["quotaInfo"]["resetTime"], json!("2026-12-11T00:00:00Z"));
         assert_eq!(flash["isExhausted"], json!(true));
+    }
+
+    #[test]
+    fn reuses_cached_google_icons_and_falls_back_to_builtin_svg_for_remote_providers() {
+        let pro_claude_icon = json!({
+            "uri": "https://example.com/pro-claude.svg",
+            "darkUri": "https://example.com/pro-claude-dark.svg"
+        });
+        let mut pro_catalog = json!({
+            "models": {
+                "claude-opus-5-5-high": {
+                    "model": "MODEL_PLACEHOLDER_M1",
+                    "modelProvider": "MODEL_PROVIDER_ANTHROPIC",
+                    "iconDetails": pro_claude_icon
+                }
+            }
+        });
+        let (_, learned_from_pro) = merge_catalog_with_icons(&mut pro_catalog, &sample_cfg(), None, None);
+
+        let mut cfg = sample_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gpt-6-luna".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gpt-6-luna".to_owned(),
+            display_name: "GPT 6.0 Luna".to_owned(),
+            enabled: true,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+
+        // Free catalog has only Gemini; cached Pro Claude icon applies to Claude while GPT gets SVG fallback.
+        let mut free_catalog = json!({
+            "models": {
+                "gemini-4-hydrogen-high": {
+                    "model": "MODEL_PLACEHOLDER_M2",
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                }
+            }
+        });
+        merge_catalog_with_icons(&mut free_catalog, &cfg, Some(&learned_from_pro), None);
+        assert_eq!(
+            free_catalog["models"]["custom-cpa-claude-opus-5-5-high"]["iconDetails"],
+            pro_claude_icon
+        );
+        let gpt_uri = free_catalog["models"]["custom-cpa-gpt-6-luna"]["iconDetails"]["uri"]
+            .as_str()
+            .expect("gpt uri");
+        assert!(gpt_uri.starts_with("data:image/svg+xml;utf8,%3Csvg"));
+        assert!(!gpt_uri.contains('#'));
+
+        // Cold start with empty cache gives both Claude and GPT valid SVG fallback icons.
+        let mut cold_free = json!({ "models": {} });
+        let (_, live_cold) = merge_catalog_with_icons(&mut cold_free, &cfg, None, None);
+        assert!(live_cold.by_provider.is_empty());
+        let claude_uri = cold_free["models"]["custom-cpa-claude-opus-5-5-high"]["iconDetails"]["uri"]
+            .as_str()
+            .expect("claude fallback uri");
+        assert!(claude_uri.starts_with("data:image/svg+xml;utf8,%3Csvg"));
+        assert!(!claude_uri.contains('#'));
+    }
+
+    #[test]
+    fn allocates_dynamic_placeholders_past_32_and_preserves_sticky_slots() {
+        let mut cfg = sample_cfg();
+        cfg.models.clear();
+        for i in 0..45 {
+            cfg.models.push(CustomModelConfig {
+                id: format!("cpa/model-{i:02}"),
+                remote_id: "cpa".to_owned(),
+                upstream_model: format!("model-{i:02}"),
+                display_name: format!("Model {i:02}"),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            });
+        }
+
+        // Upstream occupies M334 and M800; allocator must skip both and still fit all 45 models.
+        let mut upstream = json!({
+            "models": {
+                "google-occupied-a": { "model": "MODEL_PLACEHOLDER_M334", "displayName": "Occupied A" },
+                "google-occupied-b": { "model": "MODEL_PLACEHOLDER_M800", "displayName": "Occupied B" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }]
+        });
+        let (first_slots, _) = merge_catalog_with_icons(&mut upstream, &cfg, None, None);
+        assert_eq!(first_slots.len(), 45);
+        assert!(!first_slots.contains_key("model_placeholder_m334"));
+        assert!(!first_slots.contains_key("model_placeholder_m800"));
+        // First 31 fit in M335..M365, remaining 14 spill dynamically into M801..M814.
+        assert_eq!(
+            upstream["models"]["custom-cpa-model-00"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M335")
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-model-31"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M801")
+        );
+        assert_eq!(
+            upstream["models"]["custom-cpa-model-44"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M814")
+        );
+
+        // Prepending a new model must not shift any existing model's persisted sticky slot.
+        cfg.models.insert(
+            0,
+            CustomModelConfig {
+                id: "cpa/model-new".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "model-new".to_owned(),
+                display_name: "Model New".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+        );
+        let mut upstream2 = json!({
+            "models": {
+                "google-occupied-a": { "model": "MODEL_PLACEHOLDER_M334", "displayName": "Occupied A" },
+                "google-occupied-b": { "model": "MODEL_PLACEHOLDER_M800", "displayName": "Occupied B" }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }]
+        });
+        let (second_slots, _) = merge_catalog_with_icons(&mut upstream2, &cfg, None, Some(&first_slots));
+        assert_eq!(second_slots.len(), 46);
+        assert_eq!(
+            upstream2["models"]["custom-cpa-model-00"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M335")
+        );
+        assert_eq!(
+            upstream2["models"]["custom-cpa-model-44"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M814")
+        );
+        assert_eq!(
+            upstream2["models"]["custom-cpa-model-new"]["model"].as_str(),
+            Some("MODEL_PLACEHOLDER_M815")
+        );
     }
 }
