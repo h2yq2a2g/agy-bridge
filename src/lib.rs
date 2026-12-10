@@ -39,6 +39,7 @@ const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 pub const CATALOG_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
+const CATALOG_SLOTS_FILE: &str = "catalog_slots.json";
 
 struct InFlightGuard<'a>(&'a AtomicBool);
 
@@ -54,6 +55,8 @@ pub struct AppState {
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
     catalog_slots: RwLock<HashMap<String, String>>,
+    cached_native_catalog: RwLock<Option<Vec<u8>>>,
+    cached_load_code_assist: RwLock<Option<Vec<u8>>>,
     auto_sync_last: RwLock<Option<Instant>>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
@@ -109,11 +112,14 @@ impl AppState {
 
         let native_cache = store.data_dir().join("native_models.json");
         let saved_hook = antigravity::load_runtime_hook(store.data_dir());
+        let saved_slots = load_catalog_slots(store.data_dir());
         Ok(Self {
             store,
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
-            catalog_slots: RwLock::new(HashMap::new()),
+            catalog_slots: RwLock::new(saved_slots),
+            cached_native_catalog: RwLock::new(None),
+            cached_load_code_assist: RwLock::new(None),
             auto_sync_last: RwLock::new(None),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
@@ -618,11 +624,47 @@ impl AppState {
         }
     }
 
-    /// Cache the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
+    /// Cache and persist the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
     pub fn set_catalog_slots(&self, slots: HashMap<String, String>) {
-        if let Ok(mut guard) = self.catalog_slots.write() {
-            *guard = slots;
+        let changed = if let Ok(mut guard) = self.catalog_slots.write() {
+            if *guard == slots {
+                false
+            } else {
+                *guard = slots.clone();
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            save_catalog_slots(self.store.data_dir(), &slots);
         }
+    }
+
+    /// Cache the latest raw native Google catalog response for stale-while-error fallback.
+    pub fn set_cached_native_catalog(&self, bytes: &[u8]) {
+        if let Ok(mut guard) = self.cached_native_catalog.write() {
+            *guard = Some(bytes.to_vec());
+        }
+    }
+
+    /// Return the cached raw native Google catalog response if available.
+    #[must_use]
+    pub fn cached_native_catalog(&self) -> Option<Vec<u8>> {
+        self.cached_native_catalog.read().ok()?.clone()
+    }
+
+    /// Cache the latest raw `/v1internal:loadCodeAssist` response for stale-while-error fallback.
+    pub fn set_cached_load_code_assist(&self, bytes: &[u8]) {
+        if let Ok(mut guard) = self.cached_load_code_assist.write() {
+            *guard = Some(bytes.to_vec());
+        }
+    }
+
+    /// Return the cached raw `/v1internal:loadCodeAssist` response if available.
+    #[must_use]
+    pub fn cached_load_code_assist(&self) -> Option<Vec<u8>> {
+        self.cached_load_code_assist.read().ok()?.clone()
     }
 
     /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
@@ -868,6 +910,35 @@ fn visuals_require_cdp(cfg: &BridgeConfig, data_dir: &Path) -> bool {
             .and_then(|name| wallpaper::wallpaper_path(data_dir, name))
             .is_some_and(|p| p.is_file());
     has_wallpaper || has_mascot || cfg.chat_effects.particle_preset != ChatParticlePreset::Native
+}
+
+fn load_catalog_slots(data_dir: &Path) -> HashMap<String, String> {
+    let Ok(raw) = std::fs::read_to_string(data_dir.join(CATALOG_SLOTS_FILE)) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_catalog_slots(data_dir: &Path, slots: &HashMap<String, String>) {
+    let Ok(json) = serde_json::to_string_pretty(slots) else {
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        tracing::warn!(error = %err, "failed to create data_dir for catalog_slots");
+        return;
+    }
+    let target = data_dir.join(CATALOG_SLOTS_FILE);
+    let tmp = data_dir.join(format!("{CATALOG_SLOTS_FILE}.tmp"));
+    if let Err(err) = std::fs::write(&tmp, format!("{json}\n")) {
+        tracing::warn!(error = %err, "failed to write catalog_slots tmp file");
+        return;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&target);
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            tracing::warn!(error = %err, "failed to persist catalog_slots.json");
+        }
+    }
 }
 
 fn system_time_ms(t: SystemTime) -> u64 {
@@ -1383,5 +1454,24 @@ mod integration_tests {
         assert!(!should_trigger_auto_hook(
             true, false, false, false, false, HookState::ProxyOnly, false, false, true
         ));
+    }
+
+    #[test]
+    fn persists_and_reloads_catalog_slots_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store1 = ConfigStore::open_in(dir.path().to_path_buf()).expect("store1");
+        let state1 = AppState::new(store1, false).expect("state1");
+
+        let mut slots = HashMap::new();
+        slots.insert("model_placeholder_m334".to_owned(), "cpa/gpt-6-luna".to_owned());
+        state1.set_catalog_slots(slots);
+        assert!(dir.path().join("catalog_slots.json").is_file());
+
+        let store2 = ConfigStore::open_in(dir.path().to_path_buf()).expect("store2");
+        let state2 = AppState::new(store2, false).expect("state2");
+        assert_eq!(
+            state2.resolve_catalog_slot("MODEL_PLACEHOLDER_M334").as_deref(),
+            Some("cpa/gpt-6-luna")
+        );
     }
 }

@@ -731,6 +731,8 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
         models_obj.insert("gemini-flash-worker-agy".to_owned(), entry);
     }
 
+    normalize_remote_routed_quota(models_obj, cfg);
+
     if added_slugs.is_empty() {
         return assigned_slots;
     }
@@ -742,6 +744,23 @@ pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, Str
     }
 
     assigned_slots
+}
+
+fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &BridgeConfig) {
+    for (key, entry) in models_obj.iter_mut() {
+        if is_entry_disabled(entry) {
+            continue;
+        }
+        if matches!(
+            crate::routing::resolve_route(cfg, key, false),
+            crate::routing::RouteDecision::Remote { .. }
+        ) && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("quotaInfo".to_owned(), json!({ "remainingFraction": 1.0 }));
+            obj.remove("isExhausted");
+            obj.remove("disabledReason");
+        }
+    }
 }
 
 fn inject_grouped_models(root: &mut Map<String, Value>, variants: &[VariantEntry<'_>]) {
@@ -1847,5 +1866,69 @@ mod tests {
                 RouteDecision::Account { .. } => panic!("expected remote route for {mapped_id}"),
             }
         }
+    }
+
+    #[test]
+    fn overrides_quota_info_for_native_models_routed_to_remote_only() {
+        use crate::config::InterceptRule;
+
+        let mut cfg = sample_cfg();
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/gemini-3.5-flash".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-3.5-flash".to_owned(),
+            display_name: "Gemini 3.5 Flash".to_owned(),
+            enabled: true,
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            supports_images: true,
+            supports_thinking: true,
+        });
+        // Wildcard Account rule overrides auto-map for *flash*.
+        cfg.rules.push(InterceptRule {
+            id: "flash-account".to_owned(),
+            label: "Flash to Account".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "*flash*".to_owned(),
+            target: RouteTarget::Account,
+            target_model_id: None,
+        });
+
+        let mut upstream = json!({
+            "models": {
+                "claude-opus-5-5-high": {
+                    "model": "MODEL_PLACEHOLDER_M1",
+                    "displayName": "Claude Opus 5.5 (High)",
+                    "quotaInfo": { "remainingFraction": 0.0, "resetTime": "2026-12-11T00:00:00Z" },
+                    "isExhausted": true,
+                    "disabledReason": "quota"
+                },
+                "gemini-3.5-flash": {
+                    "model": "MODEL_PLACEHOLDER_M2",
+                    "displayName": "Gemini 3.5 Flash",
+                    "quotaInfo": { "remainingFraction": 0.0, "resetTime": "2026-12-11T00:00:00Z" },
+                    "isExhausted": true
+                }
+            }
+        });
+
+        merge_catalog(&mut upstream, &cfg);
+
+        // Auto-mapped Remote model gets fresh unlimited quota metadata.
+        let opus = &upstream["models"]["claude-opus-5-5-high"];
+        assert_eq!(opus["quotaInfo"], json!({ "remainingFraction": 1.0 }));
+        assert!(opus.get("isExhausted").is_none());
+        assert!(opus.get("disabledReason").is_none());
+
+        // Account-routed model preserves Google's original quota metadata untouched.
+        let flash = &upstream["models"]["gemini-3.5-flash"];
+        assert_eq!(flash["quotaInfo"]["remainingFraction"], json!(0.0));
+        assert_eq!(flash["quotaInfo"]["resetTime"], json!("2026-12-11T00:00:00Z"));
+        assert_eq!(flash["isExhausted"], json!(true));
     }
 }

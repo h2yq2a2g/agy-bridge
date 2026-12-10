@@ -199,7 +199,9 @@ impl Updater {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
             .collect::<String>();
-        let installer_path = std::env::temp_dir().join(format!("agy-bridge-setup-{version_tag}.exe"));
+        let installer_name = format!("agy-bridge-setup-{version_tag}.exe");
+        let installer_path = std::env::temp_dir().join(&installer_name);
+        let _ = cleanup_stale_installers_in(&std::env::temp_dir(), Some(&installer_name));
 
         if let Err(err) = download_to_file(http, &download_url, &installer_path).await {
             self.set_error(&err);
@@ -238,9 +240,47 @@ impl Updater {
     }
 }
 
+/// Remove leftover `agy-bridge-setup-*.exe` installers in `dir` except `keep_filename`.
+pub fn cleanup_stale_installers_in(dir: &std::path::Path, keep_filename: Option<&str>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("agy-bridge-setup-") || !lower.ends_with(".exe") {
+            continue;
+        }
+        if keep_filename.is_some_and(|keep| name.eq_ignore_ascii_case(keep)) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Remove leftover `agy-bridge-setup-*.exe` installers from the system temp directory.
+#[must_use]
+pub fn cleanup_stale_installers() -> usize {
+    cleanup_stale_installers_in(&std::env::temp_dir(), None)
+}
+
 /// Spawn periodic non-blocking background update checks (startup + every 6 hours).
 pub fn spawn_background_checks(updater: Arc<Updater>, http: reqwest::Client) {
     tokio::spawn(async move {
+        let removed = cleanup_stale_installers();
+        if removed > 0 {
+            tracing::info!(removed, "cleaned stale agy-bridge installers from temp dir");
+        }
         tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
             let status = updater.check_now(&http).await;
@@ -468,5 +508,19 @@ mod tests {
             select_windows_installer(&assets).map(|a| a.name.as_str()),
             Some("agy-bridge-setup-v0.2.0.exe")
         );
+    }
+
+    #[test]
+    fn cleans_stale_setup_installers_while_keeping_target_and_other_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agy-bridge-setup-1.0.1.exe"), b"old").expect("write old");
+        std::fs::write(dir.path().join("agy-bridge-setup-v1.0.12.exe"), b"keep").expect("write keep");
+        std::fs::write(dir.path().join("other-tool.exe"), b"unrelated").expect("write other");
+
+        let removed = cleanup_stale_installers_in(dir.path(), Some("agy-bridge-setup-v1.0.12.exe"));
+        assert_eq!(removed, 1);
+        assert!(!dir.path().join("agy-bridge-setup-1.0.1.exe").exists());
+        assert!(dir.path().join("agy-bridge-setup-v1.0.12.exe").exists());
+        assert!(dir.path().join("other-tool.exe").exists());
     }
 }
