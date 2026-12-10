@@ -55,6 +55,7 @@
       'cov.allRemote': '100% Remote',
       'cov.mixed': 'Mixed routing',
       'cov.account': 'Account only',
+      'cov.hiddenGoogle': '{n} Google-only hidden',
       'mismatch.desc': 'Antigravity calls or lists these models, but your remote server lacks an exact match. Choose a replacement below.',
       'mismatch.showBg': 'Show unused background ({n})',
       'mismatch.fallbackState': 'Not on server · fallback →',
@@ -63,6 +64,7 @@
       'mismatch.titleMany': '{n} models not found on remote server',
       'chip.exact': 'Exact 1:1',
       'chip.fallback': 'Fallback (missing on server)',
+      'chip.hiddenRemote': 'Hidden (not on server)',
       'chip.missingAccount': 'Not on server',
       'roles.cardTitle': 'Extra Models in Agent Pickers',
       'roles.cardDesc': 'Models routed above auto-appear in Antigravity. Add extra synced models here if needed.',
@@ -99,6 +101,8 @@
       'opt.hideBgSub': 'Exclude tab autocomplete, sonar, tiered, and flash-lite helpers from the main chat menu.',
       'opt.hideDups': 'Hide duplicate Remote items when auto-matched',
       'opt.hideDupsSub': 'Keep only the native item in Antigravity when a remote model shares the same ID.',
+      'opt.mirrorRemote': 'Prioritize Remote catalog (hide Google-only models)',
+      'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).',
       'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
@@ -304,6 +308,7 @@
       'cov.allRemote': '100% Remote',
       'cov.mixed': 'Hỗn hợp',
       'cov.account': 'Chỉ dùng Tài khoản',
+      'cov.hiddenGoogle': 'Đã ẩn {n} model chỉ có ở Google',
       'mismatch.desc': 'Antigravity đòi các model này nhưng server Remote chưa có đúng tên. Chọn model thay thế bên dưới.',
       'mismatch.showBg': 'Hiện model nền chưa gọi ({n})',
       'mismatch.fallbackState': 'Server chưa có · đang fallback →',
@@ -312,6 +317,7 @@
       'mismatch.titleMany': '{n} model lệch tên / server chưa có',
       'chip.exact': 'Khớp 1:1',
       'chip.fallback': 'Lệch tên · Fallback',
+      'chip.hiddenRemote': 'Đã ẩn (Remote không có)',
       'chip.missingAccount': 'Server chưa có',
       'roles.cardTitle': 'Model thêm vào menu Agent',
       'roles.cardDesc': 'Model điều hướng ở trên tự hiện trong Antigravity; thêm model ngoài ở đây nếu cần.',
@@ -348,6 +354,8 @@
       'opt.hideBgSub': 'Ẩn tab autocomplete, sonar, tiered và flash-lite khỏi menu chat chính.',
       'opt.hideDups': 'Ẩn mục Remote bị trùng khi đã tự khớp',
       'opt.hideDupsSub': 'Chỉ giữ lại mục gốc của Antigravity nếu đã có model Remote trùng tên.',
+      'opt.mirrorRemote': 'Ưu tiên danh sách Remote (ẩn model chỉ có ở Google)',
+      'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp 1:1, ghi đè tay và model chạy Tài khoản).',
       'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
@@ -878,7 +886,7 @@
 
   function getMismatchedModels() {
     return nativeModelsCache
-      .filter((m) => !m.hasExactRemote && m.matchStatus !== 'manual' && !(m.matchStatus === 'account' && m.hasExactRule))
+      .filter((m) => !m.hasExactRemote && !m.hiddenInPicker && m.matchStatus !== 'manual' && !(m.matchStatus === 'account' && m.hasExactRule))
       .sort((a, b) => {
         const aHit = a.hits > 0 ? 1 : 0;
         const bHit = b.hits > 0 ? 1 : 0;
@@ -897,7 +905,7 @@
       : null;
     return nativeModelsCache.filter((m) => {
       const agent = isAgentNative(m);
-      if (nativeCategory === 'chat' && (m.isBackground || agent)) return false;
+      if (nativeCategory === 'chat' && (m.isBackground || agent || (!q && m.hiddenInPicker))) return false;
       if (nativeCategory === 'agent' && !agent) return false;
       if (nativeCategory === 'background' && !m.isBackground) return false;
       if (mismatchedIds && !mismatchedIds.has(m.id)) return false;
@@ -908,11 +916,19 @@
 
   function renderCoverageBadge() {
     const badge = $('routing-coverage-badge');
+    const hiddenBadge = $('routing-hidden-badge');
     const mmBtn = $('cat-btn-mismatch');
     const mm = getMismatchedModels();
     if (mmBtn) {
       mmBtn.classList.toggle('hidden', mm.length === 0 && nativeCategory !== 'mismatch');
       mmBtn.textContent = mm.length ? `${t('cat.mismatch')} (${mm.length})` : t('cat.mismatch');
+    }
+    if (hiddenBadge) {
+      const hiddenCount = nativeModelsCache.filter((m) => m.hiddenInPicker).length;
+      hiddenBadge.classList.toggle('hidden', hiddenCount === 0);
+      if (hiddenCount > 0) {
+        hiddenBadge.textContent = t('cov.hiddenGoogle').replace('{n}', String(hiddenCount));
+      }
     }
     if (!badge || !config) return;
     const hasModels = (config.models || []).some((m) => m.enabled);
@@ -1042,12 +1058,16 @@
       working.autoMapNative = true;
       working.hideBackgroundInPicker = true;
       working.hideMappedDuplicatesInPicker = true;
+      working.mirrorRemoteCatalog = true;
 
       const keptRules = [];
       for (const r of (working.rules || [])) {
         if (r.kind === 'model_pattern') {
           const pat = r.pattern.trim();
           if (pat !== '*' && !pat.includes('*') && r.target === 'account') {
+            continue;
+          }
+          if (pat !== '*' && !pat.includes('*') && r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
             continue;
           }
           if (r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
@@ -1186,7 +1206,12 @@
       if (primaryTitle !== m.id) metaParts.push(`<span class="mono">${esc(m.id)}</span>`);
       if (m.hits > 0) metaParts.push(`<span class="mono">${m.hits} req</span>`);
       const exactOverride = findExactNativeRule(config, m.id);
-      if (exactOverride?.enabled) {
+      if (m.hiddenInPicker) {
+        const resetBtn = exactOverride?.enabled
+          ? `<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button>`
+          : '';
+        metaParts.push(`<span class="rule-chip">${esc(t('chip.hiddenRemote'))}${resetBtn}</span>`);
+      } else if (exactOverride?.enabled) {
         metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
       } else if (m.matchStatus === 'exact') {
         metaParts.push(`<span class="rule-chip rule-chip-exact">${esc(t('chip.exact'))}</span>`);
@@ -2158,6 +2183,7 @@
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
+    if ($('chk-mirror-remote')) $('chk-mirror-remote').checked = config.mirrorRemoteCatalog !== false;
     if ($('chk-hide-bg')) $('chk-hide-bg').checked = config.hideBackgroundInPicker !== false;
     renderWallpaper();
     renderChatEffects();
@@ -2305,6 +2331,10 @@
 
   $('btn-reset-routing')?.addEventListener('click', () => resetRoutingPreset().catch((e) => showToast(e.message)));
   $('btn-auto-all-remote')?.addEventListener('click', () => enableAllRemoteAuto());
+  $('routing-hidden-badge')?.addEventListener('click', () => {
+    const allBtn = document.querySelector('.native-cat-btn[data-cat="all"]');
+    if (allBtn) allBtn.click();
+  });
   $('chk-mismatch-bg')?.addEventListener('change', (e) => {
     showUnusedBgMismatches = e.target.checked;
     renderMismatchCard();
@@ -2332,6 +2362,14 @@
     const next = structuredClone(config);
     next.hideMappedDuplicatesInPicker = e.target.checked;
     try { await saveConfig(next); } catch (err) { showToast(err.message); }
+  });
+  $('chk-mirror-remote')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.mirrorRemoteCatalog = e.target.checked;
+    try {
+      await saveConfig(next);
+      await refreshNativeModels(true);
+    } catch (err) { showToast(err.message); }
   });
 
   $('btn-add-rule').addEventListener('click', () => $('new-rule-form').classList.toggle('hidden'));

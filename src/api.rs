@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::AppState;
 use crate::antigravity::detect_status;
-use crate::catalog::is_background_model;
+use crate::catalog::{is_background_model, is_hidden_by_remote_mirror};
 use crate::wallpaper;
 use crate::config::{
     AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
@@ -473,6 +473,7 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
             let has_exact_remote = has_exact_remote_model(&cfg, &item.id);
             let match_status = classify_native_match(&cfg, &item.id, &decision);
             let has_exact_rule = has_enabled_exact_rule(&cfg, &item.id);
+            let hidden_in_picker = is_hidden_by_remote_mirror(&cfg, &item.id);
             let (resolved_target, resolved_model, resolved_model_id, matched_rule) = match decision {
                 RouteDecision::Account { matched_rule } => {
                     ("account", "google_account".to_owned(), None, matched_rule)
@@ -493,6 +494,7 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
                 "isBackground": is_background_model(&item.id) || item.category == "background",
                 "hits": item.hits,
                 "hasExactRemote": has_exact_remote,
+                "hiddenInPicker": hidden_in_picker,
                 "matchStatus": match_status,
                 "hasExactRule": has_exact_rule,
                 "resolvedTarget": resolved_target,

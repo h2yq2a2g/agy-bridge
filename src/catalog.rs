@@ -626,6 +626,7 @@ pub fn merge_catalog_with_icons(
     effective_icons.merge_from(&live_icons);
 
     strip_disabled_catalog_entries(root);
+    prune_unmatched_remote_catalog_entries(root, cfg);
 
     let models_map = root
         .entry("models")
@@ -894,17 +895,212 @@ pub fn merge_catalog_with_icons(
 
     normalize_remote_routed_quota(models_obj, cfg);
 
-    if added_slugs.is_empty() {
-        return (assigned_slots, live_icons);
+    if !added_slugs.is_empty() {
+        append_to_agent_model_sorts(root, &added_slugs);
+
+        if cfg.group_thinking_levels {
+            inject_grouped_models(root, &variant_meta);
+        }
     }
 
-    append_to_agent_model_sorts(root, &added_slugs);
-
-    if cfg.group_thinking_levels {
-        inject_grouped_models(root, &variant_meta);
-    }
+    repair_default_model_ids(root);
 
     (assigned_slots, live_icons)
+}
+
+fn has_enabled_remote_picker_model(cfg: &BridgeConfig) -> bool {
+    let enabled_remotes: HashSet<&str> = cfg
+        .remotes
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+    cfg.models.iter().any(|m| {
+        if !m.enabled || !enabled_remotes.contains(m.remote_id.as_str()) {
+            return false;
+        }
+        let norm = m
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        !is_disabled_model_id(&norm)
+            && !is_disabled_model_id(&m.id)
+            && !is_background_model(&norm)
+            && !crate::routing::is_non_text_model(&norm)
+    })
+}
+
+/// Return `true` when `mirror_remote_catalog` hides a Google-only chat model from Antigravity's
+/// picker because no enabled remote provides an exact 1:1 match and no manual/Account override applies.
+#[must_use]
+pub fn is_hidden_by_remote_mirror(cfg: &BridgeConfig, model_id: &str) -> bool {
+    if cfg.master_mode != MasterMode::Remote
+        || !cfg.mirror_remote_catalog
+        || !has_enabled_remote_picker_model(cfg)
+    {
+        return false;
+    }
+    let norm = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.starts_with("custom-")
+        || is_disabled_model_id(&norm)
+        || is_background_model(&norm)
+        || crate::routing::is_non_text_model(&norm)
+        || is_native_orchestrator_id(&norm)
+        || is_native_worker_id(&norm)
+    {
+        return false;
+    }
+    let decision = crate::routing::resolve_route(cfg, &norm, false);
+    matches!(decision, crate::routing::RouteDecision::Remote { .. })
+        && crate::routing::classify_native_match(cfg, &norm, &decision) == "fallback"
+}
+
+fn prune_unmatched_remote_catalog_entries(root: &mut Map<String, Value>, cfg: &BridgeConfig) {
+    if cfg.master_mode != MasterMode::Remote
+        || !cfg.mirror_remote_catalog
+        || !has_enabled_remote_picker_model(cfg)
+    {
+        return;
+    }
+    let pruned_ids: HashSet<String> = root
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models_obj| {
+            models_obj
+                .iter()
+                .filter(|(id, entry)| !is_entry_disabled(entry) && is_hidden_by_remote_mirror(cfg, id))
+                .map(|(id, _)| id.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    if pruned_ids.is_empty() {
+        return;
+    }
+
+    if let Some(models_obj) = root.get_mut("models").and_then(Value::as_object_mut) {
+        models_obj.retain(|id, _| !pruned_ids.contains(&id.to_ascii_lowercase()));
+    }
+    if let Some(sorts) = root.get_mut("agentModelSorts").and_then(Value::as_array_mut) {
+        for sort in sorts {
+            let Some(groups) = sort.get_mut("groups").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for group in groups {
+                if let Some(ids) = group.get_mut("modelIds").and_then(Value::as_array_mut) {
+                    ids.retain(|id| {
+                        id.as_str()
+                            .is_none_or(|s| !pruned_ids.contains(&s.to_ascii_lowercase()))
+                    });
+                }
+            }
+        }
+    }
+    if let Some(grouped) = root.get_mut("groupedModels").and_then(Value::as_object_mut) {
+        let mut drop_groups: Vec<String> = Vec::new();
+        for (group_key, group_val) in grouped.iter_mut() {
+            let group_lower = group_key.to_ascii_lowercase();
+            if pruned_ids.contains(&group_lower) {
+                drop_groups.push(group_key.clone());
+                continue;
+            }
+            let Some(group_obj) = group_val.as_object_mut() else {
+                continue;
+            };
+            let Some(levels) = group_obj
+                .get_mut("supportedThinkingLevels")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let before = levels.len();
+            levels.retain(|lvl| {
+                lvl.get("thinkingSuffix")
+                    .and_then(Value::as_str)
+                    .is_none_or(|suffix| {
+                        let member = format!("{group_lower}-{}", suffix.trim().to_ascii_lowercase());
+                        !pruned_ids.contains(&member)
+                    })
+            });
+            if levels.len() == before {
+                continue;
+            }
+            if levels.len() < 2 {
+                drop_groups.push(group_key.clone());
+                continue;
+            }
+            let remaining: Vec<String> = levels
+                .iter()
+                .filter_map(|lvl| lvl.get("thinkingSuffix").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect();
+            let current_default = group_obj
+                .get("defaultThinkingSuffix")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !remaining
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(current_default))
+            {
+                let next_default = remaining
+                    .iter()
+                    .find(|s| s.eq_ignore_ascii_case("high"))
+                    .or_else(|| remaining.iter().find(|s| s.eq_ignore_ascii_case("medium")))
+                    .or_else(|| remaining.first())
+                    .cloned();
+                if let Some(def) = next_default {
+                    group_obj.insert("defaultThinkingSuffix".to_owned(), Value::String(def));
+                }
+            }
+        }
+        for key in drop_groups {
+            grouped.remove(&key);
+        }
+    }
+}
+
+fn repair_default_model_ids(root: &mut Map<String, Value>) {
+    let surviving_keys: HashSet<String> = root
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    if surviving_keys.is_empty() {
+        return;
+    }
+    let first_picker = root
+        .get("agentModelSorts")
+        .and_then(Value::as_array)
+        .and_then(|sorts| {
+            sorts.iter().find_map(|sort| {
+                sort.get("groups")
+                    .and_then(Value::as_array)
+                    .and_then(|groups| {
+                        groups.iter().find_map(|g| {
+                            g.get("modelIds").and_then(Value::as_array).and_then(|ids| {
+                                ids.iter()
+                                    .filter_map(Value::as_str)
+                                    .find(|id| surviving_keys.contains(&id.to_ascii_lowercase()))
+                                    .map(ToOwned::to_owned)
+                            })
+                        })
+                    })
+            })
+        });
+    let Some(replacement) = first_picker else {
+        return;
+    };
+    for field in ["defaultAgentModelId", "defaultModelId"] {
+        if let Some(cur) = root.get(field).and_then(Value::as_str)
+            && !surviving_keys.contains(&cur.to_ascii_lowercase())
+        {
+            root.insert(field.to_owned(), Value::String(replacement.clone()));
+        }
+    }
 }
 
 fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &BridgeConfig) {
@@ -2246,5 +2442,204 @@ mod tests {
             upstream2["models"]["custom-cpa-model-new"]["model"].as_str(),
             Some("MODEL_PLACEHOLDER_M815")
         );
+    }
+
+    #[test]
+    fn mirror_remote_catalog_prunes_google_only_chat_models_and_keeps_matches_overrides_and_background() {
+        use crate::config::{InterceptRule, RouteTarget, RuleKind};
+
+        let mut cfg = sample_cfg();
+        cfg.mirror_remote_catalog = true;
+        // Remote (CPA) only has gemini-4-hydrogen-xhigh and gemini-4-neon-{high,xhigh} (no Claude, no Argon).
+        cfg.models = vec![
+            CustomModelConfig {
+                id: "cpa/gemini-4-hydrogen-xhigh".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-hydrogen-xhigh".to_owned(),
+                display_name: "Gemini 4 Hydrogen".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/gemini-4-neon-high".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-neon-high".to_owned(),
+                display_name: "Gemini 4 Neon (High)".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/gemini-4-neon-xhigh".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-neon-xhigh".to_owned(),
+                display_name: "Gemini 4 Neon".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/gpt-6-luna".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gpt-6-luna".to_owned(),
+                display_name: "GPT 6.0 Luna".to_owned(),
+                enabled: true,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            },
+        ];
+        // 100% Remote catch-all + explicit Account pin for claude-sonnet-5-5-high + manual override for gemini-4-argon-high.
+        cfg.rules = vec![
+            InterceptRule {
+                id: "acc-sonnet".to_owned(),
+                label: "Account Sonnet".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "claude-sonnet-5-5-high".to_owned(),
+                target: RouteTarget::Account,
+                target_model_id: None,
+            },
+            InterceptRule {
+                id: "manual-argon".to_owned(),
+                label: "Manual Argon".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "gemini-4-argon-high".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: Some("cpa/gemini-4-neon-xhigh".to_owned()),
+            },
+            InterceptRule {
+                id: "catch-all".to_owned(),
+                label: "All".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "*".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: None,
+            },
+        ];
+
+        let mut upstream = json!({
+            "defaultAgentModelId": "claude-opus-5-5-high",
+            "models": {
+                "claude-opus-5-5-high": { "model": "MODEL_PLACEHOLDER_M1", "displayName": "Claude Opus 5.5 (High)" },
+                "claude-opus-5-5-low": { "model": "MODEL_PLACEHOLDER_M2", "displayName": "Claude Opus 5.5 (Low)" },
+                "claude-sonnet-5-5-high": { "model": "MODEL_PLACEHOLDER_M3", "displayName": "Claude Sonnet 5.5 (High)" },
+                "gemini-4-argon-high": { "model": "MODEL_PLACEHOLDER_M4", "displayName": "Gemini 4 Argon (High)" },
+                "gemini-4-hydrogen-low": { "model": "MODEL_PLACEHOLDER_M5", "displayName": "Gemini 4 Hydrogen (Low)" },
+                "gemini-4-hydrogen-xhigh": { "model": "MODEL_PLACEHOLDER_M6", "displayName": "Gemini 4 Hydrogen (XHigh)" },
+                "gemini-4-neon-medium": { "model": "MODEL_PLACEHOLDER_M7", "displayName": "Gemini 4 Neon (Medium)" },
+                "gemini-4-neon-high": { "model": "MODEL_PLACEHOLDER_M8", "displayName": "Gemini 4 Neon (High)" },
+                "gemini-4-neon-xhigh": { "model": "MODEL_PLACEHOLDER_M9", "displayName": "Gemini 4 Neon (XHigh)" },
+                "gemini-3.5-flash-lite": { "model": "MODEL_PLACEHOLDER_M10", "displayName": "Gemini 3.5 Flash Lite" },
+                "gemini-3.1-flash-image": { "model": "MODEL_PLACEHOLDER_M11", "displayName": "Gemini 3.1 Flash Image" }
+            },
+            "groupedModels": {
+                "claude-opus-5-5": {
+                    "displayName": "Claude Opus 5.5",
+                    "defaultThinkingSuffix": "high",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+                    ]
+                },
+                "gemini-4-hydrogen": {
+                    "displayName": "Gemini 4 Hydrogen",
+                    "defaultThinkingSuffix": "low",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+                    ]
+                },
+                "gemini-4-neon": {
+                    "displayName": "Gemini 4 Neon",
+                    "defaultThinkingSuffix": "medium",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+                    ]
+                }
+            },
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [{
+                    "modelIds": [
+                        "claude-opus-5-5-high",
+                        "claude-opus-5-5-low",
+                        "claude-sonnet-5-5-high",
+                        "gemini-4-argon-high",
+                        "gemini-4-hydrogen-low",
+                        "gemini-4-hydrogen-xhigh",
+                        "gemini-4-neon-medium",
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-xhigh"
+                    ]
+                }]
+            }]
+        });
+
+        merge_catalog(&mut upstream, &cfg);
+
+        // Google-only chat models missing from CPA are pruned.
+        assert!(upstream["models"].get("claude-opus-5-5-high").is_none());
+        assert!(upstream["models"].get("claude-opus-5-5-low").is_none());
+        assert!(upstream["models"].get("gemini-4-hydrogen-low").is_none());
+        assert!(upstream["models"].get("gemini-4-neon-medium").is_none());
+
+        // Exact matches, Account overrides, valid manual overrides, background/image models, and remote-only models stay.
+        assert!(upstream["models"].get("gemini-4-hydrogen-xhigh").is_some());
+        assert!(upstream["models"].get("gemini-4-neon-high").is_some());
+        assert!(upstream["models"].get("gemini-4-neon-xhigh").is_some());
+        assert!(upstream["models"].get("claude-sonnet-5-5-high").is_some());
+        assert!(upstream["models"].get("gemini-4-argon-high").is_some());
+        assert!(upstream["models"].get("gemini-3.5-flash-lite").is_some());
+        assert!(upstream["models"].get("gemini-3.1-flash-image").is_some());
+        assert!(upstream["models"].get("custom-cpa-gpt-6-luna").is_some());
+
+        // groupedModels pruned cleanly: 0-level & 1-level groups dropped; 2-level group keeps surviving levels & fixes default.
+        assert!(upstream["groupedModels"].get("claude-opus-5-5").is_none());
+        assert!(upstream["groupedModels"].get("gemini-4-hydrogen").is_none());
+        let neon_group = &upstream["groupedModels"]["gemini-4-neon"];
+        assert_eq!(neon_group["defaultThinkingSuffix"], "high");
+        let neon_suffixes: Vec<&str> = neon_group["supportedThinkingLevels"]
+            .as_array()
+            .expect("neon levels")
+            .iter()
+            .filter_map(|v| v.get("thinkingSuffix").and_then(Value::as_str))
+            .collect();
+        assert_eq!(neon_suffixes, vec!["high", "xhigh"]);
+
+        // Pruned defaultAgentModelId is repaired to a surviving picker model.
+        assert_eq!(upstream["defaultAgentModelId"], "claude-sonnet-5-5-high");
+
+        // Disabling mirror_remote_catalog preserves Google-only chat models again.
+        cfg.mirror_remote_catalog = false;
+        assert!(!is_hidden_by_remote_mirror(&cfg, "claude-opus-5-5-high"));
     }
 }

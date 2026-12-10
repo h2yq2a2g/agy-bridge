@@ -249,6 +249,9 @@ pub struct BridgeConfig {
     /// Hide remote models from the picker when they duplicate a native catalog model that auto-maps to them.
     #[serde(default = "default_true")]
     pub hide_mapped_duplicates_in_picker: bool,
+    /// Prefer the Remote catalog over Google's by hiding unmatched Google-only chat models in Remote mode.
+    #[serde(default = "default_true")]
+    pub mirror_remote_catalog: bool,
     /// Group custom effort variants (`-low/-medium/-high/-xhigh/-max`) into native `groupedModels` submenus.
     pub group_thinking_levels: bool,
     /// Automatically re-launch an unhooked running Antigravity Desktop instance via agy-bridge.
@@ -275,6 +278,7 @@ impl Default for BridgeConfig {
             auto_map_native: true,
             hide_background_in_picker: true,
             hide_mapped_duplicates_in_picker: true,
+            mirror_remote_catalog: true,
             group_thinking_levels: true,
             auto_hook_antigravity: true,
             antigravity_resources: None,

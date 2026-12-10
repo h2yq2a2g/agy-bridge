@@ -157,6 +157,7 @@
         <div class="inline-actions">
           <button type="button" class="btn btn-primary btn-sm" id="btn-auto-all-remote" data-i18n="routing.autoAllRemote">100% Remote (Auto)</button>
           <span class="badge badge-neutral hidden" id="routing-coverage-badge"></span>
+          <button type="button" class="badge badge-neutral hidden" id="routing-hidden-badge" style="cursor:pointer;border:1px solid var(--border)"></button>
         </div>
       </div>
 
@@ -492,6 +493,13 @@
           <div class="setting-toggle-copy">
             <strong data-i18n="opt.hideDups">Hide duplicate Remote items when auto-matched</strong>
             <span class="muted" data-i18n="opt.hideDupsSub">Keep only the native item in Antigravity's picker when a remote model has the same ID.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-mirror-remote" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.mirrorRemote">Prioritize Remote catalog (hide Google-only models)</strong>
+            <span class="muted" data-i18n="opt.mirrorRemoteSub">When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).</span>
           </div>
         </label>
         <label class="setting-toggle-item">
