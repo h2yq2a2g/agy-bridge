@@ -642,6 +642,43 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
     }
 }
 
+/// `POST /api/antigravity/wsl/mirrored` — write `networkingMode=mirrored` to `%USERPROFILE%\.wslconfig`
+/// and shut down WSL so WSL2 distros can reach `agy-bridge` on `127.0.0.1`.
+pub async fn enable_wsl_mirrored(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    match tokio::task::spawn_blocking(|| crate::antigravity::enable_wsl_mirrored(true)).await {
+        Ok(Ok(res)) => {
+            state.logs.push(
+                "bridge",
+                "INFO",
+                &format!(
+                    "WSL2 mirrored mode configured at {} (already_enabled={}, wsl_shutdown={})",
+                    res.path, res.already_enabled, res.wsl_shutdown_ran
+                ),
+            );
+            let wsl = crate::antigravity::detect_wsl_status();
+            Json(json!({
+                "ok": true,
+                "path": res.path,
+                "alreadyEnabled": res.already_enabled,
+                "wslShutdownRan": res.wsl_shutdown_ran,
+                "wsl": wsl,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("wsl mirrored task failed: {err}"),
+        ),
+    }
+}
+
 fn content_type_header(headers: &HeaderMap) -> &str {
     headers
         .get(header::CONTENT_TYPE)

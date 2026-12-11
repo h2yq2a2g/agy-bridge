@@ -361,20 +361,34 @@ impl AppState {
                             .read()
                             .ok()
                             .and_then(|g| g.clone());
-                        if let Some(rec) = hook_rec
+                        let proxy_url = state.proxy_url();
+                        if let Some(rec) = &hook_rec
                             && rec.pid == pid
-                            && rec.proxy_url == state.proxy_url()
+                            && rec.proxy_url == proxy_url
                         {
                             tracked_cdp_port = rec.cdp_port;
                             tracked_launched_by_bridge = true;
                         } else {
-                            tracked_launched_by_bridge = false;
                             tracked_cdp_port = tokio::task::spawn_blocking(move || {
                                 antigravity::inspect_process_cdp_port(pid)
                             })
                             .await
                             .ok()
                             .flatten();
+                            if let Some(mut rec) = hook_rec
+                                && matches_bridge_relaunch(&rec, tracked_cdp_port, &proxy_url)
+                            {
+                                // Electron app.relaunch() (e.g. Local <-> WSL switch) changes PID
+                                // while preserving our proxy env, WSLENV, and --remote-debugging-port.
+                                rec.pid = pid;
+                                antigravity::save_runtime_hook(state.data_dir(), &rec);
+                                if let Ok(mut guard) = state.last_launched_hook.write() {
+                                    *guard = Some(rec);
+                                }
+                                tracked_launched_by_bridge = true;
+                            } else {
+                                tracked_launched_by_bridge = false;
+                            }
                         }
                         state
                             .cdp_port
@@ -830,6 +844,16 @@ impl AppState {
     }
 }
 
+/// Recognizes an Electron `app.relaunch()` (such as switching Antigravity between Local and WSL)
+/// that inherits our proxy env, `WSLENV`, and `--remote-debugging-port` under a new PID.
+fn matches_bridge_relaunch(
+    rec: &antigravity::RuntimeHookRecord,
+    cdp_port: Option<u16>,
+    proxy_url: &str,
+) -> bool {
+    cdp_port.is_some() && rec.cdp_port == cdp_port && rec.proxy_url == proxy_url
+}
+
 /// Construct the Axum router combining control-plane `/api/*`, embedded `/ui/*`, and Gemini proxy fallback.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -854,6 +878,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/update/install", post(api::install_update))
         .route("/api/antigravity", get(api::get_antigravity))
         .route("/api/antigravity/launch", post(api::launch_antigravity))
+        .route("/api/antigravity/wsl/mirrored", post(api::enable_wsl_mirrored))
         .route(
             "/api/wallpaper",
             post(api::upload_wallpaper)
@@ -1494,6 +1519,20 @@ mod integration_tests {
         assert!(!should_trigger_auto_hook(
             true, false, false, false, false, HookState::ProxyOnly, false, false, true
         ));
+    }
+
+    #[test]
+    fn matches_bridge_relaunch_only_when_cdp_port_and_proxy_match() {
+        let rec = antigravity::RuntimeHookRecord {
+            pid: 1000,
+            cdp_port: Some(19222),
+            proxy_url: "http://127.0.0.1:41990".to_owned(),
+            launched_at_ms: 1,
+        };
+        assert!(matches_bridge_relaunch(&rec, Some(19222), "http://127.0.0.1:41990"));
+        assert!(!matches_bridge_relaunch(&rec, None, "http://127.0.0.1:41990"));
+        assert!(!matches_bridge_relaunch(&rec, Some(19223), "http://127.0.0.1:41990"));
+        assert!(!matches_bridge_relaunch(&rec, Some(19222), "http://127.0.0.1:41991"));
     }
 
     #[test]

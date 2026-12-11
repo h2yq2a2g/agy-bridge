@@ -69,6 +69,13 @@
       </div>
     </div>
 
+    <div id="wsl-mirrored-banner" class="notice notice-warn hidden" role="alert">
+      <div class="notice-row">
+        <span id="wsl-mirrored-banner-text" data-i18n="banner.wslMirrored">Antigravity WSL2 requires networkingMode=mirrored in .wslconfig so WSL can reach agy-bridge on 127.0.0.1.</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-enable-wsl-mirrored-banner" data-i18n="action.enableWslMirrored">Enable Mirrored Mode</button>
+      </div>
+    </div>
+
     <!-- TAB 1: ROUTING -->
     <section class="panel" id="tab-routing">
       <div id="master-account-banner" class="notice notice-warn hidden" role="status">
@@ -455,6 +462,13 @@
         <div class="kv-row"><span>Antigravity</span><span class="mono" id="st-agy-summary">—</span></div>
         <div class="kv-row"><span data-i18n="set.hookStatus">Hook Status</span><span class="mono" id="st-hook-status">—</span></div>
         <div class="kv-row"><span data-i18n="set.proxyConn">Bridge Connection</span><span class="mono" id="st-proxy-conn">—</span></div>
+        <div class="kv-row hidden" id="wsl-status-row">
+          <span data-i18n="set.wslMirrored">WSL2 (Mirrored Mode)</span>
+          <div class="inline-actions">
+            <span class="mono" id="st-wsl-status">—</span>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-enable-wsl-mirrored" data-i18n="action.enableWslMirrored">Enable Mirrored Mode</button>
+          </div>
+        </div>
         <div class="kv-row"><span>agy-bridge</span><span class="mono" id="upd-summary">—</span></div>
         <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
       </div>

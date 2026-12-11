@@ -17,6 +17,36 @@ use crate::logs::RuntimeLog;
 
 static LAUNCH_GENERATION: AtomicU64 = AtomicU64::new(0);
 const RUNTIME_HOOK_FILE: &str = "runtime_hook.json";
+const WSL_PROXY_ENV_ENTRIES: [&str; 3] = [
+    "CLOUD_CODE_URL/u",
+    "AICODE_ENDPOINT_URL/u",
+    "GOOGLE_GEMINI_BASE_URL/u",
+];
+
+/// Windows Subsystem for Linux (WSL2) integration and `mirrored` networking status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslStatus {
+    /// Whether `wsl.exe` is available on this Windows host.
+    pub available: bool,
+    /// Active WSL distro persisted in Antigravity's `wsl_state.json`, when connected to WSL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_distro: Option<String>,
+    /// Whether `%USERPROFILE%\.wslconfig` configures `networkingMode=mirrored` under `[wsl2]`.
+    pub mirrored_enabled: bool,
+    /// Path to `%USERPROFILE%\.wslconfig` on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wslconfig_path: Option<String>,
+}
+
+/// Outcome of enabling `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslMirroredResult {
+    pub path: String,
+    pub already_enabled: bool,
+    pub wsl_shutdown_ran: bool,
+}
 
 /// Live bridge attachment state for the running Antigravity Desktop session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -82,6 +112,7 @@ pub struct AntigravityStatus {
     pub cdp_targets: usize,
     pub auto_hook: bool,
     pub proxy_url: String,
+    pub wsl: WslStatus,
 }
 
 /// Bind and immediately release an ephemeral `127.0.0.1` port for loopback CDP injection.
@@ -98,6 +129,7 @@ pub fn reserve_loopback_port() -> Option<u16> {
 pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> AntigravityStatus {
     let found_paths = locate_antigravity(explicit_resources);
     let (log_route, proxy_connected) = inspect_ls_log(proxy_url);
+    let wsl = detect_wsl_status();
     match found_paths {
         Some((exe, resources, version)) => AntigravityStatus {
             found: true,
@@ -115,6 +147,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             cdp_targets: 0,
             auto_hook: true,
             proxy_url: proxy_url.to_owned(),
+            wsl,
         },
         None => AntigravityStatus {
             found: false,
@@ -132,6 +165,7 @@ pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> Antig
             cdp_targets: 0,
             auto_hook: true,
             proxy_url: proxy_url.to_owned(),
+            wsl,
         },
     }
 }
@@ -248,7 +282,9 @@ pub fn find_running_antigravity_pid() -> Option<u32> {
                     let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                     if exe_name.eq_ignore_ascii_case("antigravity.exe") {
                         agy.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                    } else if exe_name.eq_ignore_ascii_case("language_server.exe") {
+                    } else if exe_name.eq_ignore_ascii_case("language_server.exe")
+                        || exe_name.eq_ignore_ascii_case("wsl.exe")
+                    {
                         ls.insert(entry.th32ParentProcessID);
                     }
                     if Process32NextW(snap, &raw mut entry) == 0 {
@@ -401,6 +437,15 @@ pub fn launch_with_proxy_detailed(
         .env("AICODE_ENDPOINT_URL", proxy_url)
         .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
         .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        // Forward bridge proxy env vars across the Windows -> WSL boundary;
+        // Antigravity appends its own entries to WSLENV without overwriting ours.
+        let existing_wslenv = std::env::vars()
+            .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
+            .map(|(_, v)| v);
+        cmd.env("WSLENV", build_wslenv_value(existing_wslenv.as_deref()));
+    }
     if let Some(port) = cdp_port.filter(|&p| p > 0) {
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg("--remote-debugging-address=127.0.0.1");
@@ -747,6 +792,267 @@ fn default_ls_log_path() -> Option<PathBuf> {
     }
 }
 
+/// Build a `WSLENV` string preserving existing entries while appending bridge proxy vars (`/u`).
+#[must_use]
+pub fn build_wslenv_value(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(raw) = existing {
+        for part in raw.trim().trim_end_matches(':').split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+            {
+                entries.push(trimmed.to_owned());
+            }
+        }
+    }
+    for required in WSL_PROXY_ENV_ENTRIES {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+            entries.push(required.to_owned());
+        }
+    }
+    entries.join(":")
+}
+
+/// Inspect Windows Subsystem for Linux (WSL2) availability, active Antigravity distro, and mirrored mode.
+#[must_use]
+pub fn detect_wsl_status() -> WslStatus {
+    #[cfg(windows)]
+    {
+        let wsl_exe = default_wsl_exe_path();
+        let available = wsl_exe.is_file();
+        let active_distro = default_wsl_state_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| parse_wsl_state_distro(&raw));
+        let wslconfig = default_wslconfig_path();
+        let mirrored_enabled = wslconfig
+            .as_deref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| decode_wslconfig_bytes(&bytes))
+            .is_some_and(|raw| is_wsl_mirrored_configured(&raw));
+        WslStatus {
+            available,
+            active_distro,
+            mirrored_enabled,
+            wslconfig_path: wslconfig.map(|p| p.display().to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        WslStatus::default()
+    }
+}
+
+/// Enable `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` and optionally run `wsl --shutdown`.
+///
+/// # Errors
+/// Returns [`BridgeError::Antigravity`] on non-Windows hosts or when `.wslconfig` cannot be read or written.
+pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let Some(cfg_path) = default_wslconfig_path() else {
+            return Err(BridgeError::Antigravity(
+                "cannot resolve USERPROFILE for .wslconfig".to_owned(),
+            ));
+        };
+
+        let existing = if cfg_path.exists() {
+            let bytes = fs::read(&cfg_path).map_err(|e| {
+                BridgeError::Antigravity(format!("failed to read {}: {e}", cfg_path.display()))
+            })?;
+            decode_wslconfig_bytes(&bytes).ok_or_else(|| {
+                BridgeError::Antigravity(format!(
+                    "{} is not valid UTF-8/UTF-16 text",
+                    cfg_path.display()
+                ))
+            })?
+        } else {
+            String::new()
+        };
+
+        let already_enabled = is_wsl_mirrored_configured(&existing);
+        if !already_enabled {
+            let updated = upsert_wsl_mirrored_config(&existing);
+            let tmp_path = cfg_path.with_extension("wslconfig.tmp");
+            fs::write(&tmp_path, updated.as_bytes()).map_err(|e| {
+                BridgeError::Antigravity(format!("failed to write {}: {e}", tmp_path.display()))
+            })?;
+            if fs::rename(&tmp_path, &cfg_path).is_err() {
+                let _ = fs::remove_file(&cfg_path);
+                fs::rename(&tmp_path, &cfg_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    BridgeError::Antigravity(format!(
+                        "failed to update {}: {e}",
+                        cfg_path.display()
+                    ))
+                })?;
+            }
+        }
+
+        let mut wsl_shutdown_ran = false;
+        let wsl_exe = default_wsl_exe_path();
+        if shutdown_wsl && wsl_exe.is_file() {
+            wsl_shutdown_ran = Command::new(&wsl_exe)
+                .arg("--shutdown")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+
+        Ok(WslMirroredResult {
+            path: cfg_path.display().to_string(),
+            already_enabled,
+            wsl_shutdown_ran,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shutdown_wsl;
+        Err(BridgeError::Antigravity(
+            "WSL mirrored networking is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn default_wsl_exe_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    PathBuf::from(sys_root).join("System32").join("wsl.exe")
+}
+
+#[cfg(windows)]
+fn default_wsl_state_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(PathBuf::from(appdata).join("Antigravity/wsl_state.json"))
+}
+
+#[cfg(windows)]
+fn default_wslconfig_path() -> Option<PathBuf> {
+    let profile = std::env::var("USERPROFILE").ok()?;
+    Some(PathBuf::from(profile).join(".wslconfig"))
+}
+
+/// Extract the active WSL distro name from Antigravity's `wsl_state.json`.
+#[must_use]
+pub fn parse_wsl_state_distro(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let distro = val.get("distro")?.as_str()?.trim();
+    if distro.is_empty() {
+        None
+    } else {
+        Some(distro.to_owned())
+    }
+}
+
+/// Decode `.wslconfig` bytes supporting UTF-8 (with optional BOM) and UTF-16LE (with BOM).
+#[must_use]
+pub fn decode_wslconfig_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(ToOwned::to_owned);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (pairs, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        return String::from_utf16(&units).ok();
+    }
+    std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+}
+
+/// Return `true` when `.wslconfig` sets `networkingMode=mirrored` inside `[wsl2]`.
+#[must_use]
+pub fn is_wsl_mirrored_configured(raw: &str) -> bool {
+    let mut in_wsl2 = false;
+    let mut mirrored = false;
+    for line in raw.trim_start_matches('\u{FEFF}').lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            in_wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+            continue;
+        }
+        if in_wsl2
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("networkingMode")
+        {
+            let value = v.split(['#', ';']).next().unwrap_or("").trim();
+            mirrored = value.eq_ignore_ascii_case("mirrored");
+        }
+    }
+    mirrored
+}
+
+/// Insert or update `networkingMode=mirrored` under `[wsl2]` while preserving all other settings and comments.
+#[must_use]
+pub fn upsert_wsl_mirrored_config(raw: &str) -> String {
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let newline = if clean.contains("\r\n") || cfg!(windows) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if clean.trim().is_empty() {
+        return format!("[wsl2]{newline}networkingMode=mirrored{newline}");
+    }
+
+    let mut lines: Vec<String> = clean.lines().map(ToOwned::to_owned).collect();
+    let mut in_wsl2 = false;
+    let mut wsl2_header_idx: Option<usize> = None;
+    let mut mode_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            in_wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+            if in_wsl2 && wsl2_header_idx.is_none() {
+                wsl2_header_idx = Some(idx);
+            }
+            continue;
+        }
+        if in_wsl2
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("networkingMode")
+        {
+            mode_idx = Some(idx);
+        }
+    }
+
+    if let Some(idx) = mode_idx {
+        lines[idx] = "networkingMode=mirrored".to_owned();
+    } else if let Some(header_idx) = wsl2_header_idx {
+        lines.insert(header_idx + 1, "networkingMode=mirrored".to_owned());
+    } else {
+        if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[wsl2]".to_owned());
+        lines.push("networkingMode=mirrored".to_owned());
+    }
+
+    let mut out = lines.join(newline);
+    out.push_str(newline);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -886,5 +1192,75 @@ mod tests {
         };
         save_runtime_hook(dir.path(), &rec);
         assert_eq!(load_runtime_hook(dir.path()), Some(rec));
+    }
+
+    #[test]
+    fn build_wslenv_value_preserves_existing_and_deduplicates() {
+        assert_eq!(
+            build_wslenv_value(None),
+            "CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+        );
+        assert_eq!(
+            build_wslenv_value(Some("WT_SESSION:CLOUD_CODE_URL/u:")),
+            "WT_SESSION:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+        );
+        assert_eq!(
+            build_wslenv_value(Some("cloud_code_url/u:FOO/p")),
+            "cloud_code_url/u:FOO/p:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+        );
+    }
+
+    #[test]
+    fn parse_wsl_state_distro_handles_empty_and_active_values() {
+        assert_eq!(parse_wsl_state_distro(r#"{"distro":""}"#), None);
+        assert_eq!(parse_wsl_state_distro(r#"{"distro":"  "}"#), None);
+        assert_eq!(
+            parse_wsl_state_distro(r#"{"distro":"Ubuntu-24.04"}"#),
+            Some("Ubuntu-24.04".to_owned())
+        );
+        assert_eq!(parse_wsl_state_distro("not json"), None);
+    }
+
+    #[test]
+    fn wsl_mirrored_config_detects_and_upserts_cleanly() {
+        assert!(!is_wsl_mirrored_configured(""));
+        assert!(!is_wsl_mirrored_configured("[wsl2]\nnetworkingMode=nat\n"));
+        assert!(!is_wsl_mirrored_configured("[wsl2]\n# networkingMode=mirrored\n"));
+        assert!(!is_wsl_mirrored_configured("[experimental]\nnetworkingMode=mirrored\n"));
+        assert!(is_wsl_mirrored_configured("\u{FEFF}[WSL2]\r\nnetworkingMode = Mirrored ; ok\r\n"));
+
+        let created = upsert_wsl_mirrored_config("");
+        assert!(is_wsl_mirrored_configured(&created));
+
+        let updated_nat = upsert_wsl_mirrored_config("[wsl2]\nmemory=8GB\nnetworkingMode=nat\nprocessors=4\n");
+        assert!(is_wsl_mirrored_configured(&updated_nat));
+        assert!(updated_nat.contains("memory=8GB"));
+        assert!(updated_nat.contains("processors=4"));
+        assert!(!updated_nat.contains("networkingMode=nat"));
+
+        let added_in_section = upsert_wsl_mirrored_config("[wsl2]\nmemory=8GB\n[experimental]\nautoMemoryReclaim=gradual\n");
+        assert!(is_wsl_mirrored_configured(&added_in_section));
+        assert!(added_in_section.contains("memory=8GB"));
+        assert!(added_in_section.contains("autoMemoryReclaim=gradual"));
+
+        let added_section = upsert_wsl_mirrored_config("[experimental]\nsparseVhd=true\n");
+        assert!(is_wsl_mirrored_configured(&added_section));
+        assert!(added_section.contains("sparseVhd=true"));
+    }
+
+    #[test]
+    fn decode_wslconfig_bytes_supports_utf8_bom_and_utf16le() {
+        let utf8_bom = b"\xEF\xBB\xBF[wsl2]\nnetworkingMode=mirrored\n";
+        assert!(is_wsl_mirrored_configured(
+            &decode_wslconfig_bytes(utf8_bom).expect("utf8 bom")
+        ));
+
+        let mut utf16 = vec![0xFF_u8, 0xFE_u8];
+        for unit in "[wsl2]\r\nnetworkingMode=mirrored\r\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(is_wsl_mirrored_configured(
+            &decode_wslconfig_bytes(&utf16).expect("utf16le")
+        ));
     }
 }

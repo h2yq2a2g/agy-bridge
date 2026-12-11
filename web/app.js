@@ -10,6 +10,8 @@
       'action.launch': 'Launch Antigravity',
       'action.relaunch': 'Relaunch Antigravity',
       'action.hookNow': 'Hook Antigravity',
+      'action.enableWslMirrored': 'Enable Mirrored Mode',
+      'action.enablingWslMirrored': 'Enabling…',
       'action.switchRemote': 'Switch to Remote',
       'action.refresh': 'Refresh',
       'action.clear': 'Clear',
@@ -27,6 +29,7 @@
       'banner.auth': 'Session expired. Open the panel from the system tray icon to sign in again.',
       'banner.masterAccount': 'Master mode is set to Account — all per-model Remote rules below are paused.',
       'banner.proxyBypass': 'Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).',
+      'banner.wslMirrored': 'Antigravity WSL2 requires networkingMode=mirrored in .wslconfig so WSL can reach agy-bridge on 127.0.0.1.',
       'setup.title': 'Quick Setup',
       'setup.desc': 'Complete these 3 steps once to route Antigravity through your external models.',
       'setup.s1.title': 'Connect a provider',
@@ -104,6 +107,7 @@
       'opt.mirrorRemote': 'Prioritize Remote catalog (hide Google-only models)',
       'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).',
       'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
+      'confirm.wslMirrored': 'Write networkingMode=mirrored to %USERPROFILE%\\.wslconfig and run "wsl --shutdown" to apply? Running WSL distros/terminals will restart.',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
       'rules.add': 'Add Rule',
@@ -207,6 +211,9 @@
       'set.proxyConn': 'Bridge Connection',
       'set.connOk': 'Connected via bridge',
       'set.connBypass': 'Bypassing bridge (unhooked)',
+      'set.wslMirrored': 'WSL2 (Mirrored Mode)',
+      'set.wslReady': 'Mirrored mode enabled',
+      'set.wslNeedsMirrored': 'NAT — Mirrored mode required for WSL',
       'hook.off': 'Antigravity: OFF',
       'hook.hooked': 'ON · Hooked',
       'hook.proxy_only': 'ON · Proxy only',
@@ -254,6 +261,8 @@
       'toast.presetRestored': 'Restored default routing preset',
       'toast.allRemoteClean': '100% Remote routing enabled',
       'toast.allRemoteMismatches': '100% Remote active ({n} mismatched model(s) ready to pick below)',
+      'toast.wslMirroredOk': 'WSL2 mirrored mode enabled. Relaunch Antigravity if WSL was active.',
+      'toast.wslMirroredAlready': 'WSL2 mirrored mode is already enabled.',
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
@@ -263,6 +272,8 @@
       'action.launch': 'Mở Antigravity',
       'action.relaunch': 'Mở lại qua Bridge',
       'action.hookNow': 'Hook Antigravity',
+      'action.enableWslMirrored': 'Bật chế độ Mirrored',
+      'action.enablingWslMirrored': 'Đang bật…',
       'action.switchRemote': 'Bật lại Remote',
       'action.refresh': 'Làm mới',
       'action.clear': 'Xóa',
@@ -280,6 +291,7 @@
       'banner.auth': 'Phiên đăng nhập đã hết hạn. Hãy mở lại từ biểu tượng khay hệ thống.',
       'banner.masterAccount': 'Chế độ tổng đang ở Tài khoản — toàn bộ quy tắc Remote bên dưới đang tạm bỏ qua.',
       'banner.proxyBypass': 'Antigravity đang gọi thẳng Google và bỏ qua agy-bridge (thường xảy ra sau khi app tự cập nhật).',
+      'banner.wslMirrored': 'Antigravity WSL2 cần bật networkingMode=mirrored trong .wslconfig để WSL kết nối vào agy-bridge (127.0.0.1).',
       'setup.title': 'Thiết lập nhanh',
       'setup.desc': 'Làm 3 bước này 1 lần để Antigravity dùng model từ nguồn ngoài.',
       'setup.s1.title': 'Kết nối nguồn API',
@@ -357,6 +369,7 @@
       'opt.mirrorRemote': 'Ưu tiên danh sách Remote (ẩn model chỉ có ở Google)',
       'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp 1:1, ghi đè tay và model chạy Tài khoản).',
       'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
+      'confirm.wslMirrored': 'Ghi networkingMode=mirrored vào %USERPROFILE%\\.wslconfig và chạy "wsl --shutdown" để áp dụng ngay? Các distro/terminal WSL đang chạy sẽ khởi động lại.',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
       'rules.add': 'Thêm quy tắc',
@@ -460,6 +473,9 @@
       'set.proxyConn': 'Kết nối Bridge',
       'set.connOk': 'Đang đi qua Bridge',
       'set.connBypass': 'Đang đi thẳng Google (chưa hook)',
+      'set.wslMirrored': 'WSL2 (Chế độ Mirrored)',
+      'set.wslReady': 'Đã bật chế độ Mirrored',
+      'set.wslNeedsMirrored': 'NAT — Cần bật Mirrored để dùng WSL',
       'hook.off': 'Antigravity: Tắt',
       'hook.hooked': 'ON · Đã hook',
       'hook.proxy_only': 'ON · Chỉ Proxy (thiếu CDP)',
@@ -507,6 +523,8 @@
       'toast.presetRestored': 'Đã khôi phục preset mặc định',
       'toast.allRemoteClean': 'Đã bật điều hướng 100% Remote',
       'toast.allRemoteMismatches': 'Đã bật 100% Remote (còn {n} model lệch tên cần chọn thay thế bên dưới)',
+      'toast.wslMirroredOk': 'Đã bật WSL2 mirrored mode. Mở lại Antigravity nếu đang chạy WSL.',
+      'toast.wslMirroredAlready': 'WSL2 mirrored mode đã được bật sẵn.',
     },
   };
 
@@ -1828,6 +1846,26 @@
     }
 
     $('proxy-bypass-banner')?.classList.toggle('hidden', !(st.running && (hs === 'unhooked' || st.proxyConnected === false)));
+    const wsl = st.wsl;
+    const wslRow = $('wsl-status-row');
+    if (wslRow) {
+      const showWsl = Boolean(wsl?.available);
+      wslRow.classList.toggle('hidden', !showWsl);
+      if (showWsl) {
+        const wslEl = $('st-wsl-status');
+        if (wslEl) {
+          const base = wsl.mirroredEnabled ? t('set.wslReady') : t('set.wslNeedsMirrored');
+          wslEl.textContent = wsl.activeDistro ? `${base} · ${wsl.activeDistro}` : base;
+        }
+        $('btn-enable-wsl-mirrored')?.classList.toggle('hidden', Boolean(wsl.mirroredEnabled));
+      }
+    }
+    const showWslBanner = Boolean(wsl?.available && wsl.activeDistro && !wsl.mirroredEnabled);
+    $('wsl-mirrored-banner')?.classList.toggle('hidden', !showWslBanner);
+    const wslBannerText = $('wsl-mirrored-banner-text');
+    if (wslBannerText && showWslBanner) {
+      wslBannerText.textContent = `${t('banner.wslMirrored')} (${wsl.activeDistro})`;
+    }
     if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
       $('route-badge').textContent = st.detectedLogRoute;
       $('route-badge').classList.remove('hidden');
@@ -2276,6 +2314,29 @@
   $('btn-launch').addEventListener('click', triggerLaunch);
   $('btn-step-launch').addEventListener('click', triggerLaunch);
   $('btn-relaunch-bypass')?.addEventListener('click', triggerLaunch);
+
+  async function triggerEnableWslMirrored() {
+    if (!window.confirm(t('confirm.wslMirrored'))) return;
+    const btns = [$('btn-enable-wsl-mirrored'), $('btn-enable-wsl-mirrored-banner')].filter(Boolean);
+    btns.forEach((b) => {
+      b.disabled = true;
+      b.textContent = t('action.enablingWslMirrored');
+    });
+    try {
+      const res = await api('/api/antigravity/wsl/mirrored', { method: 'POST' });
+      showToast(res.alreadyEnabled ? t('toast.wslMirroredAlready') : t('toast.wslMirroredOk'));
+      await refreshAntigravity();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btns.forEach((b) => {
+        b.disabled = false;
+        b.textContent = t('action.enableWslMirrored');
+      });
+    }
+  }
+  $('btn-enable-wsl-mirrored')?.addEventListener('click', triggerEnableWslMirrored);
+  $('btn-enable-wsl-mirrored-banner')?.addEventListener('click', triggerEnableWslMirrored);
 
   $('btn-dismiss-setup').addEventListener('click', () => {
     setupDismissed = true;
