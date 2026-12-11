@@ -2723,6 +2723,9 @@
   }
 
   async function triggerUpdateInstall() {
+    if (latestUpdateStatus) {
+      renderUpdateStatus({ ...latestUpdateStatus, state: 'downloading', error: null });
+    }
     try {
       showToast(t('update.st.downloading'));
       const res = await api('/api/update/install', { method: 'POST' });

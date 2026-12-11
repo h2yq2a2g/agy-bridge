@@ -165,11 +165,15 @@ impl Updater {
 
     /// Download the Windows installer from GitHub and run a silent upgrade, then trigger shutdown.
     ///
+    /// Runs the download and installer launch inside a detached background task so browser tab
+    /// reloads or closed HTTP connections never abort the download or leave the updater stuck in
+    /// `UpdateState::Downloading`.
+    ///
     /// # Errors
     /// Returns a human-readable error string if no installer asset is available, the download URL
     /// fails trust validation, or download/spawn fails.
     pub async fn install_latest(
-        &self,
+        self: &Arc<Self>,
         http: &reqwest::Client,
         shutdown: Arc<Notify>,
     ) -> std::result::Result<UpdateStatus, String> {
@@ -181,74 +185,130 @@ impl Updater {
 
         #[cfg(windows)]
         {
-        let mut snap = self.snapshot();
-        if matches!(snap.state, UpdateState::Downloading | UpdateState::Installing) {
-            return Err("update already in progress".to_owned());
-        }
-        if !snap.update_available || snap.download_url.is_none() {
-            snap = self.check_now(http).await;
-        }
-        if !snap.update_available {
-            return Err(format!("already up to date (v{})", snap.current_version));
-        }
-        let Some(download_url) = snap.download_url.clone() else {
-            return Err("no Windows installer (.exe) found in the latest GitHub release".to_owned());
-        };
-        if !is_trusted_github_download(&download_url) {
-            return Err("refused untrusted update download host".to_owned());
-        }
+            let mut snap = self.snapshot();
+            if matches!(snap.state, UpdateState::Downloading | UpdateState::Installing) {
+                return Err("update already in progress".to_owned());
+            }
+            if !snap.update_available || snap.download_url.is_none() {
+                snap = self.check_now(http).await;
+            }
+            if !snap.update_available {
+                return Err(format!("already up to date (v{})", snap.current_version));
+            }
+            let Some(download_url) = snap.download_url.clone() else {
+                return Err("no Windows installer (.exe) found in the latest GitHub release".to_owned());
+            };
+            if !is_trusted_github_download(&download_url) {
+                return Err("refused untrusted update download host".to_owned());
+            }
 
-        if let Ok(mut guard) = self.status.write() {
-            guard.state = UpdateState::Downloading;
-            guard.error = None;
-        }
+            // Atomically claim the Downloading transition so concurrent clicks cannot race.
+            if let Ok(mut guard) = self.status.write() {
+                if matches!(guard.state, UpdateState::Downloading | UpdateState::Installing) {
+                    return Err("update already in progress".to_owned());
+                }
+                guard.state = UpdateState::Downloading;
+                guard.error = None;
+            }
 
-        let version_tag = snap
-            .latest_version
-            .clone()
-            .unwrap_or_else(|| "latest".to_owned())
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-            .collect::<String>();
-        let installer_name = format!("agy-bridge-setup-{version_tag}.exe");
-        let installer_path = std::env::temp_dir().join(&installer_name);
-        let _ = cleanup_stale_installers_in(&std::env::temp_dir(), Some(&installer_name));
+            let updater = Arc::clone(self);
+            let http = http.clone();
+            let version_tag = snap
+                .latest_version
+                .clone()
+                .unwrap_or_else(|| "latest".to_owned())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+                .collect::<String>();
 
-        if let Err(err) = download_to_file(http, &download_url, &installer_path).await {
-            self.set_error(&err);
-            return Err(err);
-        }
+            // Detach download + installer spawn from the HTTP request lifecycle so a page reload
+            // cannot cancel the future mid-download.
+            let handle = tokio::spawn(async move {
+                let mut reset_guard = InstallResetGuard::new(Arc::clone(&updater));
 
-        if let Ok(mut guard) = self.status.write() {
-            guard.state = UpdateState::Installing;
-            guard.error = None;
-        }
+                let installer_name = format!("agy-bridge-setup-{version_tag}.exe");
+                let installer_path = std::env::temp_dir().join(&installer_name);
+                let _ = cleanup_stale_installers_in(&std::env::temp_dir(), Some(&installer_name));
 
-        if let Err(err) = spawn_silent_installer(&installer_path) {
-            self.set_error(&err);
-            return Err(err);
-        }
+                if let Err(err) = download_to_file(&http, &download_url, &installer_path).await {
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
+                }
 
-        tracing::info!(
-            version = %version_tag,
-            installer = %installer_path.display(),
-            "launched silent installer; shutting down agy-bridge for upgrade"
-        );
+                if let Ok(mut guard) = updater.status.write() {
+                    guard.state = UpdateState::Installing;
+                    guard.error = None;
+                }
 
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            shutdown.notify_waiters();
-        });
+                if let Err(err) = spawn_silent_installer(&installer_path) {
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
+                }
 
-        Ok(self.snapshot())
+                reset_guard.disarm();
+                tracing::info!(
+                    version = %version_tag,
+                    installer = %installer_path.display(),
+                    "launched silent installer; shutting down agy-bridge for upgrade"
+                );
+
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    shutdown.notify_waiters();
+                });
+
+                Ok(updater.snapshot())
+            });
+
+            match handle.await {
+                Ok(res) => res,
+                Err(err) => {
+                    let msg = format!("update task aborted: {err}");
+                    self.set_error(&msg);
+                    Err(msg)
+                }
+            }
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn set_error(&self, err: &str) {
         if let Ok(mut guard) = self.status.write() {
             guard.state = UpdateState::Error;
             guard.error = Some(err.to_owned());
+        }
+    }
+}
+
+/// Ensures `UpdateState::Downloading` / `Installing` never stays stuck if the task is dropped or panics.
+#[cfg(any(windows, test))]
+struct InstallResetGuard {
+    updater: Arc<Updater>,
+    armed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl InstallResetGuard {
+    fn new(updater: Arc<Updater>) -> Self {
+        Self {
+            updater,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for InstallResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.updater
+                .set_error("installer download interrupted; please try again");
         }
     }
 }
@@ -340,14 +400,18 @@ async fn download_to_file(
     url: &str,
     dest: &PathBuf,
 ) -> std::result::Result<(), String> {
+    const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
     let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
-    let resp = http
-        .get(url)
-        .header(reqwest::header::USER_AGENT, ua)
-        .timeout(Duration::from_secs(180))
-        .send()
-        .await
-        .map_err(|e| format!("installer download failed: {e}"))?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        http.get(url)
+            .header(reqwest::header::USER_AGENT, ua)
+            .timeout(Duration::from_secs(180))
+            .send(),
+    )
+    .await
+    .map_err(|_| "installer download connection timed out".to_owned())?
+    .map_err(|e| format!("installer download failed: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("installer download returned HTTP {}", resp.status().as_u16()));
@@ -356,24 +420,62 @@ async fn download_to_file(
         return Err("installer redirect pointed to untrusted host".to_owned());
     }
 
-    let mut file = tokio::fs::File::create(dest)
+    let nonce: u32 = rand::random();
+    let part_path = dest.with_extension(format!("exe.{}.{nonce:08x}.part", std::process::id()));
+    let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|e| format!("failed to create installer file: {e}"))?;
 
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("installer stream failed: {e}"))?;
-        file.write_all(&bytes)
+    let mut magic = Vec::with_capacity(2);
+    loop {
+        let next_chunk = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
             .await
-            .map_err(|e| format!("failed writing installer: {e}"))?;
-        written += u64::try_from(bytes.len()).unwrap_or(0);
+            .map_err(|_| "installer download stalled (timed out); please retry".to_owned());
+        let chunk = match next_chunk {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(Some(Err(e))) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("installer stream failed: {e}"));
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
+            }
+        };
+        if magic.len() < 2 {
+            let need = 2 - magic.len();
+            magic.extend_from_slice(&chunk[..chunk.len().min(need)]);
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("failed writing installer: {e}"));
+        }
+        written += u64::try_from(chunk.len()).unwrap_or(0);
     }
-    file.flush()
-        .await
-        .map_err(|e| format!("failed flushing installer: {e}"))?;
-    if written < 64 * 1024 {
-        return Err("downloaded installer is unexpectedly small; aborted".to_owned());
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("failed flushing installer: {e}"));
+    }
+    drop(file);
+
+    if written < 64 * 1024 || magic.as_slice() != b"MZ" {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("downloaded installer is incomplete or invalid; aborted".to_owned());
+    }
+
+    if tokio::fs::rename(&part_path, dest).await.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+        if let Err(e) = tokio::fs::rename(&part_path, dest).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("failed finalizing installer file: {e}"));
+        }
     }
     Ok(())
 }
@@ -537,5 +639,30 @@ mod tests {
         assert!(!dir.path().join("agy-bridge-setup-1.0.1.exe").exists());
         assert!(dir.path().join("agy-bridge-setup-v1.0.12.exe").exists());
         assert!(dir.path().join("other-tool.exe").exists());
+    }
+
+    #[test]
+    fn install_reset_guard_clears_stuck_downloading_state_on_drop() {
+        let updater = Arc::new(Updater::new());
+        if let Ok(mut g) = updater.status.write() {
+            g.state = UpdateState::Downloading;
+        }
+        {
+            let _guard = InstallResetGuard::new(Arc::clone(&updater));
+        }
+        let snap = updater.snapshot();
+        assert_eq!(snap.state, UpdateState::Error);
+        assert!(snap.error.is_some());
+
+        // Disarmed guard leaves the current state untouched.
+        if let Ok(mut g) = updater.status.write() {
+            g.state = UpdateState::Installing;
+            g.error = None;
+        }
+        {
+            let mut guard = InstallResetGuard::new(Arc::clone(&updater));
+            guard.disarm();
+        }
+        assert_eq!(updater.snapshot().state, UpdateState::Installing);
     }
 }
