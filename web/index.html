@@ -71,8 +71,13 @@
 
     <div id="wsl-mirrored-banner" class="notice notice-warn hidden" role="alert">
       <div class="notice-row">
-        <span id="wsl-mirrored-banner-text" data-i18n="banner.wslMirrored">Antigravity WSL2 requires networkingMode=mirrored in .wslconfig so WSL can reach agy-bridge on 127.0.0.1.</span>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-enable-wsl-mirrored-banner" data-i18n="action.enableWslMirrored">Enable Mirrored Mode</button>
+        <span id="wsl-mirrored-banner-text" data-i18n="banner.wslMirrored">Antigravity is using WSL2 — turn on shared networking so it can reach agy-bridge.</span>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-wsl-mirrored-banner" data-i18n="action.enableWslMirrored">Enable for WSL2</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" id="btn-wsl-relaunch-banner" data-i18n="action.relaunch">Relaunch Antigravity</button>
+          <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-wsl-copy-shutdown-banner" data-i18n="action.copyShutdown">Copy wsl --shutdown</button>
+          <button type="button" class="btn btn-icon" id="btn-dismiss-wsl-banner" aria-label="Dismiss">&times;</button>
+        </div>
       </div>
     </div>
 
@@ -462,13 +467,6 @@
         <div class="kv-row"><span>Antigravity</span><span class="mono" id="st-agy-summary">—</span></div>
         <div class="kv-row"><span data-i18n="set.hookStatus">Hook Status</span><span class="mono" id="st-hook-status">—</span></div>
         <div class="kv-row"><span data-i18n="set.proxyConn">Bridge Connection</span><span class="mono" id="st-proxy-conn">—</span></div>
-        <div class="kv-row hidden" id="wsl-status-row">
-          <span data-i18n="set.wslMirrored">WSL2 (Mirrored Mode)</span>
-          <div class="inline-actions">
-            <span class="mono" id="st-wsl-status">—</span>
-            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-enable-wsl-mirrored" data-i18n="action.enableWslMirrored">Enable Mirrored Mode</button>
-          </div>
-        </div>
         <div class="kv-row"><span>agy-bridge</span><span class="mono" id="upd-summary">—</span></div>
         <div class="kv-row hidden" id="upd-notes-row"><span data-i18n="update.notes">Release Notes</span><span id="upd-notes" class="upd-notes"></span></div>
       </div>
@@ -524,6 +522,38 @@
           </div>
         </label>
       </div>
+
+      <details class="disclosure spacer-top" id="env-disclosure">
+        <summary class="disclosure-summary">
+          <div class="disclosure-title">
+            <span data-i18n="env.title">Remote Environments (WSL2 &amp; SSH)</span>
+            <span class="badge badge-neutral" id="env-summary-badge" data-i18n="env.localOnly">Local only</span>
+          </div>
+          <span class="disclosure-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="disclosure-body env-body">
+          <div class="env-toolbar">
+            <p class="muted env-desc" data-i18n="env.desc">Use agy-bridge in WSL2 or keep it running 24/7 on Linux SSH servers.</p>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-primary btn-sm hidden" id="btn-ssh-sync-all"></button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ssh-toggle-add" data-i18n="env.addSsh">+ Add SSH</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-ssh-refresh" data-i18n="action.refresh">Refresh</button>
+            </div>
+          </div>
+          <div id="ssh-loopback-warn" class="notice notice-warn env-inline-warn hidden" role="status">
+            <div class="notice-row">
+              <span id="ssh-loopback-warn-text"></span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ssh-open-providers" data-i18n="env.editProviders">Edit Providers</button>
+            </div>
+          </div>
+          <form id="ssh-add-form" class="env-add-bar hidden">
+            <input type="text" id="ssh-host-input" class="mono" data-i18n-placeholder="ssh.phHost" placeholder="user@host or ~/.ssh/config name (e.g. ubuntu@1.2.3.4)" />
+            <button type="submit" class="btn btn-secondary btn-sm" id="btn-ssh-probe-input" data-i18n="ssh.check">Check</button>
+            <button type="button" class="btn btn-icon" id="btn-ssh-close-add" aria-label="Close">&times;</button>
+          </form>
+          <div id="env-list" class="env-list"></div>
+        </div>
+      </details>
 
       <div class="section-head spacer-top">
         <div>

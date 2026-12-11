@@ -226,12 +226,18 @@ pub fn select_main_antigravity_pid(agy_procs: &[(u32, u32)], ls_parents: &HashSe
     if agy_procs.is_empty() {
         return None;
     }
-    if let Some(&(pid, _)) = agy_procs.iter().find(|&&(pid, _)| ls_parents.contains(&pid)) {
+    let agy_pids: HashSet<u32> = agy_procs.iter().map(|&(pid, _)| pid).collect();
+    if let Some(&(pid, _)) = agy_procs
+        .iter()
+        .find(|&&(pid, ppid)| !agy_pids.contains(&ppid) && ls_parents.contains(&pid))
+    {
         return Some(pid);
     }
-    let agy_pids: HashSet<u32> = agy_procs.iter().map(|&(pid, _)| pid).collect();
     let agy_parents: HashSet<u32> = agy_procs.iter().map(|&(_, ppid)| ppid).collect();
-    if let Some(&(pid, _)) = agy_procs.iter().find(|&&(pid, _)| agy_parents.contains(&pid)) {
+    if let Some(&(pid, _)) = agy_procs
+        .iter()
+        .find(|&&(pid, ppid)| !agy_pids.contains(&ppid) && agy_parents.contains(&pid))
+    {
         return Some(pid);
     }
     agy_procs
@@ -792,24 +798,39 @@ fn default_ls_log_path() -> Option<PathBuf> {
     }
 }
 
-/// Build a `WSLENV` string preserving existing entries while appending bridge proxy vars (`/u`).
+/// Build a `WSLENV` string preserving existing entries while ensuring bridge proxy vars use `/u`.
 #[must_use]
 pub fn build_wslenv_value(existing: Option<&str>) -> String {
+    let required_names: Vec<&str> = WSL_PROXY_ENV_ENTRIES
+        .iter()
+        .map(|entry| entry.split('/').next().unwrap_or(entry))
+        .collect();
     let mut entries: Vec<String> = Vec::new();
     if let Some(raw) = existing {
         for part in raw.trim().trim_end_matches(':').split(':') {
             let trimmed = part.trim();
-            if !trimmed.is_empty()
-                && !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+            if trimmed.is_empty() {
+                continue;
+            }
+            let var_name = trimmed.split('/').next().unwrap_or(trimmed);
+            if required_names
+                .iter()
+                .any(|req| req.eq_ignore_ascii_case(var_name))
             {
+                continue;
+            }
+            if !entries.iter().any(|e| {
+                e.split('/')
+                    .next()
+                    .unwrap_or(e)
+                    .eq_ignore_ascii_case(var_name)
+            }) {
                 entries.push(trimmed.to_owned());
             }
         }
     }
     for required in WSL_PROXY_ENV_ENTRIES {
-        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
-            entries.push(required.to_owned());
-        }
+        entries.push((*required).to_owned());
     }
     entries.join(":")
 }
@@ -851,6 +872,7 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::time::Instant;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let Some(cfg_path) = default_wslconfig_path() else {
@@ -876,14 +898,19 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
         let already_enabled = is_wsl_mirrored_configured(&existing);
         if !already_enabled {
             let updated = upsert_wsl_mirrored_config(&existing);
-            let tmp_path = cfg_path.with_extension("wslconfig.tmp");
+            let nonce: u32 = rand::random();
+            let tmp_name = format!(".wslconfig.{}.{nonce:08x}.tmp", std::process::id());
+            let tmp_path = cfg_path
+                .parent()
+                .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
             fs::write(&tmp_path, updated.as_bytes()).map_err(|e| {
                 BridgeError::Antigravity(format!("failed to write {}: {e}", tmp_path.display()))
             })?;
             if fs::rename(&tmp_path, &cfg_path).is_err() {
-                let _ = fs::remove_file(&cfg_path);
-                fs::rename(&tmp_path, &cfg_path).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
+                // On Windows rename fails when target exists; overwrite directly without deleting first.
+                let write_res = fs::write(&cfg_path, updated.as_bytes());
+                let _ = fs::remove_file(&tmp_path);
+                write_res.map_err(|e| {
                     BridgeError::Antigravity(format!(
                         "failed to update {}: {e}",
                         cfg_path.display()
@@ -894,15 +921,33 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
 
         let mut wsl_shutdown_ran = false;
         let wsl_exe = default_wsl_exe_path();
-        if shutdown_wsl && wsl_exe.is_file() {
-            wsl_shutdown_ran = Command::new(&wsl_exe)
+        if shutdown_wsl
+            && wsl_exe.is_file()
+            && let Ok(mut child) = Command::new(&wsl_exe)
                 .arg("--shutdown")
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+                .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        wsl_shutdown_ran = status.success();
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
 
         Ok(WslMirroredResult {
@@ -967,6 +1012,14 @@ pub fn decode_wslconfig_bytes(bytes: &[u8]) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
 }
 
+fn parse_ini_section(trimmed: &str) -> Option<&str> {
+    let without_comment = trimmed.split(['#', ';']).next().unwrap_or("").trim();
+    without_comment
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+}
+
 /// Return `true` when `.wslconfig` sets `networkingMode=mirrored` inside `[wsl2]`.
 #[must_use]
 pub fn is_wsl_mirrored_configured(raw: &str) -> bool {
@@ -977,11 +1030,8 @@ pub fn is_wsl_mirrored_configured(raw: &str) -> bool {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if let Some(section) = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            in_wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+        if let Some(section) = parse_ini_section(trimmed) {
+            in_wsl2 = section.eq_ignore_ascii_case("wsl2");
             continue;
         }
         if in_wsl2
@@ -1011,18 +1061,15 @@ pub fn upsert_wsl_mirrored_config(raw: &str) -> String {
     let mut lines: Vec<String> = clean.lines().map(ToOwned::to_owned).collect();
     let mut in_wsl2 = false;
     let mut wsl2_header_idx: Option<usize> = None;
-    let mut mode_idx: Option<usize> = None;
+    let mut mode_indices: Vec<usize> = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if let Some(section) = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            in_wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+        if let Some(section) = parse_ini_section(trimmed) {
+            in_wsl2 = section.eq_ignore_ascii_case("wsl2");
             if in_wsl2 && wsl2_header_idx.is_none() {
                 wsl2_header_idx = Some(idx);
             }
@@ -1032,12 +1079,15 @@ pub fn upsert_wsl_mirrored_config(raw: &str) -> String {
             && let Some((k, _)) = trimmed.split_once('=')
             && k.trim().eq_ignore_ascii_case("networkingMode")
         {
-            mode_idx = Some(idx);
+            mode_indices.push(idx);
         }
     }
 
-    if let Some(idx) = mode_idx {
-        lines[idx] = "networkingMode=mirrored".to_owned();
+    if let Some(&first_idx) = mode_indices.first() {
+        lines[first_idx] = "networkingMode=mirrored".to_owned();
+        for &dup_idx in mode_indices.iter().skip(1).rev() {
+            lines.remove(dup_idx);
+        }
     } else if let Some(header_idx) = wsl2_header_idx {
         lines.insert(header_idx + 1, "networkingMode=mirrored".to_owned());
     } else {
@@ -1205,8 +1255,8 @@ mod tests {
             "WT_SESSION:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
-            build_wslenv_value(Some("cloud_code_url/u:FOO/p")),
-            "cloud_code_url/u:FOO/p:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+            build_wslenv_value(Some("cloud_code_url/w:FOO/p:AICODE_ENDPOINT_URL/p")),
+            "FOO/p:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
     }
 
@@ -1246,6 +1296,10 @@ mod tests {
         let added_section = upsert_wsl_mirrored_config("[experimental]\nsparseVhd=true\n");
         assert!(is_wsl_mirrored_configured(&added_section));
         assert!(added_section.contains("sparseVhd=true"));
+
+        let commented_section = upsert_wsl_mirrored_config("[wsl2] # comment\nnetworkingMode=nat\nnetworkingMode=virtioproxy\n");
+        assert!(is_wsl_mirrored_configured(&commented_section));
+        assert_eq!(commented_section.matches("networkingMode=").count(), 1);
     }
 
     #[test]

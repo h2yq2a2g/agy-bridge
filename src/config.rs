@@ -555,9 +555,32 @@ impl ConfigStore {
             remote.api_key = self.vault.encrypt(&remote.api_key)?;
         }
         let json = serde_json::to_string_pretty(&on_disk)?;
-        let tmp_path = self.data_dir.join(".config.json.tmp");
-        fs::write(&tmp_path, format!("{json}\n"))?;
-        fs::rename(&tmp_path, &self.config_path)?;
+        let nonce: u32 = rand::random();
+        let tmp_path = self
+            .data_dir
+            .join(format!(".config.json.{}.{nonce:08x}.tmp", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700));
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(format!("{json}\n").as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp_path, format!("{json}\n"))?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, &self.config_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 

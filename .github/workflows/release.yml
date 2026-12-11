@@ -1,4 +1,4 @@
-name: Release Windows Installer
+name: Release Windows & Linux Binaries
 
 on:
   push:
@@ -33,17 +33,24 @@ jobs:
       - name: Resolve version and align Cargo.toml
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $rawTag = if ("${{ github.event_name }}" -eq "push") {
-            "${{ github.ref_name }}"
-          } elseif ("${{ inputs.tag }}" -ne "") {
-            "${{ inputs.tag }}"
+          $rawTag = if ($env:EVENT_NAME -eq "push") {
+            $env:REF_NAME
+          } elseif ($env:INPUT_TAG -ne "") {
+            $env:INPUT_TAG
           } else {
             ""
           }
 
           $cargoToml = Get-Content -Raw Cargo.toml
           if ($rawTag -ne "") {
+            if ($rawTag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') {
+              throw "Invalid release tag format: $rawTag"
+            }
             $version = $rawTag.TrimStart('v', 'V')
             $updated = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
             Set-Content -Path Cargo.toml -Value $updated -NoNewline
@@ -95,11 +102,109 @@ jobs:
             dist/agy-bridge-setup-v*.exe
             dist/SHA256SUMS.txt
 
+  build-linux-headless:
+    name: Build Linux Headless (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Align Cargo.toml version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            raw_tag="$REF_NAME"
+          else
+            raw_tag="$INPUT_TAG"
+          fi
+          if [ -n "$raw_tag" ]; then
+            if ! printf '%s' "$raw_tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+              echo "Invalid release tag format: $raw_tag" >&2
+              exit 1
+            fi
+            version="${raw_tag#v}"
+            version="${version#V}"
+            sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${version}\"/" Cargo.toml
+            tag_name="v${version}"
+          else
+            version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+            tag_name="v${version}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag_name" >> "$GITHUB_OUTPUT"
+
+      - name: Build static Linux binary (headless)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --no-default-features --target ${{ matrix.target }}
+
+      - name: Stage Linux artifact
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/agy-bridge" "dist/agy-bridge-linux-${{ matrix.arch }}"
+          chmod 755 "dist/agy-bridge-linux-${{ matrix.arch }}"
+          (cd dist && sha256sum "agy-bridge-linux-${{ matrix.arch }}" > "SHA256SUMS-linux-${{ matrix.arch }}.txt")
+
+      - name: Upload Linux workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-bridge-linux-${{ matrix.arch }}-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/agy-bridge-linux-${{ matrix.arch }}
+            dist/SHA256SUMS-linux-${{ matrix.arch }}.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows-installer, build-linux-headless]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS
+        run: |
+          cd release-artifacts
+          cat SHA256SUMS.txt SHA256SUMS-linux-*.txt | tr -d '\r' > SHA256SUMS.merged.txt
+          mv -f SHA256SUMS.merged.txt SHA256SUMS.txt
+          rm -f SHA256SUMS-linux-*.txt
+          ls -lh
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/agy-bridge-setup-v*.exe
-            dist/SHA256SUMS.txt
+            release-artifacts/agy-bridge-setup-v*.exe
+            release-artifacts/agy-bridge-linux-*
+            release-artifacts/SHA256SUMS.txt

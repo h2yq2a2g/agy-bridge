@@ -41,6 +41,17 @@ pub struct AuthQuery {
     pub code: String,
 }
 
+/// Request payload for `POST /api/ssh/probe`, `/api/ssh/install`, `/api/ssh/sync`, `/api/ssh/uninstall`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHostPayload {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub restart_ls: bool,
+}
+
 /// Request payload for `POST /api/mode`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -651,8 +662,14 @@ pub async fn enable_wsl_mirrored(
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    match tokio::task::spawn_blocking(|| crate::antigravity::enable_wsl_mirrored(true)).await {
-        Ok(Ok(res)) => {
+    match tokio::task::spawn_blocking(|| {
+        let res = crate::antigravity::enable_wsl_mirrored(true)?;
+        let wsl = crate::antigravity::detect_wsl_status();
+        Ok::<_, crate::error::BridgeError>((res, wsl))
+    })
+    .await
+    {
+        Ok(Ok((res, wsl))) => {
             state.logs.push(
                 "bridge",
                 "INFO",
@@ -661,7 +678,6 @@ pub async fn enable_wsl_mirrored(
                     res.path, res.already_enabled, res.wsl_shutdown_ran
                 ),
             );
-            let wsl = crate::antigravity::detect_wsl_status();
             Json(json!({
                 "ok": true,
                 "path": res.path,
@@ -676,6 +692,134 @@ pub async fn enable_wsl_mirrored(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("wsl mirrored task failed: {err}"),
         ),
+    }
+}
+
+/// `GET /api/ssh/hosts` — list SSH hosts discovered from Antigravity recent hosts and `~/.ssh/config`.
+pub async fn list_ssh_hosts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    match tokio::task::spawn_blocking(move || crate::remote_ssh::list_ssh_hosts(&cfg)).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed listing SSH hosts: {err}"),
+        ),
+    }
+}
+
+/// `POST /api/ssh/probe` — inspect a remote Linux SSH host over OpenSSH.
+pub async fn probe_ssh_host(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SshHostPayload>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let port = payload
+        .port
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| state.config_snapshot().server.port);
+    let probe = crate::remote_ssh::probe_ssh_host(&payload.host, port).await;
+    Json(probe).into_response()
+}
+
+/// `POST /api/ssh/install` — install Linux `agy-bridge`, sync config, start daemon, and hook env on a remote SSH host.
+pub async fn install_ssh_host(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SshHostPayload>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    let port = payload.port.filter(|&p| p > 0).unwrap_or(cfg.server.port);
+    match crate::remote_ssh::install_ssh_host(
+        &state.http,
+        state.data_dir(),
+        &cfg,
+        &payload.host,
+        port,
+        payload.restart_ls,
+    )
+    .await
+    {
+        Ok(res) => {
+            state.logs.push(
+                "bridge",
+                "INFO",
+                &format!(
+                    "installed remote agy-bridge on SSH host '{}' (port={}, source={})",
+                    res.host,
+                    res.port,
+                    res.binary_source.as_deref().unwrap_or("unknown")
+                ),
+            );
+            Json(res).into_response()
+        }
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+/// `POST /api/ssh/sync` — push latest local config to an installed remote SSH host and restart remote `agy-bridge`.
+pub async fn sync_ssh_host(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SshHostPayload>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let cfg = state.config_snapshot();
+    let port = payload.port.filter(|&p| p > 0).unwrap_or(cfg.server.port);
+    match crate::remote_ssh::sync_ssh_host_config(&cfg, &payload.host, port, payload.restart_ls)
+        .await
+    {
+        Ok(res) => {
+            state.logs.push(
+                "bridge",
+                "INFO",
+                &format!(
+                    "synced config to remote SSH host '{}' (port={})",
+                    res.host, res.port
+                ),
+            );
+            Json(res).into_response()
+        }
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+/// `POST /api/ssh/uninstall` — stop remote `agy-bridge`, remove env hooks, and delete binary on a remote SSH host.
+pub async fn uninstall_ssh_host(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SshHostPayload>,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, &headers) {
+        return err;
+    }
+    let port = payload
+        .port
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| state.config_snapshot().server.port);
+    match crate::remote_ssh::uninstall_ssh_host(&payload.host, port).await {
+        Ok(probe) => {
+            state.logs.push(
+                "bridge",
+                "INFO",
+                &format!("uninstalled remote agy-bridge on SSH host '{}'", probe.host),
+            );
+            Json(json!({ "ok": true, "probe": probe })).into_response()
+        }
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
     }
 }
 

@@ -40,6 +40,8 @@ enum Commands {
     Launch,
     /// Print detected Antigravity installation and config path
     Status,
+    /// Read a JSON BridgeConfig from stdin, encrypt secrets locally, and persist atomically
+    ImportConfig,
 }
 
 #[cfg(windows)]
@@ -49,7 +51,7 @@ fn attach_parent_console_if_cli() {
     let wants_console = std::env::args().skip(1).any(|arg| {
         matches!(
             arg.as_str(),
-            "status" | "launch" | "--help" | "-h" | "--version" | "-V" | "help"
+            "status" | "launch" | "import-config" | "--help" | "-h" | "--version" | "-V" | "help"
         )
     });
     if wants_console {
@@ -93,6 +95,15 @@ async fn main() -> anyhow::Result<()> {
             let status = detect_status(cfg.antigravity_resources.as_deref(), &proxy_url);
             println!("{}", serde_json::to_string_pretty(&status)?);
             println!("Config: {}", store.config_path().display());
+            Ok(())
+        }
+        Commands::ImportConfig => {
+            use std::io::Read;
+            let mut raw = String::new();
+            std::io::stdin().read_to_string(&mut raw)?;
+            let incoming: agy_bridge::config::BridgeConfig = serde_json::from_str(&raw)?;
+            store.save(&incoming)?;
+            println!("ok");
             Ok(())
         }
         Commands::Launch => {

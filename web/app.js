@@ -10,8 +10,10 @@
       'action.launch': 'Launch Antigravity',
       'action.relaunch': 'Relaunch Antigravity',
       'action.hookNow': 'Hook Antigravity',
-      'action.enableWslMirrored': 'Enable Mirrored Mode',
+      'action.enableWslMirrored': 'Enable for WSL2',
+      'action.enableWslOpt': 'Enable',
       'action.enablingWslMirrored': 'Enabling…',
+      'action.copyShutdown': 'Copy wsl --shutdown',
       'action.switchRemote': 'Switch to Remote',
       'action.refresh': 'Refresh',
       'action.clear': 'Clear',
@@ -29,7 +31,9 @@
       'banner.auth': 'Session expired. Open the panel from the system tray icon to sign in again.',
       'banner.masterAccount': 'Master mode is set to Account — all per-model Remote rules below are paused.',
       'banner.proxyBypass': 'Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).',
-      'banner.wslMirrored': 'Antigravity WSL2 requires networkingMode=mirrored in .wslconfig so WSL can reach agy-bridge on 127.0.0.1.',
+      'banner.wslMirrored': 'Antigravity is using WSL2 ({distro}) — turn on shared networking so it can reach agy-bridge.',
+      'banner.wslRelaunch': 'WSL2 shared networking is ready — relaunch Antigravity so WSL connects to agy-bridge.',
+      'banner.wslManualShutdown': 'Saved WSL2 shared networking. Run "wsl --shutdown" once to apply.',
       'setup.title': 'Quick Setup',
       'setup.desc': 'Complete these 3 steps once to route Antigravity through your external models.',
       'setup.s1.title': 'Connect a provider',
@@ -107,7 +111,7 @@
       'opt.mirrorRemote': 'Prioritize Remote catalog (hide Google-only models)',
       'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).',
       'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
-      'confirm.wslMirrored': 'Write networkingMode=mirrored to %USERPROFILE%\\.wslconfig and run "wsl --shutdown" to apply? Running WSL distros/terminals will restart.',
+      'confirm.wslMirrored': 'Turn on WSL2 shared networking and restart WSL now? Any open WSL terminals will reconnect.',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
       'rules.add': 'Add Rule',
@@ -211,9 +215,71 @@
       'set.proxyConn': 'Bridge Connection',
       'set.connOk': 'Connected via bridge',
       'set.connBypass': 'Bypassing bridge (unhooked)',
-      'set.wslMirrored': 'WSL2 (Mirrored Mode)',
-      'set.wslReady': 'Mirrored mode enabled',
-      'set.wslNeedsMirrored': 'NAT — Mirrored mode required for WSL',
+      'env.title': 'Remote Environments (WSL2 & SSH)',
+      'env.desc': 'Use agy-bridge in WSL2 or keep it running 24/7 on Linux SSH servers.',
+      'env.localOnly': 'Local only',
+      'env.addSsh': '+ Add SSH',
+      'env.editProviders': 'Edit Providers',
+      'env.wslName': 'WSL2',
+      'env.wslReady': 'Ready · Shared networking enabled',
+      'env.wslReadyDistro': 'Ready · {distro} can reach agy-bridge',
+      'env.wslNeedsDistro': 'Shared networking needed so {distro} can reach agy-bridge',
+      'env.wslOptional': 'Optional · Turn on shared networking to use WSL2',
+      'env.wslManualShutdown': 'Saved · Run "wsl --shutdown" to apply',
+      'env.wslRelaunch': 'Ready · Relaunch Antigravity to reconnect WSL',
+      'env.loopbackWarn': 'Local providers ({names}) use localhost and cannot be reached directly from a remote SSH server.',
+      'env.syncAll': 'Sync All ({n})',
+      'env.summaryWslNeeds': 'WSL2 needs setup',
+      'env.summarySshNeedsOne': '1 SSH needs attention',
+      'env.summarySshNeeds': '{n} SSH need attention',
+      'env.summaryActive': '{parts}',
+      'ssh.phHost': 'user@host or ~/.ssh/config name (e.g. ubuntu@1.2.3.4)',
+      'ssh.empty': 'No SSH servers found yet. Click "+ Add SSH" to connect a Linux server (SSH key login).',
+      'ssh.noClient': 'OpenSSH (ssh) was not found on this PC.',
+      'ssh.srcRecent': 'Antigravity',
+      'ssh.srcConfig': 'ssh config',
+      'ssh.srcCustom': 'added',
+      'ssh.check': 'Check',
+      'ssh.checkAgain': 'Check again',
+      'ssh.checking': 'Checking…',
+      'ssh.retry': 'Retry',
+      'ssh.copyFix': 'Copy command',
+      'ssh.setup': 'Set up',
+      'ssh.setupNow': 'Set up now',
+      'ssh.settingUp': 'Setting up…',
+      'ssh.start': 'Start',
+      'ssh.repair': 'Repair',
+      'ssh.updateTo': 'Update v{ver}',
+      'ssh.sync': 'Sync',
+      'ssh.syncOnly': 'Sync without restart',
+      'ssh.syncRestart': 'Apply & Restart',
+      'ssh.syncing': 'Syncing…',
+      'ssh.reinstall': 'Update / Reinstall',
+      'ssh.uninstall': 'Uninstall from server',
+      'ssh.uninstalling': 'Removing…',
+      'ssh.removeList': 'Remove from list',
+      'ssh.outOfSync': 'Out of sync',
+      'ssh.notChecked': 'Not checked yet',
+      'ssh.errAuth': 'SSH key login required — add your key to this server',
+      'ssh.errHostKey': 'Host not trusted yet — connect once in a terminal first',
+      'ssh.errDns': 'Host address not found — check hostname or ~/.ssh/config',
+      'ssh.errRefused': 'SSH port closed or unreachable',
+      'ssh.errTimeout': 'Connection timed out — host may be offline',
+      'ssh.unreachable': "Can't connect — check SSH key or server status",
+      'ssh.unreachableWithErr': "Can't connect · {err}",
+      'ssh.unsupported': 'Unsupported ({os}/{arch}) · Needs 64-bit Linux',
+      'ssh.notInstalled': 'Ready to set up · Linux {arch}',
+      'ssh.stopped': 'Paused · Installed {ver}',
+      'ssh.needsRepair': 'Running {ver} · Auto-connect needs repair',
+      'ssh.needsRestart': 'Running {ver} · Restart old Antigravity session to connect',
+      'ssh.activeConnected': 'Active 24/7 · {ver} · Antigravity connected',
+      'ssh.activeReady': 'Active 24/7 · {ver} · Ready for remote sessions',
+      'ssh.confirmUninstall': 'Stop and remove agy-bridge from "{host}"?',
+      'ssh.toastInstalled': 'agy-bridge is now running on {host}',
+      'ssh.toastSynced': 'Synced settings to {host}',
+      'ssh.toastSyncedRestarted': 'Synced settings & restarted old Antigravity session on {host}',
+      'ssh.toastUninstalled': 'Removed agy-bridge from {host}',
+      'toast.copied': 'Copied: {cmd}',
       'hook.off': 'Antigravity: OFF',
       'hook.hooked': 'ON · Hooked',
       'hook.proxy_only': 'ON · Proxy only',
@@ -261,8 +327,9 @@
       'toast.presetRestored': 'Restored default routing preset',
       'toast.allRemoteClean': '100% Remote routing enabled',
       'toast.allRemoteMismatches': '100% Remote active ({n} mismatched model(s) ready to pick below)',
-      'toast.wslMirroredOk': 'WSL2 mirrored mode enabled. Relaunch Antigravity if WSL was active.',
-      'toast.wslMirroredAlready': 'WSL2 mirrored mode is already enabled.',
+      'toast.wslMirroredOk': 'WSL2 shared networking enabled. Relaunch Antigravity if WSL was open.',
+      'toast.wslMirroredManual': 'Saved WSL2 setting. Run "wsl --shutdown" in terminal to apply.',
+      'toast.wslMirroredAlready': 'WSL2 shared networking is already enabled.',
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
@@ -272,8 +339,10 @@
       'action.launch': 'Mở Antigravity',
       'action.relaunch': 'Mở lại qua Bridge',
       'action.hookNow': 'Hook Antigravity',
-      'action.enableWslMirrored': 'Bật chế độ Mirrored',
+      'action.enableWslMirrored': 'Bật cho WSL2',
+      'action.enableWslOpt': 'Bật hỗ trợ',
       'action.enablingWslMirrored': 'Đang bật…',
+      'action.copyShutdown': 'Chép wsl --shutdown',
       'action.switchRemote': 'Bật lại Remote',
       'action.refresh': 'Làm mới',
       'action.clear': 'Xóa',
@@ -291,7 +360,9 @@
       'banner.auth': 'Phiên đăng nhập đã hết hạn. Hãy mở lại từ biểu tượng khay hệ thống.',
       'banner.masterAccount': 'Chế độ tổng đang ở Tài khoản — toàn bộ quy tắc Remote bên dưới đang tạm bỏ qua.',
       'banner.proxyBypass': 'Antigravity đang gọi thẳng Google và bỏ qua agy-bridge (thường xảy ra sau khi app tự cập nhật).',
-      'banner.wslMirrored': 'Antigravity WSL2 cần bật networkingMode=mirrored trong .wslconfig để WSL kết nối vào agy-bridge (127.0.0.1).',
+      'banner.wslMirrored': 'Antigravity đang dùng WSL2 ({distro}) — bật chia sẻ mạng để kết nối qua agy-bridge.',
+      'banner.wslRelaunch': 'Đã bật chia sẻ mạng WSL2 — mở lại Antigravity để WSL đi qua agy-bridge.',
+      'banner.wslManualShutdown': 'Đã lưu cài đặt WSL2. Hãy chạy "wsl --shutdown" một lần để áp dụng.',
       'setup.title': 'Thiết lập nhanh',
       'setup.desc': 'Làm 3 bước này 1 lần để Antigravity dùng model từ nguồn ngoài.',
       'setup.s1.title': 'Kết nối nguồn API',
@@ -369,7 +440,7 @@
       'opt.mirrorRemote': 'Ưu tiên danh sách Remote (ẩn model chỉ có ở Google)',
       'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp 1:1, ghi đè tay và model chạy Tài khoản).',
       'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
-      'confirm.wslMirrored': 'Ghi networkingMode=mirrored vào %USERPROFILE%\\.wslconfig và chạy "wsl --shutdown" để áp dụng ngay? Các distro/terminal WSL đang chạy sẽ khởi động lại.',
+      'confirm.wslMirrored': 'Bật chia sẻ mạng cho WSL2 và khởi động lại WSL ngay? Các cửa sổ terminal WSL đang mở sẽ tự kết nối lại.',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
       'rules.add': 'Thêm quy tắc',
@@ -473,9 +544,71 @@
       'set.proxyConn': 'Kết nối Bridge',
       'set.connOk': 'Đang đi qua Bridge',
       'set.connBypass': 'Đang đi thẳng Google (chưa hook)',
-      'set.wslMirrored': 'WSL2 (Chế độ Mirrored)',
-      'set.wslReady': 'Đã bật chế độ Mirrored',
-      'set.wslNeedsMirrored': 'NAT — Cần bật Mirrored để dùng WSL',
+      'env.title': 'Môi trường mở rộng (WSL2 & SSH)',
+      'env.desc': 'Dùng agy-bridge trong WSL2 hoặc cài chạy nền 24/7 trên máy chủ Linux qua SSH.',
+      'env.localOnly': 'Chỉ máy này',
+      'env.addSsh': '+ Thêm SSH',
+      'env.editProviders': 'Sửa nguồn API',
+      'env.wslName': 'WSL2',
+      'env.wslReady': 'Sẵn sàng · Đã bật chia sẻ mạng',
+      'env.wslReadyDistro': 'Sẵn sàng · {distro} đã nối qua cầu nối',
+      'env.wslNeedsDistro': 'Cần bật chia sẻ mạng để {distro} đi qua cầu nối',
+      'env.wslOptional': 'Tùy chọn · Bật chia sẻ mạng nếu dùng Antigravity trong WSL2',
+      'env.wslManualShutdown': 'Đã lưu · Chạy "wsl --shutdown" để áp dụng',
+      'env.wslRelaunch': 'Sẵn sàng · Mở lại Antigravity để nối lại WSL',
+      'env.loopbackWarn': 'Nguồn cục bộ ({names}) dùng địa chỉ localhost nên máy chủ SSH từ xa sẽ không gọi trực tiếp được.',
+      'env.syncAll': 'Đồng bộ tất cả ({n})',
+      'env.summaryWslNeeds': 'WSL2 cần bật',
+      'env.summarySshNeedsOne': '1 SSH cần xử lý',
+      'env.summarySshNeeds': '{n} SSH cần xử lý',
+      'env.summaryActive': '{parts}',
+      'ssh.phHost': 'user@host hoặc tên trong ~/.ssh/config (VD ubuntu@1.2.3.4)',
+      'ssh.empty': 'Chưa tìm thấy máy chủ SSH nào. Bấm "+ Thêm SSH" để nối máy Linux (dùng SSH key).',
+      'ssh.noClient': 'Không tìm thấy OpenSSH (ssh) trên máy này.',
+      'ssh.srcRecent': 'Antigravity',
+      'ssh.srcConfig': 'ssh config',
+      'ssh.srcCustom': 'đã thêm',
+      'ssh.check': 'Kiểm tra',
+      'ssh.checkAgain': 'Kiểm tra lại',
+      'ssh.checking': 'Đang kiểm tra…',
+      'ssh.retry': 'Thử lại',
+      'ssh.copyFix': 'Chép lệnh',
+      'ssh.setup': 'Cài cầu nối',
+      'ssh.setupNow': 'Cài ngay',
+      'ssh.settingUp': 'Đang cài…',
+      'ssh.start': 'Khởi động',
+      'ssh.repair': 'Sửa kết nối',
+      'ssh.updateTo': 'Cập nhật v{ver}',
+      'ssh.sync': 'Đồng bộ',
+      'ssh.syncOnly': 'Chỉ đồng bộ (không mở lại)',
+      'ssh.syncRestart': 'Áp dụng & Mở lại',
+      'ssh.syncing': 'Đang đồng bộ…',
+      'ssh.reinstall': 'Cập nhật / Cài lại',
+      'ssh.uninstall': 'Gỡ khỏi máy chủ',
+      'ssh.uninstalling': 'Đang gỡ…',
+      'ssh.removeList': 'Xóa khỏi danh sách',
+      'ssh.outOfSync': 'Lệch cấu hình',
+      'ssh.notChecked': 'Chưa kiểm tra',
+      'ssh.errAuth': 'Cần đăng nhập SSH key — hãy thêm key vào máy chủ',
+      'ssh.errHostKey': 'Chưa tin cậy máy chủ — hãy SSH 1 lần trong terminal trước',
+      'ssh.errDns': 'Không tìm thấy địa chỉ máy chủ — kiểm tra lại tên hoặc ~/.ssh/config',
+      'ssh.errRefused': 'Cổng SSH đang đóng hoặc không thể kết nối',
+      'ssh.errTimeout': 'Hết thời gian kết nối — máy chủ có thể đang tắt',
+      'ssh.unreachable': 'Không kết nối được — kiểm tra SSH key hoặc máy chủ',
+      'ssh.unreachableWithErr': 'Không kết nối được · {err}',
+      'ssh.unsupported': 'Chưa hỗ trợ ({os}/{arch}) · Cần máy Linux 64-bit',
+      'ssh.notInstalled': 'Sẵn sàng cài · Linux {arch}',
+      'ssh.stopped': 'Đang tạm dừng · Đã cài {ver}',
+      'ssh.needsRepair': 'Đang chạy {ver} · Cần sửa tự động kết nối',
+      'ssh.needsRestart': 'Đang chạy {ver} · Mở lại phiên Antigravity cũ để kết nối',
+      'ssh.activeConnected': 'Đang chạy 24/7 · {ver} · Antigravity đã nối',
+      'ssh.activeReady': 'Đang chạy 24/7 · {ver} · Sẵn sàng chạy nền',
+      'ssh.confirmUninstall': 'Dừng và gỡ agy-bridge khỏi "{host}"?',
+      'ssh.toastInstalled': 'Đã cài và chạy agy-bridge trên {host}',
+      'ssh.toastSynced': 'Đã đồng bộ cài đặt lên {host}',
+      'ssh.toastSyncedRestarted': 'Đã đồng bộ & mở lại phiên Antigravity cũ trên {host}',
+      'ssh.toastUninstalled': 'Đã gỡ agy-bridge khỏi {host}',
+      'toast.copied': 'Đã chép: {cmd}',
       'hook.off': 'Antigravity: Tắt',
       'hook.hooked': 'ON · Đã hook',
       'hook.proxy_only': 'ON · Chỉ Proxy (thiếu CDP)',
@@ -523,8 +656,9 @@
       'toast.presetRestored': 'Đã khôi phục preset mặc định',
       'toast.allRemoteClean': 'Đã bật điều hướng 100% Remote',
       'toast.allRemoteMismatches': 'Đã bật 100% Remote (còn {n} model lệch tên cần chọn thay thế bên dưới)',
-      'toast.wslMirroredOk': 'Đã bật WSL2 mirrored mode. Mở lại Antigravity nếu đang chạy WSL.',
-      'toast.wslMirroredAlready': 'WSL2 mirrored mode đã được bật sẵn.',
+      'toast.wslMirroredOk': 'Đã bật chia sẻ mạng WSL2. Mở lại Antigravity nếu đang chạy WSL.',
+      'toast.wslMirroredManual': 'Đã lưu cài đặt WSL2. Hãy chạy "wsl --shutdown" trong terminal để áp dụng.',
+      'toast.wslMirroredAlready': 'Chia sẻ mạng WSL2 đã được bật sẵn.',
     },
   };
 
@@ -544,6 +678,32 @@
   let cdpActive = false;
   let agyRunning = false;
   let latestAntigravity = null;
+  let wslEnabling = false;
+  let wslBannerDismissed = false;
+  let wslNeedsManualShutdown = false;
+  let wslJustEnabledNeedsRelaunch = false;
+  let envDisclosureInitialized = false;
+  let sshAddOpen = false;
+  let sshHostsState = { sshAvailable: true, defaultPort: 24190, hosts: [], loopbackWarnings: [] };
+  const sshCustomHosts = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('agy_bridge_ssh_custom_hosts') || '[]');
+      return Array.isArray(saved)
+        ? saved.filter((h) => typeof h === 'string' && h.trim()).map((h) => ({ host: h.trim(), source: 'custom' }))
+        : [];
+    } catch { return []; }
+  })();
+  const sshSyncHashes = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('agy_bridge_ssh_sync_hashes') || '{}');
+      return saved && typeof saved === 'object' ? saved : {};
+    } catch { return {}; }
+  })();
+  const sshProbes = {};
+  const sshProbeTs = {};
+  const sshBusy = {};
+  let sshBusyTimer = null;
+  let sshAutoProbeRunning = false;
   let wallpaperImageRev = 1;
   let mascotImageRev = 1;
   let setupDismissed = localStorage.getItem('agy_bridge_setup_dismissed') === '1';
@@ -567,6 +727,10 @@
     });
     const logBtn = $('btn-toggle-logs');
     if (logBtn) logBtn.textContent = logsOpen ? t('logs.hide') : t('logs.open');
+    if (wslEnabling) {
+      const b = $('btn-enable-wsl-mirrored-banner');
+      if (b) b.textContent = t('action.enablingWslMirrored');
+    }
     requestAnimationFrame(syncTabIndicator);
   }
 
@@ -694,17 +858,24 @@
     renderNativeTable();
     renderAgentRolesCard();
     renderSettings();
+    renderEnvironments();
     if (latestUpdateStatus) renderUpdateStatus(latestUpdateStatus);
   }
 
   async function saveConfig(next, notice = t('toast.saved')) {
     const scrollY = window.scrollY;
     const focusSnap = captureFocusState();
+    const prevPort = config?.server?.port;
     config = await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
+    if (prevPort && config?.server?.port && prevPort !== config.server.port) {
+      Object.keys(sshProbes).forEach((k) => delete sshProbes[k]);
+      Object.keys(sshProbeTs).forEach((k) => delete sshProbeTs[k]);
+    }
     renderAll();
     if (activeTab === 'routing') {
       await refreshNativeModels(true);
     }
+    refreshSshHosts();
     restoreFocusState(focusSnap, scrollY);
     if (notice) showToast(notice);
   }
@@ -1846,26 +2017,8 @@
     }
 
     $('proxy-bypass-banner')?.classList.toggle('hidden', !(st.running && (hs === 'unhooked' || st.proxyConnected === false)));
-    const wsl = st.wsl;
-    const wslRow = $('wsl-status-row');
-    if (wslRow) {
-      const showWsl = Boolean(wsl?.available);
-      wslRow.classList.toggle('hidden', !showWsl);
-      if (showWsl) {
-        const wslEl = $('st-wsl-status');
-        if (wslEl) {
-          const base = wsl.mirroredEnabled ? t('set.wslReady') : t('set.wslNeedsMirrored');
-          wslEl.textContent = wsl.activeDistro ? `${base} · ${wsl.activeDistro}` : base;
-        }
-        $('btn-enable-wsl-mirrored')?.classList.toggle('hidden', Boolean(wsl.mirroredEnabled));
-      }
-    }
-    const showWslBanner = Boolean(wsl?.available && wsl.activeDistro && !wsl.mirroredEnabled);
-    $('wsl-mirrored-banner')?.classList.toggle('hidden', !showWslBanner);
-    const wslBannerText = $('wsl-mirrored-banner-text');
-    if (wslBannerText && showWslBanner) {
-      wslBannerText.textContent = `${t('banner.wslMirrored')} (${wsl.activeDistro})`;
-    }
+    updateWslBanner();
+    renderEnvironments();
     if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
       $('route-badge').textContent = st.detectedLogRoute;
       $('route-badge').classList.remove('hidden');
@@ -1880,6 +2033,592 @@
       const st = await api('/api/antigravity');
       renderAntigravityLive(st);
     } catch { /* ignore */ }
+  }
+
+  function saveCustomSshHosts() {
+    try {
+      localStorage.setItem('agy_bridge_ssh_custom_hosts', JSON.stringify(sshCustomHosts.map((h) => h.host)));
+    } catch { /* ignore */ }
+  }
+
+  function saveSshSyncHashes() {
+    try {
+      localStorage.setItem('agy_bridge_ssh_sync_hashes', JSON.stringify(sshSyncHashes));
+    } catch { /* ignore */ }
+  }
+
+  function computeRemoteConfigHash(cfg) {
+    if (!cfg) return '';
+    const payload = JSON.stringify({
+      masterMode: cfg.masterMode,
+      port: cfg.server?.port,
+      timeout: cfg.server?.upstreamTimeoutSec,
+      remotes: cfg.remotes || [],
+      models: cfg.models || [],
+      rules: cfg.rules || [],
+      agentRoles: cfg.agentRoles || {},
+    });
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < payload.length; i += 1) {
+      hash ^= payload.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16);
+  }
+
+  function copyCommandText(cmd) {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(cmd).then(() => showToast(t('toast.copied').replace('{cmd}', cmd))).catch(() => showToast(cmd));
+    } else {
+      showToast(cmd);
+    }
+  }
+
+  function classifySshError(rawErr, host) {
+    const raw = String(rawErr || '').trim();
+    const low = raw.toLowerCase();
+    if (!raw) return { text: t('ssh.unreachable'), copyCmd: null };
+    if (low.includes('permission denied') || low.includes('publickey') || low.includes('authentication failed')) {
+      return { text: t('ssh.errAuth'), copyCmd: `ssh-copy-id ${host}` };
+    }
+    if (low.includes('host key') || low.includes('not trusted')) {
+      return { text: t('ssh.errHostKey'), copyCmd: `ssh ${host}` };
+    }
+    if (low.includes('could not resolve') || low.includes('name or service not known') || low.includes('no such host')) {
+      return { text: t('ssh.errDns'), copyCmd: null };
+    }
+    if (low.includes('connection refused')) {
+      return { text: t('ssh.errRefused'), copyCmd: null };
+    }
+    if (low.includes('timed out') || low.includes('timeout')) {
+      return { text: t('ssh.errTimeout'), copyCmd: null };
+    }
+    const short = raw.length > 90 ? `${raw.slice(0, 87)}…` : raw;
+    return { text: t('ssh.unreachableWithErr').replace('{err}', short), copyCmd: null };
+  }
+
+  function getMergedSshHosts() {
+    const merged = [];
+    const seen = new Set();
+    for (const h of [...(sshHostsState.hosts || []), ...sshCustomHosts]) {
+      if (!h?.host || seen.has(h.host)) continue;
+      seen.add(h.host);
+      merged.push(h);
+    }
+    return merged;
+  }
+
+  function formatBusyLabel(info) {
+    if (!info) return '';
+    const map = {
+      probe: t('ssh.checking'),
+      install: t('ssh.settingUp'),
+      sync: t('ssh.syncing'),
+      uninstall: t('ssh.uninstalling'),
+    };
+    const base = map[info.action] || t('ssh.checking');
+    const sec = Math.floor((Date.now() - info.startedAt) / 1000);
+    return sec >= 2 ? `${base} ${sec}s` : base;
+  }
+
+  function syncBusyTimer() {
+    const activeHosts = Object.keys(sshBusy);
+    if (!activeHosts.length) {
+      if (sshBusyTimer) {
+        clearInterval(sshBusyTimer);
+        sshBusyTimer = null;
+      }
+      return;
+    }
+    if (!sshBusyTimer) {
+      sshBusyTimer = setInterval(() => {
+        const keys = Object.keys(sshBusy);
+        if (!keys.length) {
+          clearInterval(sshBusyTimer);
+          sshBusyTimer = null;
+          return;
+        }
+        keys.forEach((h) => {
+          const el = document.querySelector(`[data-ssh-busy-label="${CSS.escape(h)}"]`);
+          if (el) el.textContent = formatBusyLabel(sshBusy[h]);
+        });
+      }, 1000);
+    }
+  }
+
+  function updateWslBanner() {
+    const banner = $('wsl-mirrored-banner');
+    if (!banner) return;
+    const wsl = latestAntigravity?.wsl;
+    const textEl = $('wsl-mirrored-banner-text');
+    const enableBtn = $('btn-enable-wsl-mirrored-banner');
+    const relaunchBtn = $('btn-wsl-relaunch-banner');
+    const copyBtn = $('btn-wsl-copy-shutdown-banner');
+
+    if (activeTab === 'settings' || wslBannerDismissed) {
+      banner.classList.add('hidden');
+      return;
+    }
+
+    if (wslNeedsManualShutdown) {
+      banner.classList.remove('hidden');
+      if (textEl) textEl.textContent = t('banner.wslManualShutdown');
+      enableBtn?.classList.add('hidden');
+      relaunchBtn?.classList.add('hidden');
+      copyBtn?.classList.remove('hidden');
+      return;
+    }
+
+    if (wslJustEnabledNeedsRelaunch && agyRunning) {
+      banner.classList.remove('hidden');
+      if (textEl) textEl.textContent = t('banner.wslRelaunch');
+      enableBtn?.classList.add('hidden');
+      relaunchBtn?.classList.remove('hidden');
+      copyBtn?.classList.add('hidden');
+      return;
+    }
+
+    const needsSetup = Boolean(wsl?.available && wsl.activeDistro && !wsl.mirroredEnabled);
+    banner.classList.toggle('hidden', !needsSetup);
+    if (needsSetup) {
+      if (textEl) textEl.textContent = t('banner.wslMirrored').replace('{distro}', wsl.activeDistro);
+      enableBtn?.classList.remove('hidden');
+      if (enableBtn) {
+        enableBtn.disabled = wslEnabling;
+        enableBtn.textContent = wslEnabling ? t('action.enablingWslMirrored') : t('action.enableWslMirrored');
+      }
+      relaunchBtn?.classList.add('hidden');
+      copyBtn?.classList.add('hidden');
+    }
+  }
+
+  function setSshAddOpen(open) {
+    sshAddOpen = Boolean(open);
+    const form = $('ssh-add-form');
+    if (form) form.classList.toggle('hidden', !sshAddOpen);
+    if (sshAddOpen) {
+      const disc = $('env-disclosure');
+      if (disc) disc.open = true;
+      setTimeout(() => $('ssh-host-input')?.focus(), 20);
+    }
+    renderEnvironments();
+  }
+
+  function renderEnvironments() {
+    const listEl = $('env-list');
+    const badgeEl = $('env-summary-badge');
+    const discEl = $('env-disclosure');
+    if (!listEl) return;
+
+    const wsl = latestAntigravity?.wsl;
+    const wslAvail = Boolean(wsl?.available);
+    const merged = getMergedSshHosts();
+    const sshUnavailable = sshHostsState.sshAvailable === false;
+    const currentHash = computeRemoteConfigHash(config);
+    const localVer = latestUpdateStatus?.currentVersion || '';
+
+    // Auto-open disclosure once when WSL or SSH hosts are detected
+    if (!envDisclosureInitialized && discEl && (wslAvail || merged.length > 0 || wslNeedsManualShutdown)) {
+      discEl.open = true;
+      envDisclosureInitialized = true;
+    }
+
+    // Loopback warning only when SSH hosts exist or user is adding one
+    const warns = sshHostsState.loopbackWarnings || [];
+    const warnEl = $('ssh-loopback-warn');
+    const warnTextEl = $('ssh-loopback-warn-text');
+    const showWarn = warns.length > 0 && (merged.length > 0 || sshAddOpen);
+    if (warnEl) {
+      warnEl.classList.toggle('hidden', !showWarn);
+      if (showWarn && warnTextEl) {
+        const names = warns
+          .map((w) => /Provider '([^']+)'/.exec(w)?.[1])
+          .filter(Boolean);
+        warnTextEl.textContent = names.length
+          ? t('env.loopbackWarn').replace('{names}', names.join(', '))
+          : warns.join(' ');
+      }
+    }
+
+    const inputEl = $('ssh-host-input');
+    const probeBtnEl = $('btn-ssh-probe-input');
+    const addBtnEl = $('btn-ssh-toggle-add');
+    if (inputEl) inputEl.disabled = sshUnavailable;
+    if (addBtnEl) addBtnEl.disabled = sshUnavailable;
+    if (probeBtnEl) {
+      const typed = inputEl?.value.trim() || '';
+      probeBtnEl.disabled = sshUnavailable || Boolean(typed && sshBusy[typed]);
+    }
+
+    const driftedHosts = merged
+      .map((h) => h.host)
+      .filter((h) => {
+        const p = sshProbes[h];
+        return Boolean(p?.bridgeInstalled && sshSyncHashes[h] && currentHash && sshSyncHashes[h] !== currentHash && !sshBusy[h]);
+      });
+    const syncAllBtn = $('btn-ssh-sync-all');
+    if (syncAllBtn) {
+      syncAllBtn.classList.toggle('hidden', driftedHosts.length < 2);
+      if (driftedHosts.length >= 2) {
+        syncAllBtn.textContent = t('env.syncAll').replace('{n}', String(driftedHosts.length));
+      }
+    }
+
+    // Build rows
+    const rows = [];
+    let sshActiveCount = 0;
+    let sshAttentionCount = 0;
+
+    if (wslAvail) {
+      const distro = wsl.activeDistro || '';
+      let dotCls = 'env-dot-idle';
+      let stateText = t('env.wslOptional');
+      let actionHtml = '';
+
+      if (wslNeedsManualShutdown) {
+        dotCls = 'env-dot-warn';
+        stateText = t('env.wslManualShutdown');
+        actionHtml = `<button type="button" class="btn btn-secondary btn-sm" data-env-act="copy-wsl-shutdown">${esc(t('action.copyShutdown'))}</button>`;
+      } else if (wslJustEnabledNeedsRelaunch && agyRunning) {
+        dotCls = 'env-dot-ok';
+        stateText = t('env.wslRelaunch');
+        actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-env-act="relaunch-agy">${esc(t('action.relaunch'))}</button>`;
+      } else if (wsl.mirroredEnabled) {
+        dotCls = 'env-dot-ok';
+        stateText = distro ? t('env.wslReadyDistro').replace('{distro}', distro) : t('env.wslReady');
+      } else if (distro) {
+        dotCls = 'env-dot-warn';
+        stateText = t('env.wslNeedsDistro').replace('{distro}', distro);
+        actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-env-act="enable-wsl" ${wslEnabling ? 'disabled' : ''}>${esc(wslEnabling ? t('action.enablingWslMirrored') : t('action.enableWslMirrored'))}</button>`;
+      } else {
+        dotCls = 'env-dot-idle';
+        stateText = t('env.wslOptional');
+        actionHtml = `<button type="button" class="btn btn-secondary btn-sm" data-env-act="enable-wsl" ${wslEnabling ? 'disabled' : ''}>${esc(wslEnabling ? t('action.enablingWslMirrored') : t('action.enableWslOpt'))}</button>`;
+      }
+
+      rows.push(`<div class="env-row${wslEnabling ? ' is-busy' : ''}" data-env-kind="wsl">
+        <div class="env-main">
+          <span class="live-dot env-dot ${dotCls}" aria-hidden="true"></span>
+          <div class="env-copy">
+            <div class="env-head">
+              <strong class="env-name">${esc(t('env.wslName'))}</strong>
+              ${distro ? `<span class="rule-chip mono">${esc(distro)}</span>` : ''}
+            </div>
+            <div class="env-state">${esc(stateText)}</div>
+          </div>
+        </div>
+        ${actionHtml ? `<div class="env-actions">${actionHtml}</div>` : ''}
+      </div>`);
+    }
+
+    if (sshUnavailable) {
+      rows.push(`<div class="env-empty env-state is-err">${esc(t('ssh.noClient'))}</div>`);
+    } else if (!merged.length) {
+      rows.push(`<div class="env-empty">${esc(t('ssh.empty'))}</div>`);
+    } else {
+      for (const entry of merged) {
+        const host = entry.host;
+        const probe = sshProbes[host];
+        const busy = sshBusy[host];
+        const isCustom = entry.source === 'custom';
+        const srcLabel = entry.source === 'both'
+          ? `${t('ssh.srcRecent')} · ${t('ssh.srcConfig')}`
+          : entry.source === 'recent'
+            ? t('ssh.srcRecent')
+            : isCustom
+              ? t('ssh.srcCustom')
+              : t('ssh.srcConfig');
+        const metaAddr = entry.hostname
+          ? `${entry.user ? `${entry.user}@` : ''}${entry.hostname}${entry.port ? `:${entry.port}` : ''}`
+          : '';
+
+        const installed = Boolean(probe?.bridgeInstalled);
+        const ver = probe?.bridgeVersion ? `v${probe.bridgeVersion}` : '';
+        const outdated = Boolean(installed && localVer && probe.bridgeVersion && probe.bridgeVersion !== localVer);
+        const drifted = Boolean(installed && sshSyncHashes[host] && currentHash && sshSyncHashes[host] !== currentHash);
+        const needsLsRestart = Boolean(probe?.lsRunning && !probe.lsHooked);
+
+        let dotCls = 'env-dot-idle';
+        let stateText = t('ssh.notChecked');
+        let stateTitle = '';
+        let stateErr = false;
+        let extraChip = '';
+        let primaryHtml = '';
+        let extraBtnHtml = '';
+
+        if (busy) {
+          dotCls = 'env-dot-warn';
+          stateText = formatBusyLabel(busy);
+          primaryHtml = `<button type="button" class="btn btn-secondary btn-sm" disabled data-ssh-busy-label="${esc(host)}">${esc(stateText)}</button>`;
+        } else if (!probe) {
+          dotCls = 'env-dot-idle';
+          stateText = t('ssh.notChecked');
+          primaryHtml = `<button type="button" class="btn btn-secondary btn-sm" data-ssh-act="probe" data-ssh-host="${esc(host)}">${esc(t('ssh.check'))}</button>`;
+        } else if (!probe.reachable) {
+          dotCls = 'env-dot-err';
+          stateErr = true;
+          sshAttentionCount += 1;
+          const classified = classifySshError(probe.error, host);
+          stateText = classified.text;
+          stateTitle = probe.error || '';
+          if (classified.copyCmd) {
+            extraBtnHtml = `<button type="button" class="btn btn-ghost btn-sm" data-copy-cmd="${esc(classified.copyCmd)}">${esc(t('ssh.copyFix'))}</button>`;
+          }
+          primaryHtml = `<button type="button" class="btn btn-secondary btn-sm" data-ssh-act="probe" data-ssh-host="${esc(host)}">${esc(t('ssh.retry'))}</button>`;
+        } else if (!probe.supported) {
+          dotCls = 'env-dot-err';
+          stateErr = true;
+          stateText = t('ssh.unsupported').replace('{os}', probe.os || '?').replace('{arch}', probe.arch || '?');
+        } else if (!installed) {
+          dotCls = 'env-dot-idle';
+          stateText = t('ssh.notInstalled').replace('{arch}', probe.arch || 'x86_64');
+          const act = needsLsRestart ? 'install-restart' : 'install';
+          primaryHtml = `<button type="button" class="btn btn-primary btn-sm" data-ssh-act="${act}" data-ssh-host="${esc(host)}">${esc(t('ssh.setup'))}</button>`;
+        } else if (!probe.bridgeRunning) {
+          dotCls = 'env-dot-warn';
+          sshAttentionCount += 1;
+          stateText = t('ssh.stopped').replace('{ver}', ver).trim();
+          const act = probe.envHooked ? 'sync' : 'install';
+          primaryHtml = `<button type="button" class="btn btn-primary btn-sm" data-ssh-act="${act}" data-ssh-host="${esc(host)}">${esc(t('ssh.start'))}</button>`;
+        } else if (!probe.envHooked) {
+          dotCls = 'env-dot-warn';
+          sshAttentionCount += 1;
+          stateText = t('ssh.needsRepair').replace('{ver}', ver).trim();
+          primaryHtml = `<button type="button" class="btn btn-primary btn-sm" data-ssh-act="install" data-ssh-host="${esc(host)}">${esc(t('ssh.repair'))}</button>`;
+        } else if (needsLsRestart) {
+          dotCls = 'env-dot-warn';
+          sshAttentionCount += 1;
+          stateText = t('ssh.needsRestart').replace('{ver}', ver).trim();
+          primaryHtml = `<button type="button" class="btn btn-primary btn-sm" data-ssh-act="sync-restart" data-ssh-host="${esc(host)}">${esc(t('ssh.syncRestart'))}</button>`;
+        } else {
+          dotCls = drifted ? 'env-dot-warn' : 'env-dot-ok';
+          sshActiveCount += 1;
+          if (drifted) {
+            sshAttentionCount += 1;
+            extraChip = `<span class="rule-chip rule-chip-warn">${esc(t('ssh.outOfSync'))}</span>`;
+          }
+          const activeKey = probe.lsHooked ? 'ssh.activeConnected' : 'ssh.activeReady';
+          stateText = t(activeKey).replace('{ver}', ver).trim();
+          if (outdated) {
+            primaryHtml = `<button type="button" class="btn btn-primary btn-sm" data-ssh-act="install" data-ssh-host="${esc(host)}">${esc(t('ssh.updateTo').replace('{ver}', localVer))}</button>`;
+          } else {
+            const btnCls = drifted ? 'btn-primary' : 'btn-secondary';
+            primaryHtml = `<button type="button" class="btn ${btnCls} btn-sm" data-ssh-act="sync" data-ssh-host="${esc(host)}">${esc(t('ssh.sync'))}</button>`;
+          }
+        }
+
+        // Build compact overflow menu
+        const menuItems = [];
+        menuItems.push(`<button type="button" class="env-menu-item" data-ssh-act="probe" data-ssh-host="${esc(host)}">${esc(t('ssh.checkAgain'))}</button>`);
+        if (!probe) {
+          menuItems.push(`<button type="button" class="env-menu-item" data-ssh-act="install" data-ssh-host="${esc(host)}">${esc(t('ssh.setupNow'))}</button>`);
+        }
+        if (installed && needsLsRestart) {
+          menuItems.push(`<button type="button" class="env-menu-item" data-ssh-act="sync" data-ssh-host="${esc(host)}">${esc(t('ssh.syncOnly'))}</button>`);
+        }
+        if (installed) {
+          menuItems.push(`<button type="button" class="env-menu-item" data-ssh-act="install" data-ssh-host="${esc(host)}">${esc(t('ssh.reinstall'))}</button>`);
+          menuItems.push('<div class="env-menu-sep"></div>');
+          menuItems.push(`<button type="button" class="env-menu-item is-danger" data-ssh-act="uninstall" data-ssh-host="${esc(host)}">${esc(t('ssh.uninstall'))}</button>`);
+        } else if (isCustom) {
+          menuItems.push('<div class="env-menu-sep"></div>');
+          menuItems.push(`<button type="button" class="env-menu-item is-danger" data-ssh-act="dismiss" data-ssh-host="${esc(host)}">${esc(t('ssh.removeList'))}</button>`);
+        }
+
+        const menuHtml = busy
+          ? ''
+          : `<details class="env-menu">
+              <summary class="btn btn-icon" aria-label="More actions">&ctdot;</summary>
+              <div class="env-menu-pop">${menuItems.join('')}</div>
+            </details>`;
+
+        rows.push(`<div class="env-row${busy ? ' is-busy' : ''}" data-env-kind="ssh" data-ssh-host="${esc(host)}">
+          <div class="env-main">
+            <span class="live-dot env-dot ${dotCls}" aria-hidden="true"></span>
+            <div class="env-copy">
+              <div class="env-head">
+                <strong class="env-name mono">${esc(host)}</strong>
+                <span class="rule-chip">${esc(srcLabel)}</span>
+                ${extraChip}
+                ${metaAddr ? `<span class="env-host-addr mono">${esc(metaAddr)}</span>` : ''}
+              </div>
+              <div class="env-state${stateErr ? ' is-err' : ''}"${stateTitle ? ` title="${esc(stateTitle)}"` : ''}>${esc(stateText)}</div>
+            </div>
+          </div>
+          <div class="env-actions">
+            ${extraBtnHtml}
+            ${primaryHtml}
+            ${menuHtml}
+          </div>
+        </div>`);
+      }
+    }
+
+    const openMenuHost = listEl.querySelector('details.env-menu[open]')?.closest('.env-row')?.dataset?.sshHost || null;
+    listEl.innerHTML = rows.join('');
+    if (openMenuHost) {
+      const m = listEl.querySelector(`.env-row[data-ssh-host="${CSS.escape(openMenuHost)}"] details.env-menu`);
+      if (m) m.open = true;
+    }
+
+    // Update disclosure summary badge
+    if (badgeEl) {
+      const wslNeeds = wslAvail && ((wsl.activeDistro && !wsl.mirroredEnabled) || wslNeedsManualShutdown);
+      badgeEl.className = 'badge';
+      if (wslNeeds) {
+        badgeEl.classList.add('badge-warn');
+        badgeEl.textContent = t('env.summaryWslNeeds');
+      } else if (sshAttentionCount > 0) {
+        badgeEl.classList.add('badge-warn');
+        badgeEl.textContent = sshAttentionCount === 1
+          ? t('env.summarySshNeedsOne')
+          : t('env.summarySshNeeds').replace('{n}', String(sshAttentionCount));
+      } else if ((wslAvail && wsl.mirroredEnabled) || sshActiveCount > 0) {
+        badgeEl.classList.add('badge-ok');
+        const parts = [];
+        if (wslAvail && wsl.mirroredEnabled) parts.push('WSL2');
+        if (sshActiveCount > 0) parts.push(`${sshActiveCount} SSH`);
+        badgeEl.textContent = parts.join(' · ');
+      } else if (wslAvail || merged.length > 0) {
+        badgeEl.classList.add('badge-neutral');
+        const parts = [];
+        if (wslAvail) parts.push('WSL2');
+        if (merged.length > 0) parts.push(`${merged.length} SSH`);
+        badgeEl.textContent = parts.join(' · ');
+      } else {
+        badgeEl.classList.add('badge-neutral');
+        badgeEl.textContent = t('env.localOnly');
+      }
+    }
+  }
+
+  async function autoProbeSshHosts(force = false) {
+    if (sshAutoProbeRunning || sshHostsState.sshAvailable === false) return;
+    const now = Date.now();
+    const queue = getMergedSshHosts()
+      .map((h) => h.host)
+      .filter((h) => !sshBusy[h] && (force || !sshProbes[h] || (now - (sshProbeTs[h] || 0)) > 60_000));
+    if (!queue.length) return;
+    sshAutoProbeRunning = true;
+    try {
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length) {
+          const host = queue.shift();
+          if (!host || sshBusy[host]) continue;
+          sshBusy[host] = { action: 'probe', startedAt: Date.now() };
+          renderEnvironments();
+          syncBusyTimer();
+          try {
+            sshProbes[host] = await api('/api/ssh/probe', { method: 'POST', body: JSON.stringify({ host }) });
+            sshProbeTs[host] = Date.now();
+          } catch { /* ignore individual background probe error */ }
+          finally {
+            delete sshBusy[host];
+            renderEnvironments();
+            syncBusyTimer();
+          }
+        }
+      });
+      await Promise.all(workers);
+    } finally {
+      sshAutoProbeRunning = false;
+    }
+  }
+
+  async function refreshSshHosts(manual = false) {
+    const btn = $('btn-ssh-refresh');
+    if (manual && btn) btn.disabled = true;
+    try {
+      sshHostsState = await api('/api/ssh/hosts');
+      renderEnvironments();
+      if (activeTab === 'settings') {
+        autoProbeSshHosts(manual);
+      }
+    } catch (err) {
+      if (manual) showToast(err.message);
+    } finally {
+      if (manual && btn) btn.disabled = false;
+    }
+  }
+
+  async function runSshAction(rawAction, host) {
+    const clean = String(host || '').trim();
+    if (!clean || sshHostsState.sshAvailable === false) return;
+    if (rawAction === 'dismiss') {
+      const idx = sshCustomHosts.findIndex((h) => h.host === clean);
+      if (idx >= 0) {
+        sshCustomHosts.splice(idx, 1);
+        saveCustomSshHosts();
+      }
+      delete sshProbes[clean];
+      delete sshProbeTs[clean];
+      delete sshSyncHashes[clean];
+      saveSshSyncHashes();
+      renderEnvironments();
+      return;
+    }
+    if (sshBusy[clean]) return;
+
+    let action = rawAction;
+    let restartLs = false;
+    if (rawAction === 'install-restart') {
+      action = 'install';
+      restartLs = true;
+    } else if (rawAction === 'sync-restart') {
+      action = 'sync';
+      restartLs = true;
+    }
+
+    if (action === 'uninstall' && !window.confirm(t('ssh.confirmUninstall').replace('{host}', clean))) return;
+    if (![...(sshHostsState.hosts || []), ...sshCustomHosts].some((h) => h.host === clean)) {
+      sshCustomHosts.unshift({ host: clean, source: 'custom' });
+      saveCustomSshHosts();
+    }
+
+    sshBusy[clean] = { action, startedAt: Date.now() };
+    renderEnvironments();
+    syncBusyTimer();
+    try {
+      if (action === 'probe') {
+        sshProbes[clean] = await api('/api/ssh/probe', { method: 'POST', body: JSON.stringify({ host: clean }) });
+        sshProbeTs[clean] = Date.now();
+      } else if (action === 'install') {
+        const res = await api('/api/ssh/install', { method: 'POST', body: JSON.stringify({ host: clean, restartLs }) });
+        sshProbes[clean] = res.probe;
+        sshProbeTs[clean] = Date.now();
+        sshSyncHashes[clean] = computeRemoteConfigHash(config);
+        saveSshSyncHashes();
+        if (Array.isArray(res.warnings)) sshHostsState.loopbackWarnings = res.warnings;
+        showToast(t('ssh.toastInstalled').replace('{host}', clean));
+      } else if (action === 'sync') {
+        const res = await api('/api/ssh/sync', { method: 'POST', body: JSON.stringify({ host: clean, restartLs }) });
+        sshProbes[clean] = res.probe;
+        sshProbeTs[clean] = Date.now();
+        sshSyncHashes[clean] = computeRemoteConfigHash(config);
+        saveSshSyncHashes();
+        if (Array.isArray(res.warnings)) sshHostsState.loopbackWarnings = res.warnings;
+        showToast(t(res.restartedLs ? 'ssh.toastSyncedRestarted' : 'ssh.toastSynced').replace('{host}', clean));
+      } else if (action === 'uninstall') {
+        const res = await api('/api/ssh/uninstall', { method: 'POST', body: JSON.stringify({ host: clean }) });
+        sshProbes[clean] = res.probe;
+        sshProbeTs[clean] = Date.now();
+        delete sshSyncHashes[clean];
+        saveSshSyncHashes();
+        showToast(t('ssh.toastUninstalled').replace('{host}', clean));
+      }
+    } catch (err) {
+      showToast(err.message);
+      if (action === 'install' || action === 'sync') {
+        try {
+          sshProbes[clean] = await api('/api/ssh/probe', { method: 'POST', body: JSON.stringify({ host: clean }) });
+          sshProbeTs[clean] = Date.now();
+        } catch { /* ignore */ }
+      }
+    } finally {
+      delete sshBusy[clean];
+      renderEnvironments();
+      syncBusyTimer();
+    }
   }
 
   async function refreshLogs() {
@@ -2252,6 +2991,7 @@
     });
     syncTabIndicator();
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
+    updateWslBanner();
     if (activeTab === 'routing') refreshNativeModels(true);
     if (activeTab === 'activity') {
       refreshTraffic();
@@ -2260,6 +3000,7 @@
     if (activeTab === 'settings') {
       refreshAntigravity();
       refreshUpdateStatus();
+      refreshSshHosts();
     }
   }
 
@@ -2271,6 +3012,7 @@
       applyStaticI18n();
       renderAll();
       if (latestAntigravity) renderAntigravityLive(latestAntigravity);
+      renderEnvironments();
       refreshAntigravity();
       if (logsOpen) refreshLogs();
     });
@@ -2291,6 +3033,7 @@
         renderHeader();
         renderCoverageBadge();
         renderMismatchCard();
+        renderEnvironments();
         await refreshNativeModels(true);
         showToast(`${mode === 'remote' ? t('mode.remote') : t('mode.account')}`);
       } catch (err) { showToast(err.message); }
@@ -2316,27 +3059,114 @@
   $('btn-relaunch-bypass')?.addEventListener('click', triggerLaunch);
 
   async function triggerEnableWslMirrored() {
+    if (wslEnabling) return;
     if (!window.confirm(t('confirm.wslMirrored'))) return;
-    const btns = [$('btn-enable-wsl-mirrored'), $('btn-enable-wsl-mirrored-banner')].filter(Boolean);
-    btns.forEach((b) => {
-      b.disabled = true;
-      b.textContent = t('action.enablingWslMirrored');
-    });
+    wslEnabling = true;
+    updateWslBanner();
+    renderEnvironments();
     try {
       const res = await api('/api/antigravity/wsl/mirrored', { method: 'POST' });
-      showToast(res.alreadyEnabled ? t('toast.wslMirroredAlready') : t('toast.wslMirroredOk'));
+      if (res.alreadyEnabled) {
+        wslNeedsManualShutdown = false;
+        showToast(t('toast.wslMirroredAlready'));
+      } else if (res.wslShutdownRan) {
+        wslNeedsManualShutdown = false;
+        wslJustEnabledNeedsRelaunch = Boolean(agyRunning);
+        showToast(t('toast.wslMirroredOk'));
+      } else {
+        wslNeedsManualShutdown = true;
+        showToast(t('toast.wslMirroredManual'));
+      }
+      if (res.wsl && latestAntigravity) {
+        renderAntigravityLive({ ...latestAntigravity, wsl: res.wsl });
+      }
       await refreshAntigravity();
     } catch (err) {
       showToast(err.message);
     } finally {
-      btns.forEach((b) => {
-        b.disabled = false;
-        b.textContent = t('action.enableWslMirrored');
-      });
+      wslEnabling = false;
+      updateWslBanner();
+      renderEnvironments();
     }
   }
-  $('btn-enable-wsl-mirrored')?.addEventListener('click', triggerEnableWslMirrored);
   $('btn-enable-wsl-mirrored-banner')?.addEventListener('click', triggerEnableWslMirrored);
+  $('btn-wsl-relaunch-banner')?.addEventListener('click', () => {
+    wslJustEnabledNeedsRelaunch = false;
+    updateWslBanner();
+    renderEnvironments();
+    triggerLaunch();
+  });
+  $('btn-wsl-copy-shutdown-banner')?.addEventListener('click', () => copyCommandText('wsl --shutdown'));
+  $('btn-dismiss-wsl-banner')?.addEventListener('click', () => {
+    wslBannerDismissed = true;
+    updateWslBanner();
+  });
+  $('btn-ssh-refresh')?.addEventListener('click', () => refreshSshHosts(true));
+  $('btn-ssh-toggle-add')?.addEventListener('click', () => setSshAddOpen(!sshAddOpen));
+  $('btn-ssh-close-add')?.addEventListener('click', () => setSshAddOpen(false));
+  $('btn-ssh-open-providers')?.addEventListener('click', () => {
+    switchTab('providers');
+    const localRemote = (config?.remotes || []).find((r) => /localhost|127\.0\.0\.1|::1|0\.0\.0\.0/i.test(r.baseUrl || ''));
+    if (localRemote) {
+      expandedRemoteEdits.add(localRemote.id);
+      renderRemotes();
+    }
+  });
+  $('btn-ssh-sync-all')?.addEventListener('click', async () => {
+    const currentHash = computeRemoteConfigHash(config);
+    const targets = getMergedSshHosts()
+      .map((h) => h.host)
+      .filter((h) => sshProbes[h]?.bridgeInstalled && sshSyncHashes[h] && sshSyncHashes[h] !== currentHash && !sshBusy[h]);
+    for (const h of targets) {
+      await runSshAction('sync', h);
+    }
+  });
+  $('ssh-add-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('ssh-host-input');
+    const host = input?.value.trim();
+    if (!host) return;
+    input.value = '';
+    setSshAddOpen(false);
+    runSshAction('probe', host);
+  });
+  $('ssh-host-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') setSshAddOpen(false);
+  });
+  $('env-list')?.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('button[data-copy-cmd]');
+    if (copyBtn) {
+      copyCommandText(copyBtn.dataset.copyCmd);
+      return;
+    }
+    const envBtn = e.target.closest('button[data-env-act]');
+    if (envBtn) {
+      const act = envBtn.dataset.envAct;
+      if (act === 'enable-wsl') triggerEnableWslMirrored();
+      else if (act === 'copy-wsl-shutdown') copyCommandText('wsl --shutdown');
+      else if (act === 'relaunch-agy') {
+        wslJustEnabledNeedsRelaunch = false;
+        renderEnvironments();
+        triggerLaunch();
+      }
+      return;
+    }
+    const sshBtn = e.target.closest('button[data-ssh-act]');
+    if (!sshBtn) return;
+    const menu = sshBtn.closest('details.env-menu');
+    if (menu) menu.open = false;
+    runSshAction(sshBtn.dataset.sshAct, sshBtn.dataset.sshHost);
+  });
+  document.addEventListener('click', (e) => {
+    document.querySelectorAll('details.env-menu[open]').forEach((m) => {
+      if (!m.contains(e.target)) m.open = false;
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      document.querySelectorAll('details.env-menu[open]').forEach((m) => { m.open = false; });
+    }
+  });
 
   $('btn-dismiss-setup').addEventListener('click', () => {
     setupDismissed = true;

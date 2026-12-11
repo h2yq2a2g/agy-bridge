@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod logs;
 pub mod proxy;
+pub mod remote_ssh;
 pub mod routing;
 pub mod telemetry;
 pub mod tray;
@@ -879,6 +880,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/antigravity", get(api::get_antigravity))
         .route("/api/antigravity/launch", post(api::launch_antigravity))
         .route("/api/antigravity/wsl/mirrored", post(api::enable_wsl_mirrored))
+        .route("/api/ssh/hosts", get(api::list_ssh_hosts))
+        .route("/api/ssh/probe", post(api::probe_ssh_host))
+        .route("/api/ssh/install", post(api::install_ssh_host))
+        .route("/api/ssh/sync", post(api::sync_ssh_host))
+        .route("/api/ssh/uninstall", post(api::uninstall_ssh_host))
         .route(
             "/api/wallpaper",
             post(api::upload_wallpaper)

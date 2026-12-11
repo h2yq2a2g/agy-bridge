@@ -4,12 +4,15 @@
 //! Windows Inno Setup installer from a verified GitHub host, and launches a
 //! silent in-place upgrade before signaling graceful server shutdown.
 
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use url::Url;
@@ -170,6 +173,14 @@ impl Updater {
         http: &reqwest::Client,
         shutdown: Arc<Notify>,
     ) -> std::result::Result<UpdateStatus, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (http, shutdown);
+            return Err("in-place installer auto-update is supported on Windows; download from GitHub Releases".to_owned());
+        }
+
+        #[cfg(windows)]
+        {
         let mut snap = self.snapshot();
         if matches!(snap.state, UpdateState::Downloading | UpdateState::Installing) {
             return Err("update already in progress".to_owned());
@@ -230,8 +241,10 @@ impl Updater {
         });
 
         Ok(self.snapshot())
+        }
     }
 
+    #[cfg(windows)]
     fn set_error(&self, err: &str) {
         if let Ok(mut guard) = self.status.write() {
             guard.state = UpdateState::Error;
@@ -321,6 +334,7 @@ async fn fetch_latest_release(http: &reqwest::Client) -> std::result::Result<Git
         .map_err(|e| format!("invalid GitHub release payload: {e}"))
 }
 
+#[cfg(windows)]
 async fn download_to_file(
     http: &reqwest::Client,
     url: &str,
@@ -364,6 +378,7 @@ async fn download_to_file(
     Ok(())
 }
 
+#[cfg(windows)]
 fn spawn_silent_installer(installer_path: &PathBuf) -> std::result::Result<(), String> {
     #[cfg(windows)]
     {
