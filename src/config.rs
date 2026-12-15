@@ -93,6 +93,17 @@ pub struct RemoteConfig {
     pub custom_headers: BTreeMap<String, String>,
 }
 
+/// Why a saved custom model is currently disabled, allowing remote sync to recover
+/// transient drops without overriding explicit user disables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDisableReason {
+    /// Automatically disabled because a remote `/v1beta/models` sync omitted it.
+    Sync,
+    /// Explicitly disabled by the user in the Web UI or config API.
+    User,
+}
+
 /// A custom model exposed in Antigravity's native picker and/or used as an intercept target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +118,9 @@ pub struct CustomModelConfig {
     pub display_name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Reason this model is disabled (`sync` = auto-disabled when absent on remote; `user` = manually disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<ModelDisableReason>,
     /// Whether this model is advertised in Antigravity's native model picker.
     #[serde(default = "default_true")]
     pub show_in_picker: bool,

@@ -112,6 +112,7 @@
       'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).',
       'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
       'confirm.wslMirrored': 'Turn on WSL2 shared networking and restart WSL now? Any open WSL terminals will reconnect.',
+      'confirm.deleteAllModels': 'Delete all {n} synced model(s)? You can re-import them anytime with Sync Models.',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
       'rules.add': 'Add Rule',
@@ -146,6 +147,7 @@
       'ext.enableAll': 'Enable Visible',
       'ext.disableAll': 'Disable Visible',
       'ext.clearRoles': 'Clear All Roles',
+      'ext.deleteAll': 'Delete All',
       'ext.addManual': 'Add Model',
       'ext.f.provider': 'Provider',
       'ext.f.modelId': 'Model ID',
@@ -155,6 +157,8 @@
       'ext.show': 'Show',
       'ext.empty': 'No synced models yet. Click Sync Models on a provider above.',
       'ext.noMatch': 'No models match your search.',
+      'ext.autoDisabled': 'offline on remote',
+      'ext.autoDisabledTip': 'Auto-disabled because the remote stopped listing it; will re-enable automatically when it returns.',
       'act.title': 'Activity & Logs',
       'act.desc': 'Live list of model requests passing through the bridge. Message content is never stored.',
       'act.empty': 'No requests recorded yet. Launch Antigravity to see live routing here.',
@@ -320,6 +324,7 @@
       'select.model': '— choose remote model —',
       'select.autoMount': 'Auto (1:1)',
       'toast.saved': 'Saved',
+      'toast.modelsCleared': 'Deleted all synced models',
       'toast.syncFirst': 'Sync remote models first in Providers & Models',
       'toast.noEnabledRemote': 'Add or enable a provider in Providers & Models first',
       'toast.batchRemote': 'Visible models routed to Remote',
@@ -441,6 +446,7 @@
       'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp 1:1, ghi đè tay và model chạy Tài khoản).',
       'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
       'confirm.wslMirrored': 'Bật chia sẻ mạng cho WSL2 và khởi động lại WSL ngay? Các cửa sổ terminal WSL đang mở sẽ tự kết nối lại.',
+      'confirm.deleteAllModels': 'Xóa toàn bộ {n} model đã đồng bộ? Bạn có thể bấm Đồng bộ Model để tải lại bất cứ lúc nào.',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
       'rules.add': 'Thêm quy tắc',
@@ -475,6 +481,7 @@
       'ext.enableAll': 'Bật đang hiện',
       'ext.disableAll': 'Tắt đang hiện',
       'ext.clearRoles': 'Bỏ hết vai trò',
+      'ext.deleteAll': 'Xóa hết',
       'ext.addManual': 'Thêm model',
       'ext.f.provider': 'Nguồn',
       'ext.f.modelId': 'Mã model',
@@ -484,6 +491,8 @@
       'ext.show': 'Hiện',
       'ext.empty': 'Chưa có model nào. Bấm Đồng bộ Model ở nguồn phía trên.',
       'ext.noMatch': 'Không tìm thấy model phù hợp.',
+      'ext.autoDisabled': 'tạm vắng trên nguồn',
+      'ext.autoDisabledTip': 'Tự tắt vì nguồn tạm không trả về; sẽ tự bật lại khi nguồn có lại.',
       'act.title': 'Hoạt động & Log',
       'act.desc': 'Theo dõi trực tiếp các yêu cầu đi qua cầu nối. Không lưu nội dung hội thoại.',
       'act.empty': 'Chưa có hoạt động nào. Mở Antigravity để theo dõi trực tiếp tại đây.',
@@ -649,6 +658,7 @@
       'select.model': '— chọn model remote —',
       'select.autoMount': 'Tự động (1:1)',
       'toast.saved': 'Đã lưu',
+      'toast.modelsCleared': 'Đã xóa toàn bộ model đã đồng bộ',
       'toast.syncFirst': 'Hãy đồng bộ model trước trong tab Nguồn & Model',
       'toast.noEnabledRemote': 'Hãy thêm hoặc bật một nguồn Remote trong tab Nguồn & Model trước',
       'toast.batchRemote': 'Đã chuyển các model đang hiện sang Remote',
@@ -1651,9 +1661,10 @@
     config = res.config;
     renderAll();
     await refreshNativeModels(true);
+    const reenabledPart = res.reenabled ? `, ↻${res.reenabled}` : '';
     const updatedPart = res.updated ? `, ~${res.updated}` : '';
     const disabledPart = res.disabled ? `, -${res.disabled}` : '';
-    showToast(`Synced ${res.total} model(s) (+${res.added}${updatedPart}${disabledPart})`);
+    showToast(`Synced ${res.total} model(s) (+${res.added}${reenabledPart}${updatedPart}${disabledPart})`);
   }
 
   function renderRemotes() {
@@ -1820,6 +1831,7 @@
       toggleAll.checked = models.length > 0 && models.every((m) => m.enabled);
       toggleAll.indeterminate = models.some((m) => m.enabled) && !toggleAll.checked;
     }
+    $('btn-delete-all-models')?.classList.toggle('hidden', !allModels.length);
 
     const colSpan = 5;
     if (!allModels.length) {
@@ -1847,6 +1859,7 @@
             <div>
               <strong>${esc(m.displayName)}</strong>
               ${isBgModel(m.upstreamModel) ? '<span class="badge badge-neutral" style="margin-left:6px">bg</span>' : ''}
+              ${!m.enabled && m.disabledReason === 'sync' ? `<span class="badge badge-warn" style="margin-left:6px" title="${esc(t('ext.autoDisabledTip'))}">${esc(t('ext.autoDisabled'))}</span>` : ''}
             </div>
             <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}</div>
           </td>
@@ -1869,7 +1882,15 @@
       const id = row.dataset.modelId;
       row.querySelector('.m-enabled').addEventListener('change', async (e) => {
         const next = structuredClone(config);
-        next.models.find((m) => m.id === id).enabled = e.target.checked;
+        const model = next.models.find((m) => m.id === id);
+        if (model) {
+          model.enabled = e.target.checked;
+          if (e.target.checked) {
+            delete model.disabledReason;
+          } else {
+            model.disabledReason = 'user';
+          }
+        }
         try { await saveConfig(next); } catch (err) { showToast(err.message); }
       });
 
@@ -3322,7 +3343,14 @@
     if (!ids.size) return;
     const next = structuredClone(config);
     for (const m of next.models) {
-      if (ids.has(m.id)) m.enabled = enabled;
+      if (ids.has(m.id)) {
+        m.enabled = enabled;
+        if (enabled) {
+          delete m.disabledReason;
+        } else {
+          m.disabledReason = 'user';
+        }
+      }
     }
     try { await saveConfig(next); } catch (err) { showToast(err.message); }
   }
@@ -3350,6 +3378,21 @@
     const next = structuredClone(config);
     for (const m of next.models) m.nativeRoles = [];
     try { await saveConfig(next); } catch (err) { showToast(err.message); }
+  });
+
+  $('btn-delete-all-models')?.addEventListener('click', async () => {
+    const count = (config?.models || []).length;
+    if (!count) return;
+    if (!window.confirm(t('confirm.deleteAllModels').replace('{n}', String(count)))) return;
+    const next = structuredClone(config);
+    next.models = [];
+    for (const r of next.rules) {
+      if (r.targetModelId) {
+        r.targetModelId = null;
+        r.target = 'account';
+      }
+    }
+    try { await saveConfig(next, t('toast.modelsCleared')); } catch (err) { showToast(err.message); }
   });
 
   $('btn-add-model').addEventListener('click', () => $('new-model-form').classList.toggle('hidden'));

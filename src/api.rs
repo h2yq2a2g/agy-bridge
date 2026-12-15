@@ -22,7 +22,8 @@ use crate::antigravity::detect_status;
 use crate::catalog::{is_background_model, is_hidden_by_remote_mirror};
 use crate::wallpaper;
 use crate::config::{
-    AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, RemoteConfig, RouteTarget,
+    AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, ModelDisableReason,
+    RemoteConfig, RouteTarget,
 };
 use crate::proxy::is_loopback_host;
 use crate::routing::{
@@ -175,6 +176,7 @@ pub async fn put_config(
         incoming.wallpaper != existing.wallpaper || incoming.chat_effects != existing.chat_effects;
     let auto_hook_changed = incoming.auto_hook_antigravity != existing.auto_hook_antigravity;
     ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
+    reconcile_model_disable_reasons(&mut incoming, &existing);
     if let Err(err) = state.update_config(incoming) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
@@ -255,11 +257,57 @@ pub async fn fetch_remote_models(
     }
 }
 
+/// Summary of changes applied while merging a remote's `/v1beta/models` list into config.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncMergeStats {
+    pub added: usize,
+    pub reenabled: usize,
+    pub updated: usize,
+    pub disabled: usize,
+}
+
+impl SyncMergeStats {
+    /// Return `true` when any model was added, re-enabled, updated, or disabled.
+    #[must_use]
+    pub const fn has_changes(self) -> bool {
+        self.added > 0 || self.reenabled > 0 || self.updated > 0 || self.disabled > 0
+    }
+}
+
+fn reconcile_model_disable_reasons(incoming: &mut BridgeConfig, existing: &BridgeConfig) {
+    let prev_by_id: HashMap<&str, &CustomModelConfig> = existing
+        .models
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    for model in &mut incoming.models {
+        if model.enabled {
+            model.disabled_reason = None;
+            continue;
+        }
+        match prev_by_id.get(model.id.as_str()) {
+            None => {
+                model.disabled_reason =
+                    Some(model.disabled_reason.unwrap_or(ModelDisableReason::User));
+            }
+            Some(prev) if prev.enabled => {
+                model.disabled_reason = Some(ModelDisableReason::User);
+            }
+            Some(prev) => {
+                if model.disabled_reason.is_none() {
+                    model.disabled_reason = prev.disabled_reason;
+                }
+            }
+        }
+    }
+}
+
 fn merge_discovered_models(
     next: &mut BridgeConfig,
     remote_id: &str,
     discovered: &[DiscoveredModel],
-) -> (usize, usize, usize) {
+    reconcile_legacy: bool,
+) -> SyncMergeStats {
     let mut existing_indices: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, m) in next.models.iter().enumerate() {
         if m.remote_id == remote_id {
@@ -273,9 +321,7 @@ fn merge_discovered_models(
     }
 
     let mut seen_in_batch = HashSet::new();
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    let mut disabled = 0usize;
+    let mut stats = SyncMergeStats::default();
     for item in discovered {
         let clean_id = item.id.trim().trim_start_matches("models/");
         let norm = clean_id.to_ascii_lowercase();
@@ -286,6 +332,17 @@ fn merge_discovered_models(
             for &idx in indices {
                 let m = &mut next.models[idx];
                 let mut changed = false;
+                if !m.enabled
+                    && (m.disabled_reason == Some(ModelDisableReason::Sync)
+                        || (reconcile_legacy && m.disabled_reason.is_none()))
+                {
+                    m.enabled = true;
+                    m.disabled_reason = None;
+                    stats.reenabled += 1;
+                } else if m.enabled && m.disabled_reason.is_some() {
+                    m.disabled_reason = None;
+                    changed = true;
+                }
                 if let Some(cw) = item.context_window
                     && m.context_window != cw
                 {
@@ -311,7 +368,7 @@ fn merge_discovered_models(
                     changed = true;
                 }
                 if changed {
-                    updated += 1;
+                    stats.updated += 1;
                 }
             }
             continue;
@@ -322,6 +379,7 @@ fn merge_discovered_models(
             upstream_model: clean_id.to_owned(),
             display_name: item.display_name.clone(),
             enabled: true,
+            disabled_reason: None,
             show_in_picker: !crate::routing::is_non_text_model(&norm),
             effort_group: None,
             native_roles: Vec::new(),
@@ -331,7 +389,7 @@ fn merge_discovered_models(
             supports_images: item.supports_images.unwrap_or(true),
             supports_thinking: item.supports_thinking.unwrap_or(true),
         });
-        added += 1;
+        stats.added += 1;
     }
 
     // Only auto-disable stale models when the remote returned a valid non-empty list.
@@ -345,13 +403,14 @@ fn merge_discovered_models(
                     .to_ascii_lowercase();
                 if !seen_in_batch.contains(&norm) {
                     m.enabled = false;
-                    disabled += 1;
+                    m.disabled_reason = Some(ModelDisableReason::Sync);
+                    stats.disabled += 1;
                 }
             }
         }
     }
 
-    (added, updated, disabled)
+    stats
 }
 
 /// Fetch and merge models from all enabled remotes using a custom request timeout,
@@ -360,7 +419,7 @@ pub async fn sync_all_enabled_remotes_with_timeout(
     state: &AppState,
     reason: &str,
     timeout: Duration,
-) -> (usize, usize, usize) {
+) -> SyncMergeStats {
     let remotes: Vec<RemoteConfig> = state
         .config_snapshot()
         .remotes
@@ -368,7 +427,7 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         .filter(|r| r.enabled && !r.base_url.trim().is_empty())
         .collect();
     if remotes.is_empty() {
-        return (0, 0, 0);
+        return SyncMergeStats::default();
     }
 
     let mut batches = Vec::with_capacity(remotes.len());
@@ -381,40 +440,49 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         }
     }
     if batches.is_empty() {
-        return (0, 0, 0);
+        return SyncMergeStats::default();
     }
 
     let mut next = state.config_snapshot();
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    let mut disabled = 0usize;
+    let mut total = SyncMergeStats::default();
     for (remote_id, discovered) in &batches {
-        let (a, u, d) = merge_discovered_models(&mut next, remote_id, discovered);
-        added += a;
-        updated += u;
-        disabled += d;
+        let stats = merge_discovered_models(&mut next, remote_id, discovered, false);
+        total.added += stats.added;
+        total.reenabled += stats.reenabled;
+        total.updated += stats.updated;
+        total.disabled += stats.disabled;
     }
 
-    if (added > 0 || updated > 0 || disabled > 0) && state.update_config(next).is_ok() {
-        tracing::info!(reason, added, updated, disabled, "auto-synced remote models");
+    if total.has_changes() && state.update_config(next).is_ok() {
+        tracing::info!(
+            reason,
+            added = total.added,
+            reenabled = total.reenabled,
+            updated = total.updated,
+            disabled = total.disabled,
+            "auto-synced remote models"
+        );
         state.logs.push(
             "bridge",
             "INFO",
-            &format!("auto-sync ({reason}) added {added}, updated {updated}, disabled {disabled} remote model(s)"),
+            &format!(
+                "auto-sync ({reason}) added {}, re-enabled {}, updated {}, disabled {} remote model(s)",
+                total.added, total.reenabled, total.updated, total.disabled
+            ),
         );
     }
-    (added, updated, disabled)
+    total
 }
 
 /// Fetch and merge models from all enabled remotes without overwriting existing model settings.
 pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
     sync_all_enabled_remotes_with_timeout(state, reason, Duration::from_secs(15))
         .await
-        .0
+        .added
 }
 
 /// `POST /api/remotes/{id}/sync` — fetch all remote models and merge them directly into config,
-/// preserving existing enabled/picker/role/fallback settings for already-saved models.
+/// recovering sync-disabled/legacy models while preserving explicit user disables and overrides.
 pub async fn sync_remote_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -434,7 +502,7 @@ pub async fn sync_remote_models(
     };
 
     let mut next = state.config_snapshot();
-    let (added, updated, disabled) = merge_discovered_models(&mut next, &remote_id, &discovered);
+    let stats = merge_discovered_models(&mut next, &remote_id, &discovered, true);
 
     if let Err(err) = state.update_config(next) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
@@ -442,9 +510,10 @@ pub async fn sync_remote_models(
     let saved = state.config_snapshot();
     Json(json!({
         "config": saved.redacted(),
-        "added": added,
-        "updated": updated,
-        "disabled": disabled,
+        "added": stats.added,
+        "reenabled": stats.reenabled,
+        "updated": stats.updated,
+        "disabled": stats.disabled,
         "total": discovered.len()
     }))
     .into_response()
@@ -1315,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_discovered_disables_stale_models_and_keeps_user_edits() {
+    fn merge_discovered_disables_stale_models_and_auto_recovers_without_overriding_user_disables() {
         let mut cfg = BridgeConfig {
             models: vec![
                 CustomModelConfig {
@@ -1324,6 +1393,7 @@ mod tests {
                     upstream_model: "kept".to_owned(),
                     display_name: "My Custom Display".to_owned(),
                     enabled: true,
+                    disabled_reason: None,
                     show_in_picker: false,
                     effort_group: None,
                     native_roles: vec![crate::config::NativeRole::Orchestrator],
@@ -1339,6 +1409,39 @@ mod tests {
                     upstream_model: "removed".to_owned(),
                     display_name: "Removed Model".to_owned(),
                     enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/user-off".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "user-off".to_owned(),
+                    display_name: "User Disabled".to_owned(),
+                    enabled: false,
+                    disabled_reason: Some(ModelDisableReason::User),
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/legacy-off".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "legacy-off".to_owned(),
+                    display_name: "Legacy Auto-Disabled".to_owned(),
+                    enabled: false,
+                    disabled_reason: None,
                     show_in_picker: true,
                     effort_group: None,
                     native_roles: vec![],
@@ -1352,32 +1455,180 @@ mod tests {
             ..BridgeConfig::default()
         };
 
-        let (added, updated, disabled) = merge_discovered_models(
+        let s1 = merge_discovered_models(
             &mut cfg,
             "cpa",
             &[
                 discovered("kept", Some(500_000)),
                 discovered("fresh", None),
                 discovered("gpt-image-2.6", None),
+                discovered("user-off", None),
+                discovered("legacy-off", None),
             ],
+            false,
         );
-        assert_eq!((added, updated, disabled), (2, 1, 1));
+        assert_eq!(
+            s1,
+            SyncMergeStats {
+                added: 2,
+                reenabled: 0,
+                updated: 1,
+                disabled: 1,
+            }
+        );
         assert_eq!(cfg.models[0].display_name, "My Custom Display");
         assert!(!cfg.models[0].show_in_picker);
         assert_eq!(cfg.models[0].context_window, 500_000);
         assert_eq!(cfg.models[0].native_roles, vec![crate::config::NativeRole::Orchestrator]);
         assert!(!cfg.models[1].enabled);
-        assert!(cfg.models[2].enabled);
-        assert!(cfg.models[2].show_in_picker);
+        assert_eq!(cfg.models[1].disabled_reason, Some(ModelDisableReason::Sync));
+        assert!(!cfg.models[2].enabled);
+        assert_eq!(cfg.models[2].disabled_reason, Some(ModelDisableReason::User));
+        // Background auto-sync leaves legacy disabled_reason=None models untouched.
+        assert!(!cfg.models[3].enabled);
+        assert!(cfg.models[4].enabled);
+        assert!(cfg.models[4].show_in_picker);
+        assert!(cfg.models[5].enabled);
+        assert!(!cfg.models[5].show_in_picker);
+
+        // When the transiently dropped model returns, background auto-sync re-enables it
+        // while still respecting explicit user disables.
+        let s2 = merge_discovered_models(
+            &mut cfg,
+            "cpa",
+            &[
+                discovered("kept", Some(500_000)),
+                discovered("removed", None),
+                discovered("fresh", None),
+                discovered("gpt-image-2.6", None),
+                discovered("user-off", None),
+                discovered("legacy-off", None),
+            ],
+            false,
+        );
+        assert_eq!(
+            s2,
+            SyncMergeStats {
+                added: 0,
+                reenabled: 1,
+                updated: 0,
+                disabled: 0,
+            }
+        );
+        assert!(cfg.models[1].enabled);
+        assert_eq!(cfg.models[1].disabled_reason, None);
+        assert!(!cfg.models[2].enabled);
+        assert!(!cfg.models[3].enabled);
+
+        // Manual Sync Models heals legacy disabled_reason=None models returned by remote,
+        // while continuing to respect explicit user disables.
+        let s3 = merge_discovered_models(
+            &mut cfg,
+            "cpa",
+            &[
+                discovered("kept", Some(500_000)),
+                discovered("removed", None),
+                discovered("fresh", None),
+                discovered("gpt-image-2.6", None),
+                discovered("user-off", None),
+                discovered("legacy-off", None),
+            ],
+            true,
+        );
+        assert_eq!(
+            s3,
+            SyncMergeStats {
+                added: 0,
+                reenabled: 1,
+                updated: 0,
+                disabled: 0,
+            }
+        );
         assert!(cfg.models[3].enabled);
-        assert!(!cfg.models[3].show_in_picker);
+        assert_eq!(cfg.models[3].disabled_reason, None);
+        assert!(!cfg.models[2].enabled);
+        assert_eq!(cfg.models[2].disabled_reason, Some(ModelDisableReason::User));
 
         // Empty batch must not wipe models on transient remote errors.
-        let (a2, u2, d2) = merge_discovered_models(&mut cfg, "cpa", &[]);
-        assert_eq!((a2, u2, d2), (0, 0, 0));
+        let s4 = merge_discovered_models(&mut cfg, "cpa", &[], false);
+        assert_eq!(s4, SyncMergeStats::default());
         assert!(cfg.models[0].enabled);
-        assert!(cfg.models[2].enabled);
+        assert!(cfg.models[1].enabled);
         assert!(cfg.models[3].enabled);
+        assert!(cfg.models[4].enabled);
+        assert!(cfg.models[5].enabled);
+    }
+
+    #[test]
+    fn reconcile_model_disable_reasons_tracks_user_toggles_and_preserves_sync_reason() {
+        let existing = BridgeConfig {
+            models: vec![
+                CustomModelConfig {
+                    id: "cpa/a".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "a".to_owned(),
+                    display_name: "A".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/b".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "b".to_owned(),
+                    display_name: "B".to_owned(),
+                    enabled: false,
+                    disabled_reason: Some(ModelDisableReason::Sync),
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/c".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "c".to_owned(),
+                    display_name: "C".to_owned(),
+                    enabled: false,
+                    disabled_reason: Some(ModelDisableReason::Sync),
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+            ],
+            ..BridgeConfig::default()
+        };
+
+        let mut incoming = existing.clone();
+        // User turns off A without explicitly sending disabledReason
+        incoming.models[0].enabled = false;
+        incoming.models[0].disabled_reason = None;
+        // User leaves B untouched (stale client omits disabledReason)
+        incoming.models[1].disabled_reason = None;
+        // User turns C back on
+        incoming.models[2].enabled = true;
+
+        reconcile_model_disable_reasons(&mut incoming, &existing);
+
+        assert_eq!(incoming.models[0].disabled_reason, Some(ModelDisableReason::User));
+        assert_eq!(incoming.models[1].disabled_reason, Some(ModelDisableReason::Sync));
+        assert_eq!(incoming.models[2].disabled_reason, None);
     }
 
     #[tokio::test]

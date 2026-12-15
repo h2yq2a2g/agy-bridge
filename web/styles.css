@@ -503,11 +503,18 @@ select.qr-model {
   border-color: var(--border);
 }
 
+.btn-danger-ghost {
+  background: transparent;
+  color: #dda9af;
+  border-color: #4f3539;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .btn:hover { transform: translateY(-1px); }
   .btn-primary:hover { background: var(--accent-hover); }
   .btn-secondary:hover { background: var(--surface-hover); border-color: #565f73; color: var(--ink-strong); }
   .btn-ghost:hover { color: var(--ink-strong); border-color: var(--border-strong); background: var(--surface-alt); }
+  .btn-danger-ghost:hover { background: #281f22; border-color: #6e484e; color: #f0c4c9; }
 }
 
 .btn:active {
