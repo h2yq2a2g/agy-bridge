@@ -380,7 +380,7 @@ async fn fetch_latest_release(http: &reqwest::Client) -> std::result::Result<Git
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("failed to contact GitHub Releases: {e}"))?;
+        .map_err(|e| format!("failed to contact GitHub Releases: {}", e.without_url()))?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -396,22 +396,23 @@ async fn fetch_latest_release(http: &reqwest::Client) -> std::result::Result<Git
 
 #[cfg(windows)]
 async fn download_to_file(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     url: &str,
     dest: &PathBuf,
 ) -> std::result::Result<(), String> {
     const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
     let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
+    let gh_client = build_github_download_client()?;
     let resp = tokio::time::timeout(
         Duration::from_secs(30),
-        http.get(url)
+        gh_client
+            .get(url)
             .header(reqwest::header::USER_AGENT, ua)
-            .timeout(Duration::from_secs(180))
             .send(),
     )
     .await
     .map_err(|_| "installer download connection timed out".to_owned())?
-    .map_err(|e| format!("installer download failed: {e}"))?;
+    .map_err(|e| format!("installer download failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("installer download returned HTTP {}", resp.status().as_u16()));
@@ -523,6 +524,29 @@ fn select_windows_installer(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
                 .iter()
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
+}
+
+/// Build a dedicated HTTP client for GitHub Release downloads that enforces
+/// [`is_trusted_github_download`] on every redirect hop.
+///
+/// # Errors
+/// Returns an error string if the TLS/HTTP client fails to initialize.
+pub fn build_github_download_client() -> std::result::Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if is_trusted_github_download(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("refused redirect to untrusted host")
+        }
+    });
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("github download client init failed: {e}"))
 }
 
 /// Validate that a download URL stays on official GitHub release hosts over HTTPS.

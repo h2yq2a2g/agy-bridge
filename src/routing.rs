@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::catalog::{allocate_placeholders, catalog_slug, is_native_orchestrator_id, is_native_worker_id};
+use crate::catalog::{catalog_slug, is_native_orchestrator_id, is_native_worker_id};
 use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, NativeRole, RemoteConfig, RouteTarget, RuleKind};
 
 /// Resolved upstream candidate in a fallback chain.
@@ -400,18 +400,13 @@ fn pick_auto_remote_fallback<'a>(
 }
 
 fn match_direct_custom_model<'a>(cfg: &'a BridgeConfig, normalized: &str) -> Option<&'a CustomModelConfig> {
-    let slots = allocate_placeholders(&cfg.models, &HashSet::new());
     cfg.models.iter().find(|m| {
         if !m.enabled {
             return false;
         }
         let id_clean = strip_models_prefix(&m.id);
         let slug = catalog_slug(m);
-        id_clean.eq_ignore_ascii_case(normalized)
-            || slug.eq_ignore_ascii_case(normalized)
-            || slots
-                .get(&m.id)
-                .is_some_and(|slot| slot.eq_ignore_ascii_case(normalized))
+        id_clean.eq_ignore_ascii_case(normalized) || slug.eq_ignore_ascii_case(normalized)
     })
 }
 

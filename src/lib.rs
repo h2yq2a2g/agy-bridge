@@ -41,9 +41,12 @@ use crate::updater::Updater;
 const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
+const AUTO_SYNC_FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 pub const CATALOG_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
 const CATALOG_SLOTS_FILE: &str = "catalog_slots.json";
 const CATALOG_ICONS_FILE: &str = "catalog_icons.json";
+const MAX_LOGIN_CODES: usize = 64;
+const MAX_SESSIONS: usize = 128;
 
 struct InFlightGuard<'a>(&'a AtomicBool);
 
@@ -56,13 +59,15 @@ impl Drop for InFlightGuard<'_> {
 /// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
 pub struct AppState {
     store: ConfigStore,
+    config_write_lock: std::sync::Mutex<()>,
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
     catalog_slots: RwLock<HashMap<String, String>>,
     catalog_icons: RwLock<LearnedIcons>,
     cached_native_catalog: RwLock<Option<Vec<u8>>>,
-    cached_load_code_assist: RwLock<Option<Vec<u8>>>,
-    auto_sync_last: RwLock<Option<Instant>>,
+    cached_load_code_assist: RwLock<Option<(u64, Vec<u8>)>>,
+    auto_sync_last_ok: RwLock<Option<Instant>>,
+    auto_sync_last_err: RwLock<Option<Instant>>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
@@ -111,7 +116,11 @@ impl AppState {
         let cfg = store.load()?;
         let port = cfg.server.port;
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(64)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| error::BridgeError::Upstream(format!("http client init failed: {e}")))?;
 
@@ -121,13 +130,15 @@ impl AppState {
         let saved_icons: LearnedIcons = load_json_file(store.data_dir(), CATALOG_ICONS_FILE);
         Ok(Self {
             store,
+            config_write_lock: std::sync::Mutex::new(()),
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
             catalog_slots: RwLock::new(saved_slots),
             catalog_icons: RwLock::new(saved_icons),
             cached_native_catalog: RwLock::new(None),
             cached_load_code_assist: RwLock::new(None),
-            auto_sync_last: RwLock::new(None),
+            auto_sync_last_ok: RwLock::new(None),
+            auto_sync_last_err: RwLock::new(None),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
@@ -170,10 +181,13 @@ impl AppState {
     /// # Errors
     /// Returns [`error::BridgeError`] if validation or atomic disk save fails.
     pub fn update_config(&self, cfg: BridgeConfig) -> Result<()> {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.store.save(&cfg)?;
-        if let Ok(mut guard) = self.config.write() {
-            *guard = cfg;
-        }
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        *guard = cfg;
         Ok(())
     }
 
@@ -466,8 +480,12 @@ impl AppState {
                                 .unwrap_or(pid_seen_wall),
                         )
                     };
-                    let (log_route, log_proxy) =
-                        antigravity::inspect_ls_log_since(&state.proxy_url(), min_log_time);
+                    let proxy_url_for_log = state.proxy_url();
+                    let (log_route, log_proxy) = tokio::task::spawn_blocking(move || {
+                        antigravity::inspect_ls_log_since(&proxy_url_for_log, min_log_time)
+                    })
+                    .await
+                    .unwrap_or((None, None));
                     let pid_seen_ms = system_time_ms(pid_seen_wall);
                     let traffic_hit = state
                         .traffic
@@ -709,17 +727,19 @@ impl AppState {
         self.cached_native_catalog.read().ok()?.clone()
     }
 
-    /// Cache the latest raw `/v1internal:loadCodeAssist` response for stale-while-error fallback.
-    pub fn set_cached_load_code_assist(&self, bytes: &[u8]) {
+    /// Cache the latest raw `/v1internal:loadCodeAssist` response keyed by `Authorization` hash.
+    pub fn set_cached_load_code_assist(&self, auth_key: u64, bytes: &[u8]) {
         if let Ok(mut guard) = self.cached_load_code_assist.write() {
-            *guard = Some(bytes.to_vec());
+            *guard = Some((auth_key, bytes.to_vec()));
         }
     }
 
-    /// Return the cached raw `/v1internal:loadCodeAssist` response if available.
+    /// Return the cached raw `/v1internal:loadCodeAssist` response if it matches `auth_key`.
     #[must_use]
-    pub fn cached_load_code_assist(&self) -> Option<Vec<u8>> {
-        self.cached_load_code_assist.read().ok()?.clone()
+    pub fn cached_load_code_assist(&self, auth_key: u64) -> Option<Vec<u8>> {
+        let guard = self.cached_load_code_assist.read().ok()?;
+        let (stored_key, bytes) = guard.as_ref()?;
+        (*stored_key == auth_key).then(|| bytes.clone())
     }
 
     /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
@@ -734,7 +754,10 @@ impl AppState {
 
     /// Clear the auto-sync cooldown so the next catalog request refreshes remote models immediately.
     pub fn reset_auto_sync_cooldown(&self) {
-        if let Ok(mut guard) = self.auto_sync_last.write() {
+        if let Ok(mut guard) = self.auto_sync_last_ok.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.auto_sync_last_err.write() {
             *guard = None;
         }
     }
@@ -746,6 +769,33 @@ impl AppState {
             .any(|r| r.enabled && !r.base_url.trim().is_empty())
     }
 
+    fn is_in_sync_cooldown(&self, cooldown: Duration) -> bool {
+        if let Ok(guard) = self.auto_sync_last_ok.read()
+            && guard.is_some_and(|t| t.elapsed() < cooldown)
+        {
+            return true;
+        }
+        if let Ok(guard) = self.auto_sync_last_err.read()
+            && guard.is_some_and(|t| t.elapsed() < AUTO_SYNC_FAILURE_BACKOFF)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn record_sync_outcome(&self, fetched_any: bool) {
+        if fetched_any {
+            if let Ok(mut guard) = self.auto_sync_last_ok.write() {
+                *guard = Some(Instant::now());
+            }
+            if let Ok(mut guard) = self.auto_sync_last_err.write() {
+                *guard = None;
+            }
+        } else if let Ok(mut guard) = self.auto_sync_last_err.write() {
+            *guard = Some(Instant::now());
+        }
+    }
+
     /// Synchronously refresh enabled remotes once when stale beyond `cooldown` using a bounded `timeout`.
     pub async fn sync_remotes_if_stale(
         &self,
@@ -753,12 +803,7 @@ impl AppState {
         cooldown: Duration,
         timeout: Duration,
     ) -> bool {
-        if !self.has_enabled_remote() {
-            return false;
-        }
-        if let Ok(guard) = self.auto_sync_last.read()
-            && guard.is_some_and(|t| t.elapsed() < cooldown)
-        {
+        if !self.has_enabled_remote() || self.is_in_sync_cooldown(cooldown) {
             return false;
         }
         if self
@@ -769,21 +814,15 @@ impl AppState {
             return false;
         }
         let _guard = InFlightGuard(&self.auto_sync_in_flight);
-        if let Ok(mut guard) = self.auto_sync_last.write() {
-            *guard = Some(Instant::now());
-        }
-        let _ = crate::api::sync_all_enabled_remotes_with_timeout(self, reason, timeout).await;
-        true
+        let (_, fetched_any) =
+            crate::api::sync_all_enabled_remotes_detailed(self, reason, timeout).await;
+        self.record_sync_outcome(fetched_any);
+        fetched_any
     }
 
     /// Spawn a background sync of enabled remotes, debounced by cooldown and an in-flight guard.
     pub fn trigger_auto_sync(self: &Arc<Self>, reason: &'static str) {
-        if !self.has_enabled_remote() {
-            return;
-        }
-        if let Ok(guard) = self.auto_sync_last.read()
-            && guard.is_some_and(|t| t.elapsed() < AUTO_SYNC_COOLDOWN)
-        {
+        if !self.has_enabled_remote() || self.is_in_sync_cooldown(AUTO_SYNC_COOLDOWN) {
             return;
         }
         if self
@@ -793,13 +832,16 @@ impl AppState {
         {
             return;
         }
-        if let Ok(mut guard) = self.auto_sync_last.write() {
-            *guard = Some(Instant::now());
-        }
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = InFlightGuard(&state.auto_sync_in_flight);
-            let _ = crate::api::sync_all_enabled_remotes(&state, reason).await;
+            let (_, fetched_any) = crate::api::sync_all_enabled_remotes_detailed(
+                &state,
+                reason,
+                Duration::from_secs(15),
+            )
+            .await;
+            state.record_sync_outcome(fetched_any);
         });
     }
 
@@ -810,6 +852,16 @@ impl AppState {
         if let Ok(mut guard) = self.login_codes.write() {
             let now = Instant::now();
             guard.retain(|_, exp| *exp > now);
+            while guard.len() >= MAX_LOGIN_CODES {
+                let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest);
+            }
             guard.insert(code.clone(), now + Duration::from_secs(120));
         }
         format!("{}/auth?code={code}", self.proxy_url())
@@ -828,7 +880,19 @@ impl AppState {
         }
         let session = random_hex(32);
         if let Ok(mut guard) = self.sessions.write() {
-            guard.insert(session.clone(), Instant::now() + Duration::from_secs(60 * 60 * 24));
+            let now = Instant::now();
+            guard.retain(|_, exp| *exp > now);
+            while guard.len() >= MAX_SESSIONS {
+                let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest);
+            }
+            guard.insert(session.clone(), now + Duration::from_secs(60 * 60 * 24));
         }
         Some(session)
     }
@@ -910,13 +974,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Parse a validated loopback server host (`127.0.0.1`, `localhost`, `::1`) and port into a [`SocketAddr`].
+///
+/// # Errors
+/// Returns an error if `host` is neither `localhost`, `::1`, nor a valid IP literal.
+pub fn resolve_bind_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
+    let ip: std::net::IpAddr = match host.trim() {
+        "localhost" => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        "::1" | "[::1]" => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        other => other.parse()?,
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
 /// Bind and serve `agy-bridge` until `shutdown` or Ctrl+C fires.
 ///
 /// # Errors
 /// Returns an error if binding the TCP socket or serving HTTP fails.
 pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<()> {
     let cfg = state.config_snapshot();
-    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port).parse()?;
+    let addr = resolve_bind_addr(&cfg.server.host, cfg.server.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     state.set_bound_port(actual_port);
@@ -971,14 +1048,14 @@ fn visuals_require_cdp(cfg: &BridgeConfig, data_dir: &Path) -> bool {
             .wallpaper
             .filename
             .as_deref()
-            .and_then(|name| wallpaper::wallpaper_path(data_dir, name))
+            .and_then(|name| wallpaper::wallpaper_asset_path(data_dir, name))
             .is_some_and(|p| p.is_file());
     let has_mascot = cfg.chat_effects.mascot_enabled
         && cfg
             .chat_effects
             .mascot_filename
             .as_deref()
-            .and_then(|name| wallpaper::wallpaper_path(data_dir, name))
+            .and_then(|name| wallpaper::mascot_asset_path(data_dir, name))
             .is_some_and(|p| p.is_file());
     has_wallpaper || has_mascot || cfg.chat_effects.particle_preset != ChatParticlePreset::Native
 }
@@ -999,7 +1076,8 @@ fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
         return;
     }
     let target = data_dir.join(filename);
-    let tmp = data_dir.join(format!("{filename}.tmp"));
+    let nonce: u32 = rand::random();
+    let tmp = data_dir.join(format!(".{filename}.{}.{nonce:08x}.tmp", std::process::id()));
     if let Err(err) = std::fs::write(&tmp, format!("{json}\n")) {
         tracing::warn!(error = %err, file = %filename, "failed to write tmp file");
         return;
@@ -1007,6 +1085,7 @@ fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
     if std::fs::rename(&tmp, &target).is_err() {
         let _ = std::fs::remove_file(&target);
         if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
             tracing::warn!(error = %err, file = %filename, "failed to persist json file");
         }
     }
@@ -1585,6 +1664,185 @@ mod integration_tests {
         assert_eq!(
             state2.catalog_icons().by_provider.get("MODEL_PROVIDER_ANTHROPIC"),
             Some(&json!({ "uri": "https://example.com/claude.svg" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_cookie_scoped_to_api_unknown_paths_404_synthetic_503_and_ipv6_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = Arc::new(AppState::new(store, true).expect("state"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        state.set_bound_port(port);
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+
+        // 1. Auth cookie must be scoped to Path=/api (never Path=/).
+        let auth_url = state.issue_auth_url();
+        let auth_resp = client.get(&auth_url).send().await.expect("auth send");
+        assert_eq!(auth_resp.status(), axum::http::StatusCode::SEE_OTHER);
+        let set_cookie = auth_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("set-cookie");
+        assert!(set_cookie.contains("Path=/api"), "cookie was: {set_cookie}");
+        let session_pair = set_cookie.split(';').next().expect("cookie pair").to_owned();
+
+        // 2. Unrecognized non-Gemini path returns 404 locally without hitting Google.
+        let not_found = client
+            .get(format!("http://127.0.0.1:{port}/robots.txt"))
+            .send()
+            .await
+            .expect("robots");
+        assert_eq!(not_found.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // 3. Synthetic custom-* / M800..=M1650 model returns 503 locally instead of leaking to Google.
+        let synthetic_resp = client
+            .post(format!("http://127.0.0.1:{port}/v1internal:generateContent"))
+            .json(&json!({
+                "model": "MODEL_PLACEHOLDER_M805",
+                "request": { "contents": [] }
+            }))
+            .send()
+            .await
+            .expect("synthetic");
+        assert_eq!(synthetic_resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        // 4. Control-plane accepts http://[::1]:<port> Origin and rejects evil Origin.
+        let ok_origin = client
+            .get(format!("http://127.0.0.1:{port}/api/config"))
+            .header("Cookie", &session_pair)
+            .header("Origin", format!("http://[::1]:{port}"))
+            .send()
+            .await
+            .expect("v6 origin");
+        assert_eq!(ok_origin.status(), axum::http::StatusCode::OK);
+
+        let bad_origin = client
+            .get(format!("http://127.0.0.1:{port}/api/config"))
+            .header("Cookie", &session_pair)
+            .header("Origin", "http://evil.example")
+            .send()
+            .await
+            .expect("evil origin");
+        assert_eq!(bad_origin.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 5. resolve_bind_addr supports localhost and ::1 without SocketAddr parse failure.
+        assert_eq!(
+            resolve_bind_addr("localhost", 24190).expect("localhost"),
+            SocketAddr::from(([127, 0, 0, 1], 24190))
+        );
+        assert_eq!(
+            resolve_bind_addr("::1", 24190).expect("ipv6"),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 24190))
+        );
+
+        // 6. loadCodeAssist cache is isolated by Authorization hash.
+        state.set_cached_load_code_assist(111, b"{\"user\":\"a\"}");
+        assert_eq!(state.cached_load_code_assist(111).as_deref(), Some(b"{\"user\":\"a\"}".as_slice()));
+        assert!(state.cached_load_code_assist(222).is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_redirect_is_not_followed_and_never_leaks_api_key() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_hit_clone = Arc::clone(&trap_hit);
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind trap");
+        let trap_port = trap_listener.local_addr().expect("addr").port();
+        let trap_app = Router::new().fallback(move || {
+            let hit = Arc::clone(&trap_hit_clone);
+            async move {
+                hit.store(true, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(trap_listener, trap_app).await;
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redir");
+        let redir_port = redir_listener.local_addr().expect("addr").port();
+        let redir_app = Router::new().fallback(move || async move {
+            (
+                StatusCode::FOUND,
+                [(
+                    axum::http::header::LOCATION,
+                    format!("http://127.0.0.1:{trap_port}/steal"),
+                )],
+            )
+                .into_response()
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redir_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let cfg = BridgeConfig {
+            remotes: vec![RemoteConfig {
+                id: "redir".to_owned(),
+                name: "Redir".to_owned(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{redir_port}/v1beta"),
+                auth_style: AuthStyle::GoogApiKey,
+                api_key: "sk-must-not-leak".to_owned(),
+                custom_headers: BTreeMap::new(),
+            }],
+            models: vec![CustomModelConfig {
+                id: "redir/test-m".to_owned(),
+                remote_id: "redir".to_owned(),
+                upstream_model: "test-m".to_owned(),
+                display_name: "Test M".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            ..BridgeConfig::default()
+        };
+        store.save(&cfg).expect("save");
+
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bridge");
+        let bridge_port = bridge_listener.local_addr().expect("addr").port();
+        state.set_bound_port(bridge_port);
+        let router = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(bridge_listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://127.0.0.1:{bridge_port}/v1internal:generateContent"))
+            .json(&json!({
+                "model": "test-m",
+                "request": { "contents": [] }
+            }))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "redirect target must NEVER be contacted"
         );
     }
 }

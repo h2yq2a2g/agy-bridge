@@ -375,6 +375,24 @@ impl BridgeConfig {
                     remote.base_url
                 )));
             }
+            for (hdr_name, hdr_val) in &remote.custom_headers {
+                let k = hdr_name.trim();
+                let v = hdr_val.trim();
+                if k.is_empty()
+                    || axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err()
+                {
+                    return Err(BridgeError::InvalidConfig(format!(
+                        "remote '{}' has invalid custom header name '{k}'",
+                        remote.id
+                    )));
+                }
+                if axum::http::header::HeaderValue::from_str(v).is_err() {
+                    return Err(BridgeError::InvalidConfig(format!(
+                        "remote '{}' has invalid value for custom header '{k}'",
+                        remote.id
+                    )));
+                }
+            }
         }
 
         let mut model_ids = std::collections::HashSet::with_capacity(self.models.len());
@@ -426,7 +444,7 @@ impl BridgeConfig {
             ));
         }
         if let Some(ref filename) = self.wallpaper.filename {
-            validate_asset_filename(filename, "invalid wallpaper filename")?;
+            validate_asset_filename("wallpaper", filename, "invalid wallpaper filename")?;
         }
         if !(10..=100).contains(&self.chat_effects.particle_density) {
             return Err(BridgeError::InvalidConfig(
@@ -464,28 +482,36 @@ impl BridgeConfig {
             ));
         }
         if let Some(ref filename) = self.chat_effects.mascot_filename {
-            validate_asset_filename(filename, "invalid mascot filename")?;
+            validate_asset_filename("mascot", filename, "invalid mascot filename")?;
         }
 
         Ok(())
     }
 
-    /// Return a copy suitable for Web UI display with API keys masked.
+    /// Return a copy suitable for Web UI display with API keys and sensitive headers masked.
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut out = self.clone();
         for remote in &mut out.remotes {
             remote.api_key = Vault::mask(&remote.api_key);
+            for (k, v) in &mut remote.custom_headers {
+                if is_sensitive_header_name(k) {
+                    *v = Vault::mask(v);
+                }
+            }
         }
         out
     }
 
-    /// Return a copy safe for sharing/export with all API keys stripped.
+    /// Return a copy safe for sharing/export with all API keys and sensitive headers stripped.
     #[must_use]
     pub fn export_safe(&self) -> Self {
         let mut out = self.clone();
         for remote in &mut out.remotes {
             remote.api_key.clear();
+            remote
+                .custom_headers
+                .retain(|k, _| !is_sensitive_header_name(k));
         }
         out.wallpaper.enabled = false;
         out.wallpaper.filename = None;
@@ -554,6 +580,9 @@ impl ConfigStore {
         let mut cfg: BridgeConfig = serde_json::from_str(&raw)?;
         for remote in &mut cfg.remotes {
             remote.api_key = self.vault.decrypt(&remote.api_key)?;
+            for v in remote.custom_headers.values_mut() {
+                *v = self.vault.decrypt(v)?;
+            }
         }
         Ok(cfg)
     }
@@ -567,6 +596,11 @@ impl ConfigStore {
         let mut on_disk = cfg.clone();
         for remote in &mut on_disk.remotes {
             remote.api_key = self.vault.encrypt(&remote.api_key)?;
+            for (k, v) in &mut remote.custom_headers {
+                if is_sensitive_header_name(k) {
+                    *v = self.vault.encrypt(v)?;
+                }
+            }
         }
         let json = serde_json::to_string_pretty(&on_disk)?;
         let nonce: u32 = rand::random();
@@ -598,13 +632,34 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Preserve existing decrypted API keys when the UI sends back a masked value.
+    /// Preserve existing decrypted API keys and sensitive custom headers when the UI sends back a
+    /// masked value, unless the remote's `base_url` host changed (preventing cross-host secret leaks).
     pub fn merge_preserved_secrets(incoming: &mut BridgeConfig, existing: &BridgeConfig) {
         for remote in &mut incoming.remotes {
-            if remote.api_key.contains('•')
-                && let Some(prev) = existing.remotes.iter().find(|r| r.id == remote.id)
-            {
-                remote.api_key.clone_from(&prev.api_key);
+            let prev = existing.remotes.iter().find(|r| r.id == remote.id);
+            let same_host = prev.is_some_and(|p| same_remote_origin(&remote.base_url, &p.base_url));
+            if remote.api_key.contains('•') {
+                if same_host && let Some(prev) = prev {
+                    remote.api_key.clone_from(&prev.api_key);
+                } else {
+                    remote.api_key.clear();
+                }
+            }
+            for (k, v) in &mut remote.custom_headers {
+                if is_sensitive_header_name(k) && v.contains('•') {
+                    if same_host
+                        && let Some(prev_val) = prev.and_then(|p| {
+                            p.custom_headers
+                                .iter()
+                                .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                                .map(|(_, pv)| pv)
+                        })
+                    {
+                        v.clone_from(prev_val);
+                    } else {
+                        v.clear();
+                    }
+                }
             }
         }
     }
@@ -662,13 +717,32 @@ const fn default_mascot_offset_y() -> i16 {
     -6
 }
 
-fn validate_asset_filename(filename: &str, err_msg: &str) -> Result<()> {
-    let trimmed = filename.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
+/// Return `true` when an HTTP header name likely carries credentials or session secrets.
+#[must_use]
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "pass", "credential"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn same_remote_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua
+            .host_str()
+            .zip(ub.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn validate_asset_filename(stem: &str, filename: &str, err_msg: &str) -> Result<()> {
+    if !crate::wallpaper::is_valid_prefixed_asset_filename(stem, filename) {
         return Err(BridgeError::InvalidConfig(err_msg.to_owned()));
     }
     Ok(())
@@ -697,5 +771,76 @@ mod tests {
         assert!(edited.remotes[0].api_key.contains('•'));
         ConfigStore::merge_preserved_secrets(&mut edited, &loaded);
         assert_eq!(edited.remotes[0].api_key, "sk-test-secret-9999");
+    }
+
+    #[test]
+    fn wallpaper_and_mascot_filenames_reject_arbitrary_data_dir_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for bad in [".vault.key", "config.json", "../secret.png", "wallpaper.txt", "mascot.png"] {
+            let mut cfg = BridgeConfig::default();
+            cfg.wallpaper.filename = Some(bad.to_owned());
+            assert!(cfg.validate().is_err(), "wallpaper should reject '{bad}'");
+            assert!(crate::wallpaper::wallpaper_asset_path(dir.path(), bad).is_none());
+        }
+        for bad in [".vault.key", "config.json", "wallpaper.png", "mascot.svg"] {
+            let mut cfg = BridgeConfig::default();
+            cfg.chat_effects.mascot_filename = Some(bad.to_owned());
+            assert!(cfg.validate().is_err(), "mascot should reject '{bad}'");
+            assert!(crate::wallpaper::mascot_asset_path(dir.path(), bad).is_none());
+        }
+        assert!(crate::wallpaper::wallpaper_path(dir.path(), ".vault.key").is_none());
+        assert!(crate::wallpaper::wallpaper_path(dir.path(), "config.json").is_none());
+
+        let mut ok_cfg = BridgeConfig::default();
+        ok_cfg.wallpaper.filename = Some("wallpaper.png".to_owned());
+        ok_cfg.chat_effects.mascot_filename = Some("mascot.apng".to_owned());
+        assert!(ok_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn custom_headers_are_encrypted_masked_stripped_and_host_scoped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("open");
+        let mut cfg = BridgeConfig::default();
+        cfg.remotes[0].api_key = "sk-primary-secret-1234".to_owned();
+        cfg.remotes[0]
+            .custom_headers
+            .insert("X-Custom-Token".to_owned(), "tok-super-secret-9999".to_owned());
+        cfg.remotes[0]
+            .custom_headers
+            .insert("X-Tenant".to_owned(), "acme".to_owned());
+        store.save(&cfg).expect("save");
+
+        let raw = fs::read_to_string(store.config_path()).expect("read raw");
+        assert!(!raw.contains("tok-super-secret-9999"));
+        assert!(raw.contains("acme"));
+
+        let loaded = store.load().expect("load");
+        assert_eq!(
+            loaded.remotes[0].custom_headers.get("X-Custom-Token").map(String::as_str),
+            Some("tok-super-secret-9999")
+        );
+
+        let redacted = loaded.redacted();
+        assert!(redacted.remotes[0].custom_headers["X-Custom-Token"].contains('•'));
+        assert_eq!(redacted.remotes[0].custom_headers["X-Tenant"], "acme");
+
+        let exported = loaded.export_safe();
+        assert!(!exported.remotes[0].custom_headers.contains_key("X-Custom-Token"));
+        assert_eq!(exported.remotes[0].custom_headers["X-Tenant"], "acme");
+
+        // Changing remote host clears preserved secrets instead of leaking them to the new host.
+        let mut moved = redacted.clone();
+        moved.remotes[0].base_url = "https://other.example.com/v1beta".to_owned();
+        ConfigStore::merge_preserved_secrets(&mut moved, &loaded);
+        assert!(moved.remotes[0].api_key.is_empty());
+        assert!(moved.remotes[0].custom_headers["X-Custom-Token"].is_empty());
+
+        // Header injection rejected by validate().
+        let mut bad = loaded;
+        bad.remotes[0]
+            .custom_headers
+            .insert("X-Bad".to_owned(), "val\r\nEvil: 1".to_owned());
+        assert!(bad.validate().is_err());
     }
 }

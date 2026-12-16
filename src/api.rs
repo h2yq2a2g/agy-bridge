@@ -110,7 +110,7 @@ pub async fn auth_exchange(
     let Some(session_token) = state.exchange_login_code(&query.code) else {
         return api_error(StatusCode::UNAUTHORIZED, "invalid or expired sign-in link");
     };
-    let cookie = format!("{SESSION_COOKIE}={session_token}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = format!("{SESSION_COOKIE}={session_token}; HttpOnly; SameSite=Strict; Path=/api");
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(header::SET_COOKIE, cookie)
@@ -251,7 +251,7 @@ pub async fn fetch_remote_models(
         return api_error(StatusCode::NOT_FOUND, "remote not found");
     };
 
-    match query_remote_models(&state.http, &remote).await {
+    match query_remote_models(&state.http, &remote, state.bound_port()).await {
         Ok(models) => Json(json!({ "models": models })).into_response(),
         Err(err) => api_error(StatusCode::BAD_GATEWAY, &err),
     }
@@ -309,7 +309,9 @@ fn merge_discovered_models(
     reconcile_legacy: bool,
 ) -> SyncMergeStats {
     let mut existing_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut existing_ids: HashSet<String> = HashSet::with_capacity(next.models.len());
     for (idx, m) in next.models.iter().enumerate() {
+        existing_ids.insert(m.id.clone());
         if m.remote_id == remote_id {
             let norm = m
                 .upstream_model
@@ -373,8 +375,15 @@ fn merge_discovered_models(
             }
             continue;
         }
+        let base_id = format!("{remote_id}/{clean_id}");
+        let mut unique_id = base_id.clone();
+        let mut suffix = 2u32;
+        while !existing_ids.insert(unique_id.clone()) {
+            unique_id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
         next.models.push(CustomModelConfig {
-            id: format!("{remote_id}/{clean_id}"),
+            id: unique_id,
             remote_id: remote_id.to_owned(),
             upstream_model: clean_id.to_owned(),
             display_name: item.display_name.clone(),
@@ -413,13 +422,14 @@ fn merge_discovered_models(
     stats
 }
 
-/// Fetch and merge models from all enabled remotes using a custom request timeout,
-/// updating metadata on saved models without overwriting user settings.
-pub async fn sync_all_enabled_remotes_with_timeout(
+/// Fetch and merge models from all enabled remotes concurrently using a custom request timeout,
+/// returning `(stats, fetched_any_non_empty)` so callers can distinguish transient failures from
+/// healthy syncs.
+pub async fn sync_all_enabled_remotes_detailed(
     state: &AppState,
     reason: &str,
     timeout: Duration,
-) -> SyncMergeStats {
+) -> (SyncMergeStats, bool) {
     let remotes: Vec<RemoteConfig> = state
         .config_snapshot()
         .remotes
@@ -427,22 +437,31 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         .filter(|r| r.enabled && !r.base_url.trim().is_empty())
         .collect();
     if remotes.is_empty() {
-        return SyncMergeStats::default();
+        return (SyncMergeStats::default(), false);
     }
 
-    let mut batches = Vec::with_capacity(remotes.len());
-    for remote in remotes {
-        match query_remote_models_with_timeout(&state.http, &remote, timeout).await {
-            Ok(discovered) => batches.push((remote.id, discovered)),
+    let bound_port = state.bound_port();
+    let fetches = remotes.into_iter().map(|remote| {
+        let http = &state.http;
+        async move {
+            let res = query_remote_models_with_timeout(http, &remote, timeout, bound_port).await;
+            (remote.id, res)
+        }
+    });
+    let mut batches = Vec::new();
+    for (remote_id, res) in futures_util::future::join_all(fetches).await {
+        match res {
+            Ok(discovered) => batches.push((remote_id, discovered)),
             Err(err) => {
-                tracing::debug!(remote = %remote.id, reason, error = %err, "auto-sync remote failed");
+                tracing::debug!(remote = %remote_id, reason, error = %err, "auto-sync remote failed");
             }
         }
     }
     if batches.is_empty() {
-        return SyncMergeStats::default();
+        return (SyncMergeStats::default(), false);
     }
 
+    let fetched_any = batches.iter().any(|(_, discovered)| !discovered.is_empty());
     let mut next = state.config_snapshot();
     let mut total = SyncMergeStats::default();
     for (remote_id, discovered) in &batches {
@@ -453,25 +472,49 @@ pub async fn sync_all_enabled_remotes_with_timeout(
         total.disabled += stats.disabled;
     }
 
-    if total.has_changes() && state.update_config(next).is_ok() {
-        tracing::info!(
-            reason,
-            added = total.added,
-            reenabled = total.reenabled,
-            updated = total.updated,
-            disabled = total.disabled,
-            "auto-synced remote models"
-        );
-        state.logs.push(
-            "bridge",
-            "INFO",
-            &format!(
-                "auto-sync ({reason}) added {}, re-enabled {}, updated {}, disabled {} remote model(s)",
-                total.added, total.reenabled, total.updated, total.disabled
-            ),
-        );
+    if total.has_changes() {
+        match state.update_config(next) {
+            Ok(()) => {
+                tracing::info!(
+                    reason,
+                    added = total.added,
+                    reenabled = total.reenabled,
+                    updated = total.updated,
+                    disabled = total.disabled,
+                    "auto-synced remote models"
+                );
+                state.logs.push(
+                    "bridge",
+                    "INFO",
+                    &format!(
+                        "auto-sync ({reason}) added {}, re-enabled {}, updated {}, disabled {} remote model(s)",
+                        total.added, total.reenabled, total.updated, total.disabled
+                    ),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(reason, error = %err, "auto-sync failed to persist updated config");
+                state.logs.push(
+                    "bridge",
+                    "WARN",
+                    &format!("auto-sync ({reason}) failed to persist config: {err}"),
+                );
+            }
+        }
     }
-    total
+    (total, fetched_any)
+}
+
+/// Fetch and merge models from all enabled remotes using a custom request timeout,
+/// updating metadata on saved models without overwriting user settings.
+pub async fn sync_all_enabled_remotes_with_timeout(
+    state: &AppState,
+    reason: &str,
+    timeout: Duration,
+) -> SyncMergeStats {
+    sync_all_enabled_remotes_detailed(state, reason, timeout)
+        .await
+        .0
 }
 
 /// Fetch and merge models from all enabled remotes without overwriting existing model settings.
@@ -496,7 +539,7 @@ pub async fn sync_remote_models(
         return api_error(StatusCode::NOT_FOUND, "remote not found");
     };
 
-    let discovered = match query_remote_models(&state.http, &remote).await {
+    let discovered = match query_remote_models(&state.http, &remote, state.bound_port()).await {
         Ok(models) => models,
         Err(err) => return api_error(StatusCode::BAD_GATEWAY, &err),
     };
@@ -532,7 +575,7 @@ pub async fn test_remote(
     let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
         return api_error(StatusCode::NOT_FOUND, "remote not found");
     };
-    match query_remote_models(&state.http, &remote).await {
+    match query_remote_models(&state.http, &remote, state.bound_port()).await {
         Ok(models) => Json(json!({ "ok": true, "modelCount": models.len() })).into_response(),
         Err(err) => Json(json!({ "ok": false, "error": err })).into_response(),
     }
@@ -1157,12 +1200,21 @@ async fn serve_file_with_range(
     }
 }
 
-fn configured_asset_path(
+fn configured_wallpaper_path(
     filename: Option<&str>,
     data_dir: &std::path::Path,
 ) -> Option<(PathBuf, &'static str)> {
     let name = filename?;
-    let path = wallpaper::wallpaper_path(data_dir, name)?;
+    let path = wallpaper::wallpaper_asset_path(data_dir, name)?;
+    Some((path, wallpaper::mime_for_filename(name)))
+}
+
+fn configured_mascot_path(
+    filename: Option<&str>,
+    data_dir: &std::path::Path,
+) -> Option<(PathBuf, &'static str)> {
+    let name = filename?;
+    let path = wallpaper::mascot_asset_path(data_dir, name)?;
     Some((path, wallpaper::mime_for_filename(name)))
 }
 
@@ -1172,7 +1224,7 @@ pub async fn get_wallpaper_image(State(state): State<Arc<AppState>>, headers: He
         return err;
     }
     let cfg = state.config_snapshot();
-    let Some((path, mime)) = configured_asset_path(cfg.wallpaper.filename.as_deref(), state.data_dir()) else {
+    let Some((path, mime)) = configured_wallpaper_path(cfg.wallpaper.filename.as_deref(), state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_file_with_range(path, mime, &headers, false, "no-store").await
@@ -1184,7 +1236,7 @@ pub async fn get_mascot_image(State(state): State<Arc<AppState>>, headers: Heade
         return err;
     }
     let cfg = state.config_snapshot();
-    let Some((path, mime)) = configured_asset_path(cfg.chat_effects.mascot_filename.as_deref(), state.data_dir()) else {
+    let Some((path, mime)) = configured_mascot_path(cfg.chat_effects.mascot_filename.as_deref(), state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_file_with_range(path, mime, &headers, false, "no-store").await
@@ -1203,12 +1255,12 @@ pub async fn serve_wallpaper_media(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let cfg = state.config_snapshot();
-    let filename = if query.kind.as_deref() == Some("mascot") {
-        cfg.chat_effects.mascot_filename.as_deref()
+    let resolved = if query.kind.as_deref() == Some("mascot") {
+        configured_mascot_path(cfg.chat_effects.mascot_filename.as_deref(), state.data_dir())
     } else {
-        cfg.wallpaper.filename.as_deref()
+        configured_wallpaper_path(cfg.wallpaper.filename.as_deref(), state.data_dir())
     };
-    let Some((path, mime)) = configured_asset_path(filename, state.data_dir()) else {
+    let Some((path, mime)) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_file_with_range(path, mime, &headers, true, "private, max-age=3600").await
@@ -1225,14 +1277,16 @@ pub async fn export_config(State(state): State<Arc<AppState>>, headers: HeaderMa
 async fn query_remote_models(
     client: &reqwest::Client,
     remote: &RemoteConfig,
+    bound_port: u16,
 ) -> std::result::Result<Vec<DiscoveredModel>, String> {
-    query_remote_models_with_timeout(client, remote, Duration::from_secs(15)).await
+    query_remote_models_with_timeout(client, remote, Duration::from_secs(15), bound_port).await
 }
 
 async fn query_remote_models_with_timeout(
     client: &reqwest::Client,
     remote: &RemoteConfig,
     timeout: Duration,
+    bound_port: u16,
 ) -> std::result::Result<Vec<DiscoveredModel>, String> {
     let base = remote.base_url.trim().trim_end_matches('/');
     let list_url = if base.ends_with("/models") {
@@ -1243,6 +1297,11 @@ async fn query_remote_models_with_timeout(
         format!("{base}/v1beta/models")
     };
 
+    if crate::proxy::is_self_loop_url(&list_url, bound_port) {
+        return Err("refused proxy self-loop targeting agy-bridge's own listening port".to_owned());
+    }
+
+    let is_google = crate::proxy::is_google_api_url(&remote.base_url);
     let mut req = client.get(&list_url).timeout(timeout);
     if !remote.api_key.trim().is_empty() {
         match remote.auth_style {
@@ -1262,18 +1321,22 @@ async fn query_remote_models_with_timeout(
             req = req.header(key, v.trim());
         }
     }
-    if !has_bridge_client_hdr {
+    if !is_google && !has_bridge_client_hdr {
         req = req.header(
             "x-agy-bridge-client",
             concat!("agy-bridge/", env!("CARGO_PKG_VERSION")),
         );
     }
 
-    let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    let body: Value = resp
-        .json()
+    let resp = req
+        .send()
         .await
+        .map_err(|e| format!("request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    let raw = crate::proxy::read_bounded_bytes(resp, crate::proxy::MAX_JSON_BODY)
+        .await
+        .map_err(|e| format!("response read failed (HTTP {}): {e}", status.as_u16()))?;
+    let body: Value = serde_json::from_slice(&raw)
         .map_err(|e| format!("invalid json (HTTP {}): {e}", status.as_u16()))?;
     if !status.is_success() {
         let msg = body
@@ -1358,10 +1421,18 @@ fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Respons
     if !is_loopback_host(headers) {
         return Some(api_error(StatusCode::FORBIDDEN, "forbidden host"));
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let expected_local = format!("http://127.0.0.1:{}", state.bound_port());
-        let expected_localhost = format!("http://localhost:{}", state.bound_port());
-        if origin != expected_local && origin != expected_localhost {
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return Some(api_error(StatusCode::FORBIDDEN, "forbidden origin"));
+        };
+        let port = state.bound_port();
+        let expected_v4 = format!("http://127.0.0.1:{port}");
+        let expected_localhost = format!("http://localhost:{port}");
+        let expected_v6 = format!("http://[::1]:{port}");
+        if !origin.eq_ignore_ascii_case(&expected_v4)
+            && !origin.eq_ignore_ascii_case(&expected_localhost)
+            && !origin.eq_ignore_ascii_case(&expected_v6)
+        {
             return Some(api_error(StatusCode::FORBIDDEN, "forbidden origin"));
         }
     }

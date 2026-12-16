@@ -1179,7 +1179,7 @@ async fn resolve_linux_binary(
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("GitHub Releases lookup failed: {e}"))?;
+        .map_err(|e| format!("GitHub Releases lookup failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -1221,13 +1221,17 @@ async fn resolve_linux_binary(
         return Ok((dest, format!("cached GitHub Release {}", release.tag_name)));
     }
 
-    let dl = http
-        .get(&asset.browser_download_url)
-        .header("User-Agent", format!("agy-bridge/{version}"))
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|e| format!("Linux binary download failed: {e}"))?;
+    let gh_client = crate::updater::build_github_download_client()?;
+    let dl = tokio::time::timeout(
+        Duration::from_secs(30),
+        gh_client
+            .get(&asset.browser_download_url)
+            .header("User-Agent", format!("agy-bridge/{version}"))
+            .send(),
+    )
+    .await
+    .map_err(|_| "Linux binary download connection timed out".to_owned())?
+    .map_err(|e| format!("Linux binary download failed: {}", e.without_url()))?;
 
     if !dl.status().is_success() {
         return Err(format!(
@@ -1250,12 +1254,22 @@ async fn resolve_linux_binary(
     let mut stream = dl.bytes_stream();
     let mut header = Vec::with_capacity(20);
     let mut written: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => {
+    loop {
+        let next_chunk = tokio::time::timeout(Duration::from_secs(25), stream.next())
+            .await
+            .map_err(|_| "Linux binary download stalled (timed out)".to_owned());
+        let bytes = match next_chunk {
+            Ok(Some(Ok(b))) => b,
+            Ok(Some(Err(e))) => {
+                drop(file);
                 let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(format!("download stream error: {e}"));
+                return Err(format!("download stream error: {}", e.without_url()));
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(err);
             }
         };
         if header.len() < 20 {

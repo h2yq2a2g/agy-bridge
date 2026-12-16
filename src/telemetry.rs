@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::is_disabled_model_id;
 
 const MAX_EVENTS: usize = 200;
+const MAX_NATIVE_MODELS: usize = 512;
 
 /// Observed native Antigravity model discovered from catalog responses or live generation traffic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,12 +95,15 @@ impl TrafficLog {
             return;
         };
         if let Ok(json) = serde_json::to_string_pretty(list) {
-            let tmp = path.with_extension("json.tmp");
+            let nonce: u32 = rand::random();
+            let tmp = path.with_extension(format!("json.{}.{nonce:08x}.tmp", std::process::id()));
             if fs::write(&tmp, format!("{json}\n")).is_ok()
                 && fs::rename(&tmp, path).is_err()
             {
                 let _ = fs::remove_file(path);
-                let _ = fs::rename(&tmp, path);
+                if fs::rename(&tmp, path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -145,7 +149,7 @@ impl TrafficLog {
             id,
             timestamp_ms: now_ms,
             method: method.to_owned(),
-            path: path.to_owned(),
+            path: crate::proxy::redact_path_query(path),
             requested_model: requested_model.to_owned(),
             target_kind: target_kind.to_owned(),
             routed_to: routed_to.to_owned(),
@@ -236,6 +240,16 @@ impl TrafficLog {
                 return;
             };
             let is_new = !guard.native_models.contains_key(clean);
+            if is_new
+                && guard.native_models.len() >= MAX_NATIVE_MODELS
+                && let Some(evict_key) = guard
+                    .native_models
+                    .iter()
+                    .min_by_key(|(_, m)| (m.hits, m.last_seen_ms))
+                    .map(|(k, _)| k.clone())
+            {
+                guard.native_models.remove(&evict_key);
+            }
             guard
                 .native_models
                 .entry(clean.to_owned())

@@ -599,12 +599,10 @@ fn stop_existing_desktop_instances(install_dir: &Path) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let dir_str = install_dir.display().to_string().replace('\'', "''");
-        let ps_script = format!(
-            "$p = '{dir_str}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-        );
+        const PS_SCRIPT: &str = "$p = $env:AGY_TARGET_DIR; if ($p) { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }";
         let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .env("AGY_TARGET_DIR", install_dir)
+            .args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         std::thread::sleep(std::time::Duration::from_millis(600));
@@ -701,25 +699,41 @@ fn inspect_ls_log(proxy_url: &str) -> (Option<String>, Option<bool>) {
     inspect_ls_log_since(proxy_url, None)
 }
 
-/// Inspect Antigravity's `language_server.log`, returning `(None, None)` if the file predates `min_mtime`.
+/// Inspect the tail (up to 256 KiB) of Antigravity's `language_server.log`,
+/// returning `(None, None)` if the file predates `min_mtime`.
 #[must_use]
 pub fn inspect_ls_log_since(
     proxy_url: &str,
     min_mtime: Option<SystemTime>,
 ) -> (Option<String>, Option<bool>) {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 256 * 1024;
+
     let Some(log_path) = default_ls_log_path() else {
         return (None, None);
     };
+    let Ok(meta) = fs::metadata(&log_path) else {
+        return (None, None);
+    };
     if let Some(since) = min_mtime
-        && let Ok(meta) = fs::metadata(&log_path)
         && let Ok(modified) = meta.modified()
         && modified < since
     {
         return (None, None);
     }
-    let Ok(raw) = fs::read_to_string(log_path) else {
+    let Ok(mut file) = File::open(&log_path) else {
         return (None, None);
     };
+    let len = meta.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return (None, None);
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(len.min(TAIL_BYTES)).unwrap_or(64 * 1024));
+    if file.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
+        return (None, None);
+    }
+    let raw = String::from_utf8_lossy(&buf);
     inspect_ls_log_str(&raw, proxy_url)
 }
 

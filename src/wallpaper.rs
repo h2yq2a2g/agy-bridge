@@ -24,7 +24,7 @@ const INLINE_DATA_URI_MAX: usize = 8 * 1024 * 1024;
 /// Maximum accepted pre-rendered blurred wallpaper size (`8 MiB`).
 pub const MAX_BLURRED_WALLPAPER_BYTES: usize = INLINE_DATA_URI_MAX;
 
-const WALLPAPER_EXTENSIONS: &[&str] = &["png", "apng", "jpg", "webp", "gif", "mp4", "webm"];
+pub const WALLPAPER_EXTENSIONS: &[&str] = &["png", "apng", "jpg", "webp", "gif", "mp4", "webm"];
 const BLUR_EXTENSIONS: &[&str] = &["webp", "png", "jpg"];
 const WALLPAPER_STYLE_ID: &str = "agy-bridge-wallpaper";
 const WALLPAPER_VIDEO_ID: &str = "agy-bridge-wallpaper-video";
@@ -110,18 +110,43 @@ pub fn is_static_image_filename(name: &str) -> bool {
         || lower.ends_with(".webp")
 }
 
-/// Resolve a safe path inside `data_dir` for `filename`, rejecting path traversal.
+/// Return `true` when `filename` strictly matches `<stem>.<ext>` with an allowed media extension.
 #[must_use]
-pub fn wallpaper_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
+pub fn is_valid_prefixed_asset_filename(stem: &str, filename: &str) -> bool {
     let trimmed = filename.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
+    let Some(ext) = trimmed
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    WALLPAPER_EXTENSIONS.contains(&ext)
+}
+
+/// Resolve a strictly validated `wallpaper.<ext>` path inside `data_dir`.
+#[must_use]
+pub fn wallpaper_asset_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
+    let trimmed = filename.trim();
+    if !is_valid_prefixed_asset_filename("wallpaper", trimmed) {
         return None;
     }
     Some(data_dir.join(trimmed))
+}
+
+/// Resolve a strictly validated `mascot.<ext>` path inside `data_dir`.
+#[must_use]
+pub fn mascot_asset_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
+    let trimmed = filename.trim();
+    if !is_valid_prefixed_asset_filename("mascot", trimmed) {
+        return None;
+    }
+    Some(data_dir.join(trimmed))
+}
+
+/// Resolve a safe path inside `data_dir` for a strict `wallpaper.<ext>` or `mascot.<ext>` asset.
+#[must_use]
+pub fn wallpaper_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
+    wallpaper_asset_path(data_dir, filename).or_else(|| mascot_asset_path(data_dir, filename))
 }
 
 fn matches_media_magic(ext: &str, bytes: &[u8]) -> bool {
@@ -192,11 +217,15 @@ fn validate_media_payload(
 
 fn write_atomic_bytes(data_dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
     let target = data_dir.join(filename);
-    let tmp = data_dir.join(format!("{filename}.tmp"));
+    let nonce: u32 = rand::random();
+    let tmp = data_dir.join(format!(".{filename}.{}.{nonce:08x}.tmp", std::process::id()));
     fs::write(&tmp, bytes)?;
     if fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target)?;
+        if let Err(err) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
     }
     Ok(())
 }
@@ -294,7 +323,7 @@ pub fn find_blurred_wallpaper(data_dir: &Path, blur_px: u8) -> Option<(PathBuf, 
 /// Remove stored wallpaper file(s) from `data_dir`.
 pub fn delete_wallpaper_file(data_dir: &Path, filename: Option<&str>) {
     if let Some(name) = filename
-        && let Some(path) = wallpaper_path(data_dir, name)
+        && let Some(path) = wallpaper_asset_path(data_dir, name)
     {
         let _ = fs::remove_file(path);
     }
@@ -304,7 +333,7 @@ pub fn delete_wallpaper_file(data_dir: &Path, filename: Option<&str>) {
 /// Remove stored mascot file(s) from `data_dir`.
 pub fn delete_mascot_file(data_dir: &Path, filename: Option<&str>) {
     if let Some(name) = filename
-        && let Some(path) = wallpaper_path(data_dir, name)
+        && let Some(path) = mascot_asset_path(data_dir, name)
     {
         let _ = fs::remove_file(path);
     }
@@ -346,7 +375,7 @@ fn build_wallpaper_js(cfg: &WallpaperConfig, data_dir: &Path, media_url: Option<
     let Some(filename) = cfg.filename.as_deref() else {
         return remove_js;
     };
-    let Some(path) = wallpaper_path(data_dir, filename) else {
+    let Some(path) = wallpaper_asset_path(data_dir, filename) else {
         return remove_js;
     };
     let Ok(meta) = fs::metadata(&path) else {
@@ -566,7 +595,7 @@ fn build_chat_effects_js(
 
     let mascot_info = if chat.mascot_enabled
         && let Some(name) = chat.mascot_filename.as_deref()
-        && let Some(path) = wallpaper_path(data_dir, name)
+        && let Some(path) = mascot_asset_path(data_dir, name)
         && fs::metadata(&path).ok().is_some_and(|m| m.len() > 0)
         && let Some(url) = mascot_media_url
     {
