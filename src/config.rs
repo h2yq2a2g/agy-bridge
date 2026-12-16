@@ -380,6 +380,10 @@ impl BridgeConfig {
                 let v = hdr_val.trim();
                 if k.is_empty()
                     || axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err()
+                    || matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "host" | "content-length" | "transfer-encoding" | "connection"
+                    )
                 {
                     return Err(BridgeError::InvalidConfig(format!(
                         "remote '{}' has invalid custom header name '{k}'",
@@ -580,8 +584,10 @@ impl ConfigStore {
         let mut cfg: BridgeConfig = serde_json::from_str(&raw)?;
         for remote in &mut cfg.remotes {
             remote.api_key = self.vault.decrypt(&remote.api_key)?;
-            for v in remote.custom_headers.values_mut() {
-                *v = self.vault.decrypt(v)?;
+            for (k, v) in &mut remote.custom_headers {
+                if is_sensitive_header_name(k) {
+                    *v = self.vault.decrypt(v)?;
+                }
             }
         }
         Ok(cfg)

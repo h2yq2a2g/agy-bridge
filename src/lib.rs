@@ -202,10 +202,17 @@ impl AppState {
         self.bound_port.load(Ordering::Relaxed)
     }
 
-    /// Local proxy base URL (`http://127.0.0.1:<port>`).
+    /// Local proxy base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
     #[must_use]
     pub fn proxy_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.bound_port())
+        let host = self.config_snapshot().server.host;
+        let display_host = match host.trim() {
+            "::1" | "[::1]" => "[::1]",
+            "localhost" => "127.0.0.1",
+            other if !other.is_empty() => other,
+            _ => "127.0.0.1",
+        };
+        format!("http://{display_host}:{}", self.bound_port())
     }
 
     /// Directory where `config.json` and local assets (like uploaded wallpaper) live.

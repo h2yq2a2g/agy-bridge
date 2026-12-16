@@ -1092,6 +1092,7 @@ fn stream_gemini_sse(
         }
 
         let mut byte_buf: Vec<u8> = Vec::new();
+        let mut pending_data: Vec<String> = Vec::new();
         loop {
             let next_item = tokio::select! {
                 biased;
@@ -1109,8 +1110,30 @@ fn stream_gemini_sse(
                     }
                     byte_buf.extend_from_slice(&bytes);
                     for raw_line in drain_sse_lines(&mut byte_buf) {
-                        let out = transform_sse_line(&raw_line);
-                        if tx.send(Ok(Bytes::from(out))).await.is_err() {
+                        if let Some(rest) = raw_line.strip_prefix("data:") {
+                            let part = rest.strip_prefix(' ').unwrap_or(rest);
+                            let pending_bytes: usize = pending_data.iter().map(String::len).sum();
+                            if pending_bytes.saturating_add(part.len()) > MAX_JSON_BODY {
+                                warn!("SSE event data buffer exceeded 32 MiB limit");
+                                let _ = tx
+                                    .send(Err(std::io::Error::other(
+                                        "SSE event data buffer exceeded 32 MiB limit",
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            pending_data.push(part.to_owned());
+                            continue;
+                        }
+                        if !pending_data.is_empty() {
+                            let joined = pending_data.join("\n");
+                            pending_data.clear();
+                            let out = transform_sse_data_payload(&joined);
+                            if tx.send(Ok(Bytes::from(out))).await.is_err() {
+                                return;
+                            }
+                        }
+                        if tx.send(Ok(Bytes::from(format!("{raw_line}\n")))).await.is_err() {
                             return;
                         }
                     }
@@ -1137,10 +1160,23 @@ fn stream_gemini_sse(
         if !byte_buf.is_empty() {
             let decoded = String::from_utf8_lossy(&byte_buf);
             let line = decoded.trim_end_matches('\r');
-            if !line.trim().is_empty() {
-                let out = transform_sse_line(line);
-                let _ = tx.send(Ok(Bytes::from(out))).await;
+            if let Some(rest) = line.strip_prefix("data:") {
+                let part = rest.strip_prefix(' ').unwrap_or(rest);
+                pending_data.push(part.to_owned());
+            } else {
+                if !pending_data.is_empty() {
+                    let joined = pending_data.join("\n");
+                    pending_data.clear();
+                    let _ = tx.send(Ok(Bytes::from(transform_sse_data_payload(&joined)))).await;
+                }
+                if !line.trim().is_empty() {
+                    let _ = tx.send(Ok(Bytes::from(format!("{line}\n")))).await;
+                }
             }
+        }
+        if !pending_data.is_empty() {
+            let joined = pending_data.join("\n");
+            let _ = tx.send(Ok(Bytes::from(transform_sse_data_payload(&joined)))).await;
         }
     });
 
@@ -1156,25 +1192,39 @@ fn stream_gemini_sse(
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"))
 }
 
-fn transform_sse_line(line: &str) -> String {
-    let Some(data) = line.strip_prefix("data:") else {
-        return format!("{line}\n");
-    };
+fn transform_sse_data_payload(data: &str) -> String {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return format!("{line}\n");
+        return format!("data: {trimmed}\n");
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return format!("{line}\n");
+        let mut out = String::new();
+        for seg in data.split('\n') {
+            out.push_str("data: ");
+            out.push_str(seg);
+            out.push('\n');
+        }
+        return out;
     };
     if val.get("response").is_some() {
-        return format!("data: {trimmed}\n");
+        return match serde_json::to_string(&val) {
+            Ok(s) => format!("data: {s}\n"),
+            Err(_) => format!("data: {trimmed}\n"),
+        };
     }
     let wrapped = json!({ "response": val });
     match serde_json::to_string(&wrapped) {
         Ok(s) => format!("data: {s}\n"),
-        Err(_) => format!("{line}\n"),
+        Err(_) => format!("data: {trimmed}\n"),
     }
+}
+
+#[cfg(test)]
+fn transform_sse_line(line: &str) -> String {
+    let Some(data) = line.strip_prefix("data:") else {
+        return format!("{line}\n");
+    };
+    transform_sse_data_payload(data)
 }
 
 fn wrap_non_stream_cloud_code(raw: &[u8]) -> Vec<u8> {
@@ -1322,23 +1372,29 @@ fn idle_timeout_stream<S>(
 where
     S: futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
 {
-    futures_util::stream::unfold((inner, idle_timeout), |(mut s, timeout)| async move {
-        match tokio::time::timeout(timeout, s.next()).await {
-            Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, timeout))),
-            Ok(Some(Err(err))) => Some((
-                Err(std::io::Error::other(err.without_url().to_string())),
-                (s, timeout),
-            )),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "upstream response stream idle timeout",
+    futures_util::stream::unfold(
+        (inner, idle_timeout, false),
+        |(mut s, timeout, done)| async move {
+            if done {
+                return None;
+            }
+            match tokio::time::timeout(timeout, s.next()).await {
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, timeout, false))),
+                Ok(Some(Err(err))) => Some((
+                    Err(std::io::Error::other(err.without_url().to_string())),
+                    (s, timeout, true),
                 )),
-                (s, timeout),
-            )),
-        }
-    })
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response stream idle timeout",
+                    )),
+                    (s, timeout, true),
+                )),
+            }
+        },
+    )
 }
 
 fn collect_connection_hop_headers(headers: &HeaderMap) -> Vec<String> {
@@ -1371,6 +1427,9 @@ fn should_strip_upstream_header(lower: &str, connection_hops: &[String], preserv
             | "origin"
             | "referer"
             | "forwarded"
+            | "x-session-id"
+            | "x-parent-session-id"
+            | "x-conversation-id"
     ) {
         return true;
     }
@@ -1486,7 +1545,12 @@ async fn read_decompressed(resp: reqwest::Response) -> std::result::Result<Vec<u
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    let bytes = read_bounded_bytes(resp, MAX_JSON_BODY).await?;
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_bounded_bytes(resp, MAX_JSON_BODY),
+    )
+    .await
+    .map_err(|_| "upstream response body read timed out".to_owned())??;
     if !is_gzip {
         return Ok(bytes);
     }
@@ -1694,7 +1758,7 @@ pub fn is_google_api_url(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     lower == "googleapis.com" || lower.ends_with(".googleapis.com")
 }
 
