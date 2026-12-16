@@ -27,6 +27,7 @@ const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AICODE_ORIGIN: &str = "https://aicode.googleapis.com";
 const GEMINI_PUBLIC_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
+const BRIDGE_CLIENT_HEADER: &str = concat!("agy-bridge/", env!("CARGO_PKG_VERSION"));
 
 /// Top-level fallback handler that routes Cloud Code, AICode, and Gemini wire requests.
 pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
@@ -1263,7 +1264,11 @@ pub fn build_gemini_url(remote: &RemoteConfig, upstream_model: &str, is_stream: 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SessionMeta {
     session_id: Option<String>,
+    parent_session_id: Option<String>,
     conversation_id: Option<String>,
+    request_type: Option<String>,
+    goog_request_reason: Option<String>,
+    vertex_shared_request_type: Option<String>,
 }
 
 fn sanitize_header_id(raw: &str) -> Option<String> {
@@ -1272,6 +1277,18 @@ fn sanitize_header_id(raw: &str) -> Option<String> {
         return None;
     }
     if trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_header_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         Some(trimmed.to_owned())
     } else {
         None
@@ -1291,26 +1308,65 @@ fn extract_session_meta(parsed: &Value, headers: &HeaderMap) -> SessionMeta {
             })
             .and_then(sanitize_header_id)
     };
-    let header_str = |name: &str| -> Option<String> {
+    let lookup_label = |key: &str| -> Option<String> {
+        parsed
+            .get("request")
+            .and_then(|r| r.get("labels"))
+            .and_then(|l| l.get(key))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                parsed
+                    .get("labels")
+                    .and_then(|l| l.get(key))
+                    .and_then(Value::as_str)
+            })
+            .and_then(sanitize_header_id)
+    };
+    let header_id = |name: &str| -> Option<String> {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .and_then(sanitize_header_id)
     };
+    let header_val = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_header_value)
+    };
 
     let conversation_id = lookup_str("conversationId")
         .or_else(|| lookup_str("conversation_id"))
         .or_else(|| lookup_str("userPromptId"))
-        .or_else(|| header_str("x-conversation-id"));
+        .or_else(|| lookup_label("root_cascade_id"))
+        .or_else(|| header_id("x-conversation-id"));
     let session_id = lookup_str("sessionId")
         .or_else(|| lookup_str("session_id"))
-        .or_else(|| header_str("x-session-id"))
-        .or_else(|| header_str("x-antigravity-session-id"))
+        .or_else(|| lookup_label("cascade_id"))
+        .or_else(|| header_id("x-session-id"))
+        .or_else(|| header_id("x-antigravity-session-id"))
         .or_else(|| conversation_id.clone());
+    let parent_session_id = lookup_str("parentSessionId")
+        .or_else(|| lookup_str("parent_session_id"))
+        .or_else(|| lookup_label("parent_cascade_id"))
+        .or_else(|| lookup_label("root_cascade_id"))
+        .or_else(|| header_id("x-parent-session-id"))
+        .filter(|parent| session_id.as_deref() != Some(parent.as_str()));
+    let request_type = parsed
+        .get("requestType")
+        .or_else(|| parsed.get("request_type"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_header_id);
+    let goog_request_reason = header_val("x-goog-request-reason");
+    let vertex_shared_request_type = header_val("x-vertex-ai-llm-shared-request-type");
 
     SessionMeta {
         session_id,
+        parent_session_id,
         conversation_id,
+        request_type,
+        goog_request_reason,
+        vertex_shared_request_type,
     }
 }
 
@@ -1333,18 +1389,35 @@ fn apply_remote_headers(
         }
     }
     let mut has_session_hdr = false;
+    let mut has_parent_session_hdr = false;
     let mut has_conv_hdr = false;
+    let mut has_bridge_client_hdr = false;
+    let mut has_bridge_req_type_hdr = false;
+    let mut has_goog_reason_hdr = false;
+    let mut has_vertex_shared_hdr = false;
     for (k, v) in &remote.custom_headers {
         let key = k.trim();
         if !key.is_empty() {
             if key.eq_ignore_ascii_case("x-session-id") {
                 has_session_hdr = true;
-            }
-            if key.eq_ignore_ascii_case("x-conversation-id") {
+            } else if key.eq_ignore_ascii_case("x-parent-session-id") {
+                has_parent_session_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-conversation-id") {
                 has_conv_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-agy-bridge-client") {
+                has_bridge_client_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-agy-bridge-request-type") {
+                has_bridge_req_type_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-goog-request-reason") {
+                has_goog_reason_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-vertex-ai-llm-shared-request-type") {
+                has_vertex_shared_hdr = true;
             }
             req_builder = req_builder.header(key, v.trim());
         }
+    }
+    if !has_bridge_client_hdr {
+        req_builder = req_builder.header("x-agy-bridge-client", BRIDGE_CLIENT_HEADER);
     }
     if let Some(meta) = session {
         if !has_session_hdr
@@ -1352,10 +1425,30 @@ fn apply_remote_headers(
         {
             req_builder = req_builder.header("x-session-id", sid);
         }
+        if !has_parent_session_hdr
+            && let Some(ref psid) = meta.parent_session_id
+        {
+            req_builder = req_builder.header("x-parent-session-id", psid);
+        }
         if !has_conv_hdr
             && let Some(ref cid) = meta.conversation_id
         {
             req_builder = req_builder.header("x-conversation-id", cid);
+        }
+        if !has_bridge_req_type_hdr
+            && let Some(ref rtype) = meta.request_type
+        {
+            req_builder = req_builder.header("x-agy-bridge-request-type", rtype);
+        }
+        if !has_goog_reason_hdr
+            && let Some(ref reason) = meta.goog_request_reason
+        {
+            req_builder = req_builder.header("x-goog-request-reason", reason);
+        }
+        if !has_vertex_shared_hdr
+            && let Some(ref shared_type) = meta.vertex_shared_request_type
+        {
+            req_builder = req_builder.header("x-vertex-ai-llm-shared-request-type", shared_type);
         }
     }
     req_builder
@@ -1432,7 +1525,16 @@ fn unwrap_cloud_code_request(parsed: &Value) -> Value {
 fn sanitize_gemini_body(val: &Value) -> Value {
     let mut out = val.clone();
     if let Some(obj) = out.as_object_mut() {
-        for key in ["model", "modelId", "model_id", "stream", "sessionId", "conversationId"] {
+        for key in [
+            "model",
+            "modelId",
+            "model_id",
+            "stream",
+            "sessionId",
+            "conversationId",
+            "parentSessionId",
+            "parent_session_id",
+        ] {
             obj.remove(key);
         }
     }
@@ -1573,6 +1675,85 @@ mod tests {
         );
         assert_eq!(injected.conversation_id, None);
         assert_eq!(injected.session_id.as_deref(), Some("hdr-sess"));
+    }
+
+    #[test]
+    fn extracts_cascade_subagent_hierarchy_and_native_antigravity_headers() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-goog-request-reason", HeaderValue::from_static("agent_turn"));
+        hdrs.insert(
+            "x-vertex-ai-llm-shared-request-type",
+            HeaderValue::from_static("interactive"),
+        );
+
+        let child = extract_session_meta(
+            &json!({
+                "requestType": "agent",
+                "request": {
+                    "labels": {
+                        "cascade_id": "cascade-child-42",
+                        "parent_cascade_id": "cascade-parent-1",
+                        "root_cascade_id": "cascade-root-0"
+                    }
+                }
+            }),
+            &hdrs,
+        );
+        assert_eq!(child.session_id.as_deref(), Some("cascade-child-42"));
+        assert_eq!(child.parent_session_id.as_deref(), Some("cascade-parent-1"));
+        assert_eq!(child.conversation_id.as_deref(), Some("cascade-root-0"));
+        assert_eq!(child.request_type.as_deref(), Some("agent"));
+        assert_eq!(child.goog_request_reason.as_deref(), Some("agent_turn"));
+        assert_eq!(child.vertex_shared_request_type.as_deref(), Some("interactive"));
+
+        // Self-loop guard: root turn where cascade_id == root_cascade_id must not set parent_session_id.
+        let root = extract_session_meta(
+            &json!({
+                "request": {
+                    "labels": {
+                        "cascade_id": "cascade-root-0",
+                        "root_cascade_id": "cascade-root-0"
+                    }
+                }
+            }),
+            &HeaderMap::new(),
+        );
+        assert_eq!(root.session_id.as_deref(), Some("cascade-root-0"));
+        assert_eq!(root.parent_session_id, None);
+    }
+
+    #[test]
+    fn apply_remote_headers_forwards_cpa_affinity_and_native_headers() {
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("X-Goog-Request-Reason".to_owned(), "custom-reason".to_owned());
+        let remote = RemoteConfig {
+            id: "cpa".to_owned(),
+            name: "CPA".to_owned(),
+            enabled: true,
+            base_url: "http://127.0.0.1:8317".to_owned(),
+            auth_style: AuthStyle::GoogApiKey,
+            api_key: "sk-test".to_owned(),
+            custom_headers: custom,
+        };
+        let meta = SessionMeta {
+            session_id: Some("sess-child".to_owned()),
+            parent_session_id: Some("sess-parent".to_owned()),
+            conversation_id: Some("conv-root".to_owned()),
+            request_type: Some("agent".to_owned()),
+            goog_request_reason: Some("ignored-because-custom".to_owned()),
+            vertex_shared_request_type: Some("shared-default".to_owned()),
+        };
+        let client = reqwest::Client::new();
+        let req = apply_remote_headers(client.post("http://127.0.0.1:8317/v1beta/models/m:streamGenerateContent?alt=sse"), &remote, Some(&meta))
+            .build()
+            .expect("build request");
+        assert_eq!(req.headers().get("x-session-id").and_then(|v| v.to_str().ok()), Some("sess-child"));
+        assert_eq!(req.headers().get("x-parent-session-id").and_then(|v| v.to_str().ok()), Some("sess-parent"));
+        assert_eq!(req.headers().get("x-conversation-id").and_then(|v| v.to_str().ok()), Some("conv-root"));
+        assert_eq!(req.headers().get("x-agy-bridge-request-type").and_then(|v| v.to_str().ok()), Some("agent"));
+        assert_eq!(req.headers().get("x-agy-bridge-client").and_then(|v| v.to_str().ok()), Some(BRIDGE_CLIENT_HEADER));
+        assert_eq!(req.headers().get("x-goog-request-reason").and_then(|v| v.to_str().ok()), Some("custom-reason"));
+        assert_eq!(req.headers().get("x-vertex-ai-llm-shared-request-type").and_then(|v| v.to_str().ok()), Some("shared-default"));
     }
 
     #[test]

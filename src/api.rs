@@ -1252,10 +1252,21 @@ async fn query_remote_models_with_timeout(
             }
         }
     }
+    let mut has_bridge_client_hdr = false;
     for (k, v) in &remote.custom_headers {
-        if !k.trim().is_empty() {
-            req = req.header(k.trim(), v.trim());
+        let key = k.trim();
+        if !key.is_empty() {
+            if key.eq_ignore_ascii_case("x-agy-bridge-client") {
+                has_bridge_client_hdr = true;
+            }
+            req = req.header(key, v.trim());
         }
+    }
+    if !has_bridge_client_hdr {
+        req = req.header(
+            "x-agy-bridge-client",
+            concat!("agy-bridge/", env!("CARGO_PKG_VERSION")),
+        );
     }
 
     let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
@@ -1272,6 +1283,18 @@ async fn query_remote_models_with_timeout(
         return Err(format!("HTTP {}: {msg}", status.as_u16()));
     }
 
+    Ok(parse_discovered_models(&body))
+}
+
+fn parse_discovered_thinking(item: &Value) -> Option<bool> {
+    match item.get("thinking") {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::Object(map)) => Some(!map.is_empty()),
+        _ => item.get("supportsThinking").and_then(Value::as_bool),
+    }
+}
+
+fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     if let Some(arr) = body.get("models").and_then(Value::as_array) {
         for item in arr {
@@ -1302,7 +1325,7 @@ async fn query_remote_models_with_timeout(
                             .filter_map(Value::as_str)
                             .any(|s| s.eq_ignore_ascii_case("image"))
                     });
-                let supports_thinking = item.get("thinking").and_then(Value::as_bool);
+                let supports_thinking = parse_discovered_thinking(item);
                 out.push(DiscoveredModel {
                     id,
                     display_name,
@@ -1328,7 +1351,7 @@ async fn query_remote_models_with_timeout(
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    out
 }
 
 fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Response<Body>> {
@@ -1684,5 +1707,54 @@ mod tests {
         assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(oob.headers()[header::CONTENT_RANGE], "bytes */16");
         assert_eq!(oob.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    }
+
+    #[test]
+    fn parse_discovered_models_reads_boolean_and_object_thinking_metadata() {
+        let body = json!({
+            "models": [
+                {
+                    "name": "models/gemini-4-argon-high",
+                    "displayName": "Gemini 4 Argon (High)",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536,
+                    "supportedInputModalities": ["text", "image", "audio"],
+                    "thinking": true
+                },
+                {
+                    "name": "models/claude-sonnet-5-5-high",
+                    "displayName": "Claude Sonnet 5.5 (High)",
+                    "inputTokenLimit": 1000000,
+                    "outputTokenLimit": 128000,
+                    "supportedInputModalities": ["text", "image"],
+                    "thinking": { "min": 1024, "max": 64000, "levels": ["low", "medium", "high"] }
+                },
+                {
+                    "name": "models/gemini-2.5-flash-lite",
+                    "displayName": "Gemini 2.5 Flash Lite",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 8192,
+                    "supportedInputModalities": ["text"],
+                    "thinking": false
+                }
+            ]
+        });
+
+        let parsed = parse_discovered_models(&body);
+        assert_eq!(parsed.len(), 3);
+
+        let claude = parsed.iter().find(|m| m.id == "claude-sonnet-5-5-high").expect("claude");
+        assert_eq!(claude.context_window, Some(1_000_000));
+        assert_eq!(claude.max_output_tokens, Some(128_000));
+        assert_eq!(claude.supports_images, Some(true));
+        assert_eq!(claude.supports_thinking, Some(true));
+
+        let lite = parsed.iter().find(|m| m.id == "gemini-2.5-flash-lite").expect("lite");
+        assert_eq!(lite.supports_images, Some(false));
+        assert_eq!(lite.supports_thinking, Some(false));
+
+        let argon = parsed.iter().find(|m| m.id == "gemini-4-argon-high").expect("argon");
+        assert_eq!(argon.supports_images, Some(true));
+        assert_eq!(argon.supports_thinking, Some(true));
     }
 }
