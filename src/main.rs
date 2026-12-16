@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
     }) {
         Commands::Status => {
             let cfg = store.load()?;
-            let proxy_url = format!("http://{}:{}", cfg.server.host, cfg.server.port);
+            let proxy_url = agy_bridge::format_proxy_url(&cfg.server.host, cfg.server.port);
             let status = detect_status(cfg.antigravity_resources.as_deref(), &proxy_url);
             println!("{}", serde_json::to_string_pretty(&status)?);
             println!("Config: {}", store.config_path().display());
@@ -108,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Launch => {
             let cfg = store.load()?;
-            let proxy_url = format!("http://{}:{}", cfg.server.host, cfg.server.port);
+            let proxy_url = agy_bridge::format_proxy_url(&cfg.server.host, cfg.server.port);
             let exe = launch_with_proxy(cfg.antigravity_resources.as_deref(), &proxy_url)?;
             println!("Launched {exe} -> {proxy_url}");
             Ok(())
@@ -147,8 +147,12 @@ async fn main() -> anyhow::Result<()> {
                 let launch_state = Arc::clone(&state);
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    if let Err(err) = launch_state.launch_antigravity_app() {
-                        tracing::error!(error = %err, "auto-launch failed");
+                    match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app())
+                        .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => tracing::error!(error = %err, "auto-launch failed"),
+                        Err(err) => tracing::error!(error = %err, "auto-launch task failed"),
                     }
                 });
             }

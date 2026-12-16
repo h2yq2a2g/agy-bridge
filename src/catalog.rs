@@ -215,6 +215,28 @@ fn preferred_native_slot(norm_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Extract the lowercase placeholder slot identifiers (`models[k].model`) present in a raw
+/// upstream Google Cloud Code catalog before bridge injection.
+#[must_use]
+pub fn extract_native_upstream_slots(doc: &Value) -> HashSet<String> {
+    let mut slots = HashSet::new();
+    let Some(models) = doc.get("models").and_then(Value::as_object) else {
+        return slots;
+    };
+    for (key, entry) in models {
+        if key.trim().to_ascii_lowercase().starts_with("custom-") {
+            continue;
+        }
+        if let Some(slot) = entry.get("model").and_then(Value::as_str) {
+            let clean = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
+            if !clean.is_empty() {
+                slots.insert(clean);
+            }
+        }
+    }
+    slots
+}
+
 fn is_entry_disabled(entry: &Value) -> bool {
     entry
         .get("disabled")
@@ -858,6 +880,10 @@ pub fn merge_catalog_with_icons(
                 .as_ref(),
         );
         models_obj.insert("gemini-pro-orchestrator".to_owned(), entry);
+        assigned_slots.insert(
+            slot.to_ascii_lowercase(),
+            "gemini-pro-orchestrator".to_owned(),
+        );
         added_slugs.insert(0, "gemini-pro-orchestrator".to_owned());
     }
 
@@ -891,6 +917,10 @@ pub fn merge_catalog_with_icons(
                 .as_ref(),
         );
         models_obj.insert("gemini-flash-worker-agy".to_owned(), entry);
+        assigned_slots.insert(
+            slot.to_ascii_lowercase(),
+            "gemini-flash-worker-agy".to_owned(),
+        );
     }
 
     normalize_remote_routed_quota(models_obj, cfg);

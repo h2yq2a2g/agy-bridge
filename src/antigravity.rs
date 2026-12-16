@@ -737,10 +737,22 @@ pub fn inspect_ls_log_since(
     inspect_ls_log_str(&raw, proxy_url)
 }
 
+fn matches_proxy_url_prefix(candidate: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    let Some(rest) = candidate.strip_prefix(base) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+}
+
 fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<bool>) {
     let proxy_base = proxy_url.trim().trim_end_matches('/');
     let alt_proxy_base = if proxy_base.contains("127.0.0.1") {
         Some(proxy_base.replace("127.0.0.1", "localhost"))
+    } else if proxy_base.contains("[::1]") {
+        Some(proxy_base.replace("[::1]", "localhost"))
     } else if proxy_base.contains("localhost") {
         Some(proxy_base.replace("localhost", "127.0.0.1"))
     } else {
@@ -770,11 +782,10 @@ fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<boo
                 });
             if let Some(token) = candidate {
                 let clean = token.trim_matches(['"', '\'']);
-                if !proxy_base.is_empty()
-                    && (clean.starts_with(proxy_base)
-                        || alt_proxy_base
-                            .as_deref()
-                            .is_some_and(|alt| clean.starts_with(alt)))
+                if matches_proxy_url_prefix(clean, proxy_base)
+                    || alt_proxy_base
+                        .as_deref()
+                        .is_some_and(|alt| matches_proxy_url_prefix(clean, alt))
                 {
                     proxy_connected = Some(true);
                 } else if clean.contains("cloudcode-pa.googleapis.com")

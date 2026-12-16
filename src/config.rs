@@ -375,6 +375,19 @@ impl BridgeConfig {
                     remote.base_url
                 )));
             }
+            let trimmed_key = remote.api_key.trim();
+            if !trimmed_key.is_empty() {
+                let auth_header_val = match remote.auth_style {
+                    AuthStyle::GoogApiKey => trimmed_key.to_owned(),
+                    AuthStyle::Bearer => format!("Bearer {trimmed_key}"),
+                };
+                if axum::http::header::HeaderValue::from_str(&auth_header_val).is_err() {
+                    return Err(BridgeError::InvalidConfig(format!(
+                        "remote '{}' has invalid characters in apiKey",
+                        remote.id
+                    )));
+                }
+            }
             for (hdr_name, hdr_val) in &remote.custom_headers {
                 let k = hdr_name.trim();
                 let v = hdr_val.trim();
@@ -727,9 +740,21 @@ const fn default_mascot_offset_y() -> i16 {
 #[must_use]
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    ["auth", "key", "token", "secret", "cookie", "pass", "credential"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "auth",
+        "key",
+        "token",
+        "secret",
+        "cookie",
+        "pass",
+        "credential",
+        "bearer",
+        "jwt",
+        "session",
+        "signature",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn same_remote_origin(a: &str, b: &str) -> bool {

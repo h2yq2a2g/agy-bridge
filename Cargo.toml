@@ -1,6 +1,6 @@
 [package]
 name = "agy-bridge"
-version = "1.0.18"
+version = "1.0.19"
 edition = "2024"
 rust-version = "1.88"
 description = "Local Gemini-wire proxy bridge and embedded web control plane for Google Antigravity Desktop"
@@ -33,7 +33,7 @@ hex = "0.4"
 mime_guess = "2"
 open = "5"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "gzip", "json"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -166,20 +166,25 @@ pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 pub async fn put_config(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(mut incoming): Json<BridgeConfig>,
+    Json(incoming): Json<BridgeConfig>,
 ) -> Response<Body> {
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let existing = state.config_snapshot();
-    let visual_changed =
-        incoming.wallpaper != existing.wallpaper || incoming.chat_effects != existing.chat_effects;
-    let auto_hook_changed = incoming.auto_hook_antigravity != existing.auto_hook_antigravity;
-    ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
-    reconcile_model_disable_reasons(&mut incoming, &existing);
-    if let Err(err) = state.update_config(incoming) {
-        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
-    }
+    let res = state.mutate_config(move |current| {
+        let mut next = incoming;
+        let visual_changed =
+            next.wallpaper != current.wallpaper || next.chat_effects != current.chat_effects;
+        let auto_hook_changed = next.auto_hook_antigravity != current.auto_hook_antigravity;
+        ConfigStore::merge_preserved_secrets(&mut next, current);
+        reconcile_model_disable_reasons(&mut next, current);
+        *current = next;
+        Ok((true, (visual_changed, auto_hook_changed)))
+    });
+    let (visual_changed, auto_hook_changed) = match res {
+        Ok(flags) => flags,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
     if visual_changed {
         state.bump_wallpaper_rev();
     } else if auto_hook_changed {
@@ -198,9 +203,10 @@ pub async fn set_mode(
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let mut cfg = state.config_snapshot();
-    cfg.master_mode = payload.master_mode;
-    if let Err(err) = state.update_config(cfg) {
+    if let Err(err) = state.mutate_config(|cfg| {
+        cfg.master_mode = payload.master_mode;
+        Ok((true, ()))
+    }) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     Json(json!({ "masterMode": payload.master_mode })).into_response()
@@ -216,25 +222,28 @@ pub async fn set_rule_target(
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let mut cfg = state.config_snapshot();
-    let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == rule_id) else {
-        return api_error(StatusCode::NOT_FOUND, "rule not found");
-    };
-    rule.target = payload.target;
-    if let Some(target_model_id) = payload.target_model_id {
-        rule.target_model_id = if target_model_id.trim().is_empty() {
-            None
-        } else {
-            Some(target_model_id)
+    let res = state.mutate_config(|cfg| {
+        let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == rule_id) else {
+            return Ok((false, false));
         };
+        rule.target = payload.target;
+        if let Some(ref target_model_id) = payload.target_model_id {
+            rule.target_model_id = if target_model_id.trim().is_empty() {
+                None
+            } else {
+                Some(target_model_id.clone())
+            };
+        }
+        if let Some(enabled) = payload.enabled {
+            rule.enabled = enabled;
+        }
+        Ok((true, true))
+    });
+    match res {
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "rule not found"),
+        Ok(true) => Json(state.config_snapshot().redacted()).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     }
-    if let Some(enabled) = payload.enabled {
-        rule.enabled = enabled;
-    }
-    if let Err(err) = state.update_config(cfg) {
-        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
-    }
-    Json(state.config_snapshot().redacted()).into_response()
 }
 
 /// `POST /api/remotes/{id}/fetch` — discover available Gemini models from a configured remote.
@@ -462,19 +471,25 @@ pub async fn sync_all_enabled_remotes_detailed(
     }
 
     let fetched_any = batches.iter().any(|(_, discovered)| !discovered.is_empty());
-    let mut next = state.config_snapshot();
-    let mut total = SyncMergeStats::default();
-    for (remote_id, discovered) in &batches {
-        let stats = merge_discovered_models(&mut next, remote_id, discovered, false);
-        total.added += stats.added;
-        total.reenabled += stats.reenabled;
-        total.updated += stats.updated;
-        total.disabled += stats.disabled;
-    }
+    let res = state.mutate_config(|next| {
+        let mut total = SyncMergeStats::default();
+        for (remote_id, discovered) in &batches {
+            // Skip remotes that were deleted or disabled while the fetch was in flight.
+            if !next.remotes.iter().any(|r| r.id == *remote_id && r.enabled) {
+                continue;
+            }
+            let stats = merge_discovered_models(next, remote_id, discovered, false);
+            total.added += stats.added;
+            total.reenabled += stats.reenabled;
+            total.updated += stats.updated;
+            total.disabled += stats.disabled;
+        }
+        Ok((total.has_changes(), total))
+    });
 
-    if total.has_changes() {
-        match state.update_config(next) {
-            Ok(()) => {
+    let total = match res {
+        Ok(total) => {
+            if total.has_changes() {
                 tracing::info!(
                     reason,
                     added = total.added,
@@ -492,16 +507,18 @@ pub async fn sync_all_enabled_remotes_detailed(
                     ),
                 );
             }
-            Err(err) => {
-                tracing::warn!(reason, error = %err, "auto-sync failed to persist updated config");
-                state.logs.push(
-                    "bridge",
-                    "WARN",
-                    &format!("auto-sync ({reason}) failed to persist config: {err}"),
-                );
-            }
+            total
         }
-    }
+        Err(err) => {
+            tracing::warn!(reason, error = %err, "auto-sync failed to persist updated config");
+            state.logs.push(
+                "bridge",
+                "WARN",
+                &format!("auto-sync ({reason}) failed to persist config: {err}"),
+            );
+            SyncMergeStats::default()
+        }
+    };
     (total, fetched_any)
 }
 
@@ -544,12 +561,18 @@ pub async fn sync_remote_models(
         Err(err) => return api_error(StatusCode::BAD_GATEWAY, &err),
     };
 
-    let mut next = state.config_snapshot();
-    let stats = merge_discovered_models(&mut next, &remote_id, &discovered, true);
-
-    if let Err(err) = state.update_config(next) {
-        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
-    }
+    let res = state.mutate_config(|next| {
+        if !next.remotes.iter().any(|r| r.id == remote_id) {
+            return Ok((false, None));
+        }
+        let stats = merge_discovered_models(next, &remote_id, &discovered, true);
+        Ok((true, Some(stats)))
+    });
+    let stats = match res {
+        Ok(Some(stats)) => stats,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "remote not found"),
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
     let saved = state.config_snapshot();
     Json(json!({
         "config": saved.redacted(),
@@ -958,10 +981,11 @@ pub async fn upload_wallpaper(
             Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
         };
 
-    let mut cfg = state.config_snapshot();
-    cfg.wallpaper.filename = Some(filename);
-    cfg.wallpaper.enabled = true;
-    if let Err(err) = state.update_config(cfg) {
+    if let Err(err) = state.mutate_config(|cfg| {
+        cfg.wallpaper.filename = Some(filename.clone());
+        cfg.wallpaper.enabled = true;
+        Ok((true, ()))
+    }) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_wallpaper_file_rev();
@@ -983,10 +1007,11 @@ pub async fn upload_mascot(
             Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
         };
 
-    let mut cfg = state.config_snapshot();
-    cfg.chat_effects.mascot_filename = Some(filename);
-    cfg.chat_effects.mascot_enabled = true;
-    if let Err(err) = state.update_config(cfg) {
+    if let Err(err) = state.mutate_config(|cfg| {
+        cfg.chat_effects.mascot_filename = Some(filename.clone());
+        cfg.chat_effects.mascot_enabled = true;
+        Ok((true, ()))
+    }) {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_mascot_file_rev();
@@ -998,13 +1023,15 @@ pub async fn delete_mascot(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let mut cfg = state.config_snapshot();
-    let old_file = cfg.chat_effects.mascot_filename.take();
-    cfg.chat_effects.mascot_enabled = false;
+    let old_file = match state.mutate_config(|cfg| {
+        let old = cfg.chat_effects.mascot_filename.take();
+        cfg.chat_effects.mascot_enabled = false;
+        Ok((true, old))
+    }) {
+        Ok(old) => old,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
     wallpaper::delete_mascot_file(state.data_dir(), old_file.as_deref());
-    if let Err(err) = state.update_config(cfg) {
-        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
-    }
     state.bump_mascot_file_rev();
     Json(state.config_snapshot().redacted()).into_response()
 }
@@ -1056,13 +1083,15 @@ pub async fn delete_wallpaper(State(state): State<Arc<AppState>>, headers: Heade
     if let Some(err) = verify_control_plane(&state, &headers) {
         return err;
     }
-    let mut cfg = state.config_snapshot();
-    let old_file = cfg.wallpaper.filename.take();
-    cfg.wallpaper.enabled = false;
+    let old_file = match state.mutate_config(|cfg| {
+        let old = cfg.wallpaper.filename.take();
+        cfg.wallpaper.enabled = false;
+        Ok((true, old))
+    }) {
+        Ok(old) => old,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
     wallpaper::delete_wallpaper_file(state.data_dir(), old_file.as_deref());
-    if let Err(err) = state.update_config(cfg) {
-        return api_error(StatusCode::BAD_REQUEST, &err.to_string());
-    }
     state.bump_wallpaper_file_rev();
     Json(state.config_snapshot().redacted()).into_response()
 }

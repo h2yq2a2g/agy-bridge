@@ -15,11 +15,11 @@ pub mod updater;
 pub mod vault;
 pub mod wallpaper;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -47,6 +47,10 @@ const CATALOG_SLOTS_FILE: &str = "catalog_slots.json";
 const CATALOG_ICONS_FILE: &str = "catalog_icons.json";
 const MAX_LOGIN_CODES: usize = 64;
 const MAX_SESSIONS: usize = 128;
+const MAX_SESSION_ROUTE_ORIGINS: usize = 2_048;
+const SESSION_ROUTE_ORIGIN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+static JSON_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 struct InFlightGuard<'a>(&'a AtomicBool);
 
@@ -63,14 +67,18 @@ pub struct AppState {
     config: RwLock<BridgeConfig>,
     preferred_cloud_code: RwLock<String>,
     catalog_slots: RwLock<HashMap<String, String>>,
+    ever_assigned_slots: RwLock<HashSet<String>>,
+    native_upstream_slots: RwLock<HashSet<String>>,
     catalog_icons: RwLock<LearnedIcons>,
-    cached_native_catalog: RwLock<Option<Vec<u8>>>,
+    cached_native_catalog: RwLock<Option<(u64, Vec<u8>)>>,
     cached_load_code_assist: RwLock<Option<(u64, Vec<u8>)>>,
+    session_route_origins: RwLock<HashMap<String, (String, Instant)>>,
     auto_sync_last_ok: RwLock<Option<Instant>>,
     auto_sync_last_err: RwLock<Option<Instant>>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
+    bound_host: RwLock<String>,
     bound_port: AtomicU16,
     cdp_port: AtomicU16,
     launch_in_flight: AtomicBool,
@@ -114,6 +122,7 @@ impl AppState {
         shutdown: Arc<Notify>,
     ) -> Result<Self> {
         let cfg = store.load()?;
+        let bound_host = cfg.server.host.clone();
         let port = cfg.server.port;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -127,6 +136,7 @@ impl AppState {
         let native_cache = store.data_dir().join("native_models.json");
         let saved_hook = antigravity::load_runtime_hook(store.data_dir());
         let saved_slots: HashMap<String, String> = load_json_file(store.data_dir(), CATALOG_SLOTS_FILE);
+        let ever_assigned: HashSet<String> = saved_slots.keys().cloned().collect();
         let saved_icons: LearnedIcons = load_json_file(store.data_dir(), CATALOG_ICONS_FILE);
         Ok(Self {
             store,
@@ -134,14 +144,18 @@ impl AppState {
             config: RwLock::new(cfg),
             preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
             catalog_slots: RwLock::new(saved_slots),
+            ever_assigned_slots: RwLock::new(ever_assigned),
+            native_upstream_slots: RwLock::new(HashSet::new()),
             catalog_icons: RwLock::new(saved_icons),
             cached_native_catalog: RwLock::new(None),
             cached_load_code_assist: RwLock::new(None),
+            session_route_origins: RwLock::new(HashMap::new()),
             auto_sync_last_ok: RwLock::new(None),
             auto_sync_last_err: RwLock::new(None),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
+            bound_host: RwLock::new(bound_host),
             bound_port: AtomicU16::new(port),
             cdp_port: AtomicU16::new(0),
             launch_in_flight: AtomicBool::new(false),
@@ -191,6 +205,41 @@ impl AppState {
         Ok(())
     }
 
+    /// Transactionally read, mutate, validate, persist, and hot-reload configuration under
+    /// `config_write_lock` so concurrent UI edits and background auto-syncs cannot clobber each other.
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError`] if the mutator, validation, or atomic disk save fails.
+    pub fn mutate_config<T>(
+        &self,
+        mutator: impl FnOnce(&mut BridgeConfig) -> Result<(bool, T)>,
+    ) -> Result<T> {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (should_save, out) = mutator(&mut next)?;
+        if should_save {
+            self.store.save(&next)?;
+            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *guard = next;
+        }
+        Ok(out)
+    }
+
+    /// Record the actual TCP host & port the HTTP server bound to.
+    pub fn set_bound_endpoint(&self, host: String, port: u16) {
+        if let Ok(mut guard) = self.bound_host.write() {
+            *guard = host;
+        }
+        self.bound_port.store(port, Ordering::Relaxed);
+    }
+
     /// Record the actual TCP port the HTTP server bound to.
     pub fn set_bound_port(&self, port: u16) {
         self.bound_port.store(port, Ordering::Relaxed);
@@ -205,14 +254,12 @@ impl AppState {
     /// Local proxy base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
     #[must_use]
     pub fn proxy_url(&self) -> String {
-        let host = self.config_snapshot().server.host;
-        let display_host = match host.trim() {
-            "::1" | "[::1]" => "[::1]",
-            "localhost" => "127.0.0.1",
-            other if !other.is_empty() => other,
-            _ => "127.0.0.1",
-        };
-        format!("http://{display_host}:{}", self.bound_port())
+        let host = self
+            .bound_host
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "127.0.0.1".to_owned());
+        format_proxy_url(&host, self.bound_port())
     }
 
     /// Directory where `config.json` and local assets (like uploaded wallpaper) live.
@@ -681,6 +728,11 @@ impl AppState {
 
     /// Cache and persist the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
     pub fn set_catalog_slots(&self, slots: HashMap<String, String>) {
+        if let Ok(mut ever) = self.ever_assigned_slots.write() {
+            for key in slots.keys() {
+                ever.insert(key.clone());
+            }
+        }
         let changed = if let Ok(mut guard) = self.catalog_slots.write() {
             if *guard == slots {
                 false
@@ -692,8 +744,36 @@ impl AppState {
             false
         };
         if changed {
-            save_json_file(self.store.data_dir(), CATALOG_SLOTS_FILE, &slots);
+            save_json_file_async_friendly(self.store.data_dir(), CATALOG_SLOTS_FILE, slots);
         }
+    }
+
+    /// Record the raw placeholder slot IDs observed from upstream Google Cloud Code catalogs.
+    pub fn set_native_upstream_slots(&self, slots: HashSet<String>) {
+        if let Ok(mut guard) = self.native_upstream_slots.write() {
+            *guard = slots;
+        }
+    }
+
+    /// Return `true` when `slot` was observed in a genuine upstream Google Cloud Code catalog.
+    #[must_use]
+    pub fn is_native_upstream_slot(&self, slot: &str) -> bool {
+        let key = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
+        self.native_upstream_slots
+            .read()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false)
+    }
+
+    /// Return `true` when `slot` was ever allocated as a bridge custom/synthetic placeholder slot
+    /// (including tombstoned slots whose custom model was later disabled or deleted).
+    #[must_use]
+    pub fn is_ever_assigned_slot(&self, slot: &str) -> bool {
+        let key = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
+        self.ever_assigned_slots
+            .read()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false)
     }
 
     /// Snapshot persisted `iconDetails` tables learned from Google Cloud Code catalogs.
@@ -717,25 +797,36 @@ impl AppState {
             None
         };
         if let Some(snapshot) = updated {
-            save_json_file(self.store.data_dir(), CATALOG_ICONS_FILE, &snapshot);
+            save_json_file_async_friendly(self.store.data_dir(), CATALOG_ICONS_FILE, snapshot);
         }
     }
 
-    /// Cache the latest raw native Google catalog response for stale-while-error fallback.
-    pub fn set_cached_native_catalog(&self, bytes: &[u8]) {
+    /// Cache the latest raw native Google catalog response keyed by `Authorization` hash.
+    pub fn set_cached_native_catalog(&self, auth_key: u64, bytes: &[u8]) {
+        if auth_key == 0 {
+            return;
+        }
         if let Ok(mut guard) = self.cached_native_catalog.write() {
-            *guard = Some(bytes.to_vec());
+            *guard = Some((auth_key, bytes.to_vec()));
         }
     }
 
-    /// Return the cached raw native Google catalog response if available.
+    /// Return the cached raw native Google catalog response if it matches `auth_key`.
     #[must_use]
-    pub fn cached_native_catalog(&self) -> Option<Vec<u8>> {
-        self.cached_native_catalog.read().ok()?.clone()
+    pub fn cached_native_catalog(&self, auth_key: u64) -> Option<Vec<u8>> {
+        if auth_key == 0 {
+            return None;
+        }
+        let guard = self.cached_native_catalog.read().ok()?;
+        let (stored_key, bytes) = guard.as_ref()?;
+        (*stored_key == auth_key).then(|| bytes.clone())
     }
 
     /// Cache the latest raw `/v1internal:loadCodeAssist` response keyed by `Authorization` hash.
     pub fn set_cached_load_code_assist(&self, auth_key: u64, bytes: &[u8]) {
+        if auth_key == 0 {
+            return;
+        }
         if let Ok(mut guard) = self.cached_load_code_assist.write() {
             *guard = Some((auth_key, bytes.to_vec()));
         }
@@ -744,9 +835,56 @@ impl AppState {
     /// Return the cached raw `/v1internal:loadCodeAssist` response if it matches `auth_key`.
     #[must_use]
     pub fn cached_load_code_assist(&self, auth_key: u64) -> Option<Vec<u8>> {
+        if auth_key == 0 {
+            return None;
+        }
         let guard = self.cached_load_code_assist.read().ok()?;
         let (stored_key, bytes) = guard.as_ref()?;
         (*stored_key == auth_key).then(|| bytes.clone())
+    }
+
+    /// Track the last route origin (`"account"` or `"remote:<id>"`) for each session/conversation ID
+    /// and return `true` when this turn crosses a trust boundary (e.g., `account <-> remote` or
+    /// `remote:a -> remote:b`) so cross-account `thoughtSignature` and `fileUri` artifacts are scrubbed.
+    pub fn record_and_check_route_boundary(&self, session_keys: &[&str], target_origin: &str) -> bool {
+        let clean_keys: Vec<&str> = session_keys
+            .iter()
+            .copied()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_keys.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let Ok(mut guard) = self.session_route_origins.write() else {
+            return false;
+        };
+        if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL);
+            if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
+                let drop_count = MAX_SESSION_ROUTE_ORIGINS / 4;
+                let mut entries: Vec<(String, Instant)> =
+                    guard.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(drop_count) {
+                    guard.remove(&k);
+                }
+            }
+        }
+        let mut crossed = false;
+        for key in &clean_keys {
+            if let Some((prev_origin, ts)) = guard.get(*key)
+                && now.saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL
+                && prev_origin != target_origin
+            {
+                crossed = true;
+            }
+        }
+        for key in clean_keys {
+            guard.insert(key.to_owned(), (target_origin.to_owned(), now));
+        }
+        crossed
     }
 
     /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
@@ -981,6 +1119,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Format a loopback proxy base URL, properly bracketing IPv6 `::1`.
+#[must_use]
+pub fn format_proxy_url(host: &str, port: u16) -> String {
+    let display_host = match host.trim() {
+        "::1" | "[::1]" => "[::1]",
+        "localhost" => "127.0.0.1",
+        other if !other.is_empty() => other,
+        _ => "127.0.0.1",
+    };
+    format!("http://{display_host}:{port}")
+}
+
 /// Parse a validated loopback server host (`127.0.0.1`, `localhost`, `::1`) and port into a [`SocketAddr`].
 ///
 /// # Errors
@@ -1003,7 +1153,7 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     let addr = resolve_bind_addr(&cfg.server.host, cfg.server.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
-    state.set_bound_port(actual_port);
+    state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
     state.trigger_auto_sync("startup");
 
     tracing::info!(
@@ -1074,7 +1224,23 @@ fn load_json_file<T: DeserializeOwned + Default>(data_dir: &Path, filename: &str
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+fn save_json_file_async_friendly<T: Serialize + Send + 'static>(
+    data_dir: &Path,
+    filename: &'static str,
+    value: T,
+) {
+    let dir = data_dir.to_path_buf();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || save_json_file(&dir, filename, &value));
+    } else {
+        save_json_file(&dir, filename, &value);
+    }
+}
+
 fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
+    let _write_guard = JSON_FILE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(json) = serde_json::to_string_pretty(value) else {
         return;
     };

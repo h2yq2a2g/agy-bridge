@@ -16,8 +16,8 @@ use url::Url;
 
 use crate::AppState;
 use crate::catalog::{
-    extract_native_catalog_models, is_background_model, merge_catalog_with_icons,
-    merge_orchestrator_roles,
+    extract_native_catalog_models, extract_native_upstream_slots, is_background_model,
+    merge_catalog_with_icons, merge_orchestrator_roles,
 };
 use crate::config::{AuthStyle, BridgeConfig, ModelDisableReason, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route};
@@ -45,9 +45,15 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         .map_or_else(|| path.clone(), |pq| pq.as_str().to_owned());
     let headers = req.headers().clone();
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_JSON_BODY).await {
-        Ok(b) => b,
-        Err(e) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, &format!("body read failed: {e}")),
+    let body_bytes = match tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(req.into_body(), MAX_JSON_BODY),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, &format!("body read failed: {e}")),
+        Err(_) => return json_error(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
     };
 
     let started = Instant::now();
@@ -92,6 +98,13 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             .await;
         }
 
+        if method == Method::POST && body_has_synthetic_model(&state, &body_bytes) {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "custom remote model is not forwarded to native Google Cloud Code RPCs",
+            );
+        }
+
         return passthrough_upstreams(
             &state,
             &method,
@@ -119,6 +132,12 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 started,
             )
             .await;
+        }
+        if method == Method::POST && body_has_synthetic_model(&state, &body_bytes) {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "custom remote model is not forwarded to native Google AICode RPCs",
+            );
         }
         return passthrough_upstreams(
             &state,
@@ -190,6 +209,7 @@ async fn handle_cloud_code_catalog(
     body: Bytes,
     started: Instant,
 ) -> Response<Body> {
+    let auth_key = authorization_fingerprint(headers);
     let upstreams = state.cloud_code_upstreams();
     let (upstream_res, _) = tokio::join!(
         send_upstream(
@@ -218,7 +238,7 @@ async fn handle_cloud_code_catalog(
         }
         Err(err) => {
             warn!(error = %err, "cloud code catalog upstream failed, serving cached/remote fallback");
-            return fallback_catalog_response(&state, &cfg, method, path_and_query, started);
+            return fallback_catalog_response(&state, &cfg, auth_key, method, path_and_query, started);
         }
     };
 
@@ -227,7 +247,7 @@ async fn handle_cloud_code_catalog(
     let raw = match read_decompressed(resp).await {
         Ok(b) => b,
         Err(err) => {
-            if let Some(cached) = state.cached_native_catalog()
+            if let Some(cached) = state.cached_native_catalog(auth_key)
                 && let Ok(mut doc) = serde_json::from_slice::<Value>(&cached)
             {
                 warn!(error = %err, "catalog decode failed, serving cached catalog + remote models");
@@ -251,10 +271,10 @@ async fn handle_cloud_code_catalog(
 
     if status.is_server_error() {
         warn!(status = status.as_u16(), "cloud code catalog returned 5xx, serving cached/remote fallback");
-        if state.cached_native_catalog().is_some()
+        if state.cached_native_catalog(auth_key).is_some()
             || cfg.master_mode == crate::config::MasterMode::Remote
         {
-            return fallback_catalog_response(&state, &cfg, method, path_and_query, started);
+            return fallback_catalog_response(&state, &cfg, auth_key, method, path_and_query, started);
         }
         return build_passthrough_response(status, &resp_headers, raw, true);
     }
@@ -267,7 +287,8 @@ async fn handle_cloud_code_catalog(
         Ok(v) => v,
         Err(_) => return build_passthrough_response(status, &resp_headers, raw, true),
     };
-    state.set_cached_native_catalog(&raw);
+    state.set_cached_native_catalog(auth_key, &raw);
+    state.set_native_upstream_slots(extract_native_upstream_slots(&doc));
     let native_entries = extract_native_catalog_models(&doc);
     state.traffic.record_native_catalog(&native_entries);
     let cached_icons = state.catalog_icons();
@@ -298,12 +319,13 @@ async fn handle_cloud_code_catalog(
 fn fallback_catalog_response(
     state: &AppState,
     cfg: &BridgeConfig,
+    auth_key: u64,
     method: &Method,
     path_and_query: &str,
     started: Instant,
 ) -> Response<Body> {
     let mut doc = state
-        .cached_native_catalog()
+        .cached_native_catalog(auth_key)
         .and_then(|cached| serde_json::from_slice::<Value>(&cached).ok())
         .unwrap_or_else(|| json!({ "models": {}, "agentModelSorts": [] }));
     let cached_icons = state.catalog_icons();
@@ -523,22 +545,16 @@ async fn handle_cloud_code_generation(
     is_stream: bool,
     started: Instant,
 ) -> Response<Body> {
-    let parsed: Value = match serde_json::from_slice(&body) {
+    let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
     };
 
-    let requested_model = parsed
-        .get("model")
-        .and_then(Value::as_str)
-        .or_else(|| parsed.get("modelId").and_then(Value::as_str))
-        .or_else(|| parsed.get("model_id").and_then(Value::as_str))
-        .unwrap_or("unknown")
-        .to_owned();
+    let requested_model = extract_model_from_json(&parsed).unwrap_or_else(|| "unknown".to_owned());
 
     let is_web_search = detect_web_search(&parsed);
     let slot_model = state.resolve_catalog_slot(&requested_model);
-    let is_synthetic = is_bridge_synthetic_model(&requested_model, slot_model.as_deref());
+    let is_synthetic = is_bridge_synthetic_model(&state, &requested_model, slot_model.as_deref());
     if !is_synthetic {
         state
             .traffic
@@ -549,6 +565,7 @@ async fn handle_cloud_code_generation(
         state.trigger_auto_sync("unknown-native-model");
     }
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
+    let session = extract_session_meta(&parsed, headers);
     let decision = resolve_route(&cfg, route_model, is_web_search);
 
     match decision {
@@ -571,6 +588,13 @@ async fn handle_cloud_code_generation(
                 );
                 return json_error(StatusCode::SERVICE_UNAVAILABLE, msg);
             }
+            let outbound_body = if state.record_and_check_route_boundary(&session.boundary_keys(), "account")
+                && scrub_cross_boundary_artifacts(&mut parsed)
+            {
+                serde_json::to_vec(&parsed).map(Bytes::from).unwrap_or(body)
+            } else {
+                body
+            };
             drop(parsed);
             debug!(model = %requested_model, rule = ?matched_rule, "routing to native Google account");
             let upstreams = state.cloud_code_upstreams();
@@ -581,7 +605,7 @@ async fn handle_cloud_code_generation(
                 &Method::POST,
                 path_and_query,
                 headers,
-                body,
+                outbound_body,
                 &requested_model,
                 matched_rule,
                 is_stream,
@@ -592,7 +616,6 @@ async fn handle_cloud_code_generation(
         }
         RouteDecision::Remote { chain, matched_rule } => {
             drop(body);
-            let session = extract_session_meta(&parsed, headers);
             let gemini_payload = unwrap_cloud_code_request(parsed);
             dispatch_remote_chain(
                 state,
@@ -622,13 +645,13 @@ async fn handle_standard_gemini_generation(
     is_stream: bool,
     started: Instant,
 ) -> Response<Body> {
-    let parsed: Value = match serde_json::from_slice(&body) {
+    let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
     };
     let is_web_search = detect_web_search(&parsed);
     let slot_model = state.resolve_catalog_slot(model_name);
-    let is_synthetic = is_bridge_synthetic_model(model_name, slot_model.as_deref());
+    let is_synthetic = is_bridge_synthetic_model(&state, model_name, slot_model.as_deref());
     if !is_synthetic {
         state
             .traffic
@@ -639,6 +662,7 @@ async fn handle_standard_gemini_generation(
         state.trigger_auto_sync("unknown-native-model");
     }
     let route_model = slot_model.as_deref().unwrap_or(model_name);
+    let session = extract_session_meta(&parsed, headers);
 
     match resolve_route(&cfg, route_model, is_web_search) {
         RouteDecision::Account { matched_rule } => {
@@ -660,6 +684,13 @@ async fn handle_standard_gemini_generation(
                 );
                 return json_error(StatusCode::SERVICE_UNAVAILABLE, msg);
             }
+            let outbound_body = if state.record_and_check_route_boundary(&session.boundary_keys(), "account")
+                && scrub_cross_boundary_artifacts(&mut parsed)
+            {
+                serde_json::to_vec(&parsed).map(Bytes::from).unwrap_or(body)
+            } else {
+                body
+            };
             drop(parsed);
             stream_account_passthrough(
                 state,
@@ -668,7 +699,7 @@ async fn handle_standard_gemini_generation(
                 &Method::POST,
                 path_and_query,
                 headers,
-                body,
+                outbound_body,
                 model_name,
                 matched_rule,
                 is_stream,
@@ -679,8 +710,7 @@ async fn handle_standard_gemini_generation(
         }
         RouteDecision::Remote { chain, matched_rule } => {
             drop(body);
-            let session = extract_session_meta(&parsed, headers);
-            let payload = sanitize_gemini_body(parsed);
+            let payload = sanitize_gemini_body(parsed, false);
             dispatch_remote_chain(
                 state,
                 &cfg,
@@ -709,6 +739,15 @@ async fn handle_count_tokens(
     wrap_cloud_code: bool,
     started: Instant,
 ) -> Response<Body> {
+    if let Some(pm) = path_model {
+        let pm_slot = state.resolve_catalog_slot(pm);
+        if is_bridge_synthetic_model(&state, pm, pm_slot.as_deref())
+            && serde_json::from_slice::<Value>(&body).is_err()
+        {
+            return json_error(StatusCode::BAD_REQUEST, "invalid json body for custom remote countTokens");
+        }
+    }
+
     let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
         let origins: &[&str] = if wrap_cloud_code {
             &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD]
@@ -721,25 +760,12 @@ async fn handle_count_tokens(
 
     let requested_model = path_model
         .map(ToOwned::to_owned)
-        .or_else(|| {
-            parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .or_else(|| parsed.get("modelId").and_then(Value::as_str))
-                .or_else(|| parsed.get("model_id").and_then(Value::as_str))
-                .or_else(|| {
-                    parsed
-                        .get("request")
-                        .and_then(|r| r.get("model"))
-                        .and_then(Value::as_str)
-                })
-                .map(ToOwned::to_owned)
-        })
+        .or_else(|| extract_model_from_json(&parsed))
         .unwrap_or_else(|| "unknown".to_owned());
 
     let cfg = state.config_snapshot();
     let slot_model = state.resolve_catalog_slot(&requested_model);
-    let is_synthetic = is_bridge_synthetic_model(&requested_model, slot_model.as_deref());
+    let is_synthetic = is_bridge_synthetic_model(&state, &requested_model, slot_model.as_deref());
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
     let decision = resolve_route(&cfg, route_model, detect_web_search(&parsed));
 
@@ -771,25 +797,15 @@ async fn handle_count_tokens(
     drop(body);
     let session = extract_session_meta(&parsed, headers);
     let mut gemini_payload = if wrap_cloud_code {
-        unwrap_cloud_code_request(parsed)
+        unwrap_cloud_code_request_for_count_tokens(parsed)
     } else {
-        sanitize_gemini_body(parsed)
+        sanitize_gemini_body(parsed, true)
     };
     let bound_port = state.bound_port();
-    let has_google_remote = chain.iter().any(|c| is_google_api_url(&c.remote.base_url));
-    let default_bytes = serde_json::to_vec(&gemini_payload).ok().map(Bytes::from);
-    let google_bytes = if has_google_remote {
-        let mut copy = gemini_payload.clone();
-        if let Some(obj) = copy.as_object_mut() {
-            obj.remove("labels");
-        }
-        serde_json::to_vec(&copy).ok().map(Bytes::from)
-    } else {
-        None
-    };
+    let payload_bytes = serde_json::to_vec(&gemini_payload).ok().map(Bytes::from);
 
-    if let Some(ref payload_bytes) = default_bytes {
-        for candidate in &chain {
+    if let Some(ref body_bytes) = payload_bytes {
+        for (idx, candidate) in chain.iter().enumerate() {
             let target_url = build_gemini_action_url(
                 &candidate.remote,
                 &candidate.model.upstream_model,
@@ -799,18 +815,22 @@ async fn handle_count_tokens(
             if is_self_loop_url(&target_url, bound_port) {
                 continue;
             }
-            let body_for_remote = if is_google_api_url(&candidate.remote.base_url) {
-                google_bytes.as_ref().unwrap_or(payload_bytes)
+            let effective_session = if idx > 0
+                && chain
+                    .first()
+                    .is_some_and(|first| first.remote.id != candidate.remote.id)
+            {
+                session.scoped_for_remote(&candidate.remote.id)
             } else {
-                payload_bytes
+                session.clone()
             };
             let req = state
                 .http
                 .post(&target_url)
                 .timeout(Duration::from_secs(5))
                 .header("content-type", "application/json")
-                .body(body_for_remote.clone());
-            let req = apply_remote_headers(req, &candidate.remote, Some(&session));
+                .body(body_bytes.clone());
+            let req = apply_remote_headers(req, &candidate.remote, Some(&effective_session));
             if let Ok(resp) = req.send().await
                 && resp.status().is_success()
                 && let Ok(raw) = read_bounded_bytes(resp, MAX_ERROR_BODY).await
@@ -822,7 +842,7 @@ async fn handle_count_tokens(
         }
     }
 
-    let estimated = if let Some(ref bytes) = default_bytes {
+    let estimated = if let Some(ref bytes) = payload_bytes {
         u64::try_from(bytes.len() / 4).unwrap_or(1).max(1)
     } else {
         estimate_tokens_from_gemini_body(&gemini_payload)
@@ -846,15 +866,26 @@ async fn dispatch_remote_chain(
     matched_rule: Option<String>,
     started: Instant,
 ) -> Response<Body> {
-    let default_payload = match serde_json::to_vec(&gemini_payload) {
+    let first_remote_id = chain.first().map(|c| c.remote.id.as_str()).unwrap_or("");
+    let initial_origin = format!("remote:{first_remote_id}");
+    let boundary_keys = session.boundary_keys();
+    let initial_crossed = !first_remote_id.is_empty()
+        && state.record_and_check_route_boundary(&boundary_keys, &initial_origin);
+    if initial_crossed {
+        scrub_cross_boundary_artifacts(&mut gemini_payload);
+    }
+
+    let primary_payload = match serde_json::to_vec(&gemini_payload) {
         Ok(b) => Bytes::from(b),
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("serialize failed: {err}")),
     };
-    let google_payload = if chain.iter().any(|c| is_google_api_url(&c.remote.base_url)) {
-        if let Some(obj) = gemini_payload.as_object_mut() {
-            obj.remove("labels");
+    let has_distinct_fallback_remote = chain.iter().any(|c| c.remote.id != first_remote_id);
+    let scrubbed_failover_payload = if has_distinct_fallback_remote && !initial_crossed {
+        if scrub_cross_boundary_artifacts(&mut gemini_payload) {
+            serde_json::to_vec(&gemini_payload).ok().map(Bytes::from)
+        } else {
+            None
         }
-        serde_json::to_vec(&gemini_payload).ok().map(Bytes::from)
     } else {
         None
     };
@@ -874,10 +905,22 @@ async fn dispatch_remote_chain(
             warn!(remote = %candidate.remote.id, "refused remote self-loop");
             continue;
         }
-        let body_bytes = if is_google_api_url(&candidate.remote.base_url) {
-            google_payload.as_ref().unwrap_or(&default_payload)
+        let switched_remote = idx > 0 && candidate.remote.id != first_remote_id;
+        if switched_remote {
+            let _ = state.record_and_check_route_boundary(
+                &boundary_keys,
+                &format!("remote:{}", candidate.remote.id),
+            );
+        }
+        let body_bytes = if switched_remote {
+            scrubbed_failover_payload.as_ref().unwrap_or(&primary_payload)
         } else {
-            &default_payload
+            &primary_payload
+        };
+        let effective_session = if switched_remote {
+            session.scoped_for_remote(&candidate.remote.id)
+        } else {
+            session.clone()
         };
         let max_attempts = if chain.len() == 1 { 2 } else { 1 };
 
@@ -887,7 +930,7 @@ async fn dispatch_remote_chain(
                 .post(&target_url)
                 .header("content-type", "application/json")
                 .body(body_bytes.clone());
-            let req_builder = apply_remote_headers(req_builder, &candidate.remote, Some(&session));
+            let req_builder = apply_remote_headers(req_builder, &candidate.remote, Some(&effective_session));
 
             let send_res = tokio::time::timeout(ttfb_timeout, req_builder.send()).await;
             let resp = match send_res {
@@ -903,7 +946,7 @@ async fn dispatch_remote_chain(
                         "remote request failed"
                     );
                     if attempt + 1 < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        tokio::time::sleep(jittered_retry_delay()).await;
                         continue;
                     }
                     break;
@@ -921,7 +964,7 @@ async fn dispatch_remote_chain(
                         "remote header timeout"
                     );
                     if attempt + 1 < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        tokio::time::sleep(jittered_retry_delay()).await;
                         continue;
                     }
                     break;
@@ -929,25 +972,25 @@ async fn dispatch_remote_chain(
             };
 
             let status = resp.status();
-            if is_retryable_remote_status(status) {
-                if attempt + 1 < max_attempts {
-                    last_status = status;
-                    last_error = format!("HTTP {} from {}", status.as_u16(), candidate.remote.name);
-                    warn!(
-                        remote = %candidate.remote.id,
-                        status = status.as_u16(),
-                        attempt = attempt + 1,
-                        "transient remote error, retrying same candidate"
-                    );
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
-                }
-                if idx + 1 < chain.len() {
-                    last_status = status;
-                    last_error = format!("HTTP {} from {}", status.as_u16(), candidate.remote.name);
-                    warn!(remote = %candidate.remote.id, status = status.as_u16(), "trying fallback model");
-                    break;
-                }
+            // Do not blindly retry the exact same credential on 401/403 (avoids double auth/ToS hits),
+            // but still advance to a fallback candidate if one exists.
+            if attempt + 1 < max_attempts && is_same_candidate_retryable_status(status) {
+                last_status = status;
+                last_error = format!("HTTP {} from {}", status.as_u16(), candidate.remote.name);
+                warn!(
+                    remote = %candidate.remote.id,
+                    status = status.as_u16(),
+                    attempt = attempt + 1,
+                    "transient remote error, retrying same candidate"
+                );
+                tokio::time::sleep(jittered_retry_delay()).await;
+                continue;
+            }
+            if idx + 1 < chain.len() && is_retryable_remote_status(status) {
+                last_status = status;
+                last_error = format!("HTTP {} from {}", status.as_u16(), candidate.remote.name);
+                warn!(remote = %candidate.remote.id, status = status.as_u16(), "trying fallback model");
+                break;
             }
 
             let routed_label = format!("{}/{}", candidate.remote.name, candidate.model.upstream_model);
@@ -1093,6 +1136,7 @@ fn stream_gemini_sse(
 
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut pending_data: Vec<String> = Vec::new();
+        let mut pending_data_bytes: usize = 0;
         loop {
             let next_item = tokio::select! {
                 biased;
@@ -1112,8 +1156,7 @@ fn stream_gemini_sse(
                     for raw_line in drain_sse_lines(&mut byte_buf) {
                         if let Some(rest) = raw_line.strip_prefix("data:") {
                             let part = rest.strip_prefix(' ').unwrap_or(rest);
-                            let pending_bytes: usize = pending_data.iter().map(String::len).sum();
-                            if pending_bytes.saturating_add(part.len()) > MAX_JSON_BODY {
+                            if pending_data_bytes.saturating_add(part.len()) > MAX_JSON_BODY {
                                 warn!("SSE event data buffer exceeded 32 MiB limit");
                                 let _ = tx
                                     .send(Err(std::io::Error::other(
@@ -1122,18 +1165,25 @@ fn stream_gemini_sse(
                                     .await;
                                 return;
                             }
+                            pending_data_bytes = pending_data_bytes.saturating_add(part.len());
                             pending_data.push(part.to_owned());
                             continue;
                         }
-                        if !pending_data.is_empty() {
-                            let joined = pending_data.join("\n");
-                            pending_data.clear();
-                            let out = transform_sse_data_payload(&joined);
-                            if tx.send(Ok(Bytes::from(out))).await.is_err() {
+                        // Per WHATWG SSE spec, ONLY an empty line dispatches the accumulated event;
+                        // comments (`:keepalive`), `event:`, `id:`, `retry:` do not prematurely flush `pending_data`.
+                        if raw_line.is_empty() {
+                            if !pending_data.is_empty() {
+                                let out = transform_sse_event_data(&pending_data);
+                                pending_data.clear();
+                                pending_data_bytes = 0;
+                                if tx.send(Ok(Bytes::from(out))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if tx.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
                                 return;
                             }
-                        }
-                        if tx.send(Ok(Bytes::from(format!("{raw_line}\n")))).await.is_err() {
+                        } else if tx.send(Ok(Bytes::from(format!("{raw_line}\n")))).await.is_err() {
                             return;
                         }
                     }
@@ -1162,21 +1212,18 @@ fn stream_gemini_sse(
             let line = decoded.trim_end_matches('\r');
             if let Some(rest) = line.strip_prefix("data:") {
                 let part = rest.strip_prefix(' ').unwrap_or(rest);
-                pending_data.push(part.to_owned());
-            } else {
-                if !pending_data.is_empty() {
-                    let joined = pending_data.join("\n");
-                    pending_data.clear();
-                    let _ = tx.send(Ok(Bytes::from(transform_sse_data_payload(&joined)))).await;
+                if pending_data_bytes.saturating_add(part.len()) <= MAX_JSON_BODY {
+                    pending_data.push(part.to_owned());
                 }
-                if !line.trim().is_empty() {
-                    let _ = tx.send(Ok(Bytes::from(format!("{line}\n")))).await;
-                }
+            } else if !line.trim().is_empty() {
+                let _ = tx.send(Ok(Bytes::from(format!("{line}\n")))).await;
             }
         }
         if !pending_data.is_empty() {
-            let joined = pending_data.join("\n");
-            let _ = tx.send(Ok(Bytes::from(transform_sse_data_payload(&joined)))).await;
+            let mut out = transform_sse_event_data(&pending_data);
+            // Terminate the final event with a blank line (`\n\n`) so SSE parsers dispatch it at EOF.
+            out.push('\n');
+            let _ = tx.send(Ok(Bytes::from(out))).await;
         }
     });
 
@@ -1192,31 +1239,56 @@ fn stream_gemini_sse(
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"))
 }
 
-fn transform_sse_data_payload(data: &str) -> String {
-    let trimmed = data.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return format!("data: {trimmed}\n");
-    }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        let mut out = String::new();
-        for seg in data.split('\n') {
-            out.push_str("data: ");
-            out.push_str(seg);
-            out.push('\n');
-        }
-        return out;
-    };
+fn wrap_sse_json_value(val: Value, fallback_trimmed: &str) -> String {
     if val.get("response").is_some() {
         return match serde_json::to_string(&val) {
             Ok(s) => format!("data: {s}\n"),
-            Err(_) => format!("data: {trimmed}\n"),
+            Err(_) => format!("data: {fallback_trimmed}\n"),
         };
     }
     let wrapped = json!({ "response": val });
     match serde_json::to_string(&wrapped) {
         Ok(s) => format!("data: {s}\n"),
-        Err(_) => format!("data: {trimmed}\n"),
+        Err(_) => format!("data: {fallback_trimmed}\n"),
     }
+}
+
+fn transform_single_sse_data(data: &str) -> String {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return format!("data: {trimmed}\n");
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => wrap_sse_json_value(val, trimmed),
+        Err(_) => format!("data: {data}\n"),
+    }
+}
+
+/// Transform all `data:` lines belonging to a single SSE event:
+/// - Single `data:` line: wrap JSON into Cloud Code `{"response": ...}`.
+/// - Multiple `data:` lines: first try parsing the `\n`-joined text as one multi-line JSON object;
+///   if that fails (e.g. a server sent `data: {...}\ndata: [DONE]\n\n` without a blank line between
+///   them), fall back to wrapping each `data:` line individually so no chunk is silently dropped.
+fn transform_sse_event_data(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    if lines.len() == 1 {
+        return transform_single_sse_data(&lines[0]);
+    }
+    let joined = lines.join("\n");
+    let trimmed = joined.trim();
+    if !trimmed.is_empty()
+        && trimmed != "[DONE]"
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return wrap_sse_json_value(val, trimmed);
+    }
+    let mut out = String::with_capacity(joined.len() + lines.len() * 24);
+    for seg in lines {
+        out.push_str(&transform_single_sse_data(seg));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1224,7 +1296,8 @@ fn transform_sse_line(line: &str) -> String {
     let Some(data) = line.strip_prefix("data:") else {
         return format!("{line}\n");
     };
-    transform_sse_data_payload(data)
+    let part = data.strip_prefix(' ').unwrap_or(data);
+    transform_single_sse_data(part)
 }
 
 fn wrap_non_stream_cloud_code(raw: &[u8]) -> Vec<u8> {
@@ -1427,9 +1500,12 @@ fn should_strip_upstream_header(lower: &str, connection_hops: &[String], preserv
             | "origin"
             | "referer"
             | "forwarded"
+            | "via"
+            | "x-real-ip"
             | "x-session-id"
             | "x-parent-session-id"
             | "x-conversation-id"
+            | "x-agy-bridge"
     ) {
         return true;
     }
@@ -1554,13 +1630,23 @@ async fn read_decompressed(resp: reqwest::Response) -> std::result::Result<Vec<u
     if !is_gzip {
         return Ok(bytes);
     }
-    let mut decoder = GzDecoder::new(bytes.as_slice()).take((MAX_JSON_BODY + 1) as u64);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    if out.len() > MAX_JSON_BODY {
-        return Err(format!("decompressed response exceeded {MAX_JSON_BODY} byte limit"));
+    let is_large = bytes.len() > 64 * 1024;
+    let decode = move || -> std::result::Result<Vec<u8>, String> {
+        let mut decoder = GzDecoder::new(bytes.as_slice()).take((MAX_JSON_BODY + 1) as u64);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        if out.len() > MAX_JSON_BODY {
+            return Err(format!("decompressed response exceeded {MAX_JSON_BODY} byte limit"));
+        }
+        Ok(out)
+    };
+    if is_large {
+        tokio::task::spawn_blocking(decode)
+            .await
+            .map_err(|e| format!("gzip task failed: {e}"))?
+    } else {
+        decode()
     }
-    Ok(out)
 }
 
 fn build_passthrough_response(
@@ -1590,9 +1676,31 @@ fn copy_response_headers(
     let Some(dst) = dst else {
         return;
     };
+    let mut conn_hops = Vec::new();
+    for val in src.get_all(reqwest::header::CONNECTION) {
+        if let Ok(raw) = val.to_str() {
+            for token in raw.split(',') {
+                let clean = token.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    conn_hops.push(clean);
+                }
+            }
+        }
+    }
     for (name, value) in src {
         let lower = name.as_str().to_ascii_lowercase();
-        if matches!(lower.as_str(), "connection" | "content-length" | "transfer-encoding") {
+        if matches!(
+            lower.as_str(),
+            "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "trailers"
+        ) || lower.starts_with("proxy-")
+            || conn_hops.iter().any(|h| h == &lower)
+        {
             continue;
         }
         if strip_encoding && lower == "content-encoding" {
@@ -1648,6 +1756,47 @@ struct SessionMeta {
     request_type: Option<String>,
     goog_request_reason: Option<String>,
     vertex_shared_request_type: Option<String>,
+}
+
+impl SessionMeta {
+    fn boundary_keys(&self) -> Vec<&str> {
+        let mut keys = Vec::with_capacity(3);
+        if let Some(ref s) = self.session_id {
+            keys.push(s.as_str());
+        }
+        if let Some(ref c) = self.conversation_id
+            && !keys.contains(&c.as_str())
+        {
+            keys.push(c.as_str());
+        }
+        if let Some(ref p) = self.parent_session_id
+            && !keys.contains(&p.as_str())
+        {
+            keys.push(p.as_str());
+        }
+        keys
+    }
+
+    /// Derive a remote-scoped session identity when failing over across distinct remotes
+    /// so Remote B never receives Remote A's raw session/conversation identifiers.
+    fn scoped_for_remote(&self, remote_id: &str) -> Self {
+        let derive = |raw: &str| -> String {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in remote_id.as_bytes().iter().chain(b"|").chain(raw.as_bytes()) {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("r-{h:016x}")
+        };
+        Self {
+            session_id: self.session_id.as_deref().map(derive),
+            parent_session_id: self.parent_session_id.as_deref().map(derive),
+            conversation_id: self.conversation_id.as_deref().map(derive),
+            request_type: self.request_type.clone(),
+            goog_request_reason: self.goog_request_reason.clone(),
+            vertex_shared_request_type: self.vertex_shared_request_type.clone(),
+        }
+    }
 }
 
 fn sanitize_header_id(raw: &str) -> Option<String> {
@@ -1714,9 +1863,10 @@ fn extract_session_meta(parsed: &Value, headers: &HeaderMap) -> SessionMeta {
             .and_then(sanitize_header_value)
     };
 
+    // Never use per-turn `userPromptId` as `conversation_id` — it mutates every turn and
+    // breaks CPA session affinity across multi-turn conversations.
     let conversation_id = lookup_str("conversationId")
         .or_else(|| lookup_str("conversation_id"))
-        .or_else(|| lookup_str("userPromptId"))
         .or_else(|| lookup_label("root_cascade_id"))
         .or_else(|| header_id("x-conversation-id"));
     let session_id = lookup_str("sessionId")
@@ -1818,22 +1968,69 @@ fn authorization_fingerprint(headers: &HeaderMap) -> u64 {
     hash
 }
 
-fn is_bridge_synthetic_model(requested: &str, slot_model: Option<&str>) -> bool {
-    if slot_model.is_some() {
-        return true;
+fn extract_model_from_json(parsed: &Value) -> Option<String> {
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("modelId").and_then(Value::as_str))
+        .or_else(|| parsed.get("model_id").and_then(Value::as_str))
+        .or_else(|| {
+            parsed
+                .get("request")
+                .and_then(|r| {
+                    r.get("model")
+                        .or_else(|| r.get("modelId"))
+                        .or_else(|| r.get("model_id"))
+                })
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            parsed
+                .get("generateContentRequest")
+                .or_else(|| parsed.get("generate_content_request"))
+                .and_then(|r| r.get("model"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn body_has_synthetic_model(state: &AppState, body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
     }
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(model) = extract_model_from_json(&val) else {
+        return false;
+    };
+    let slot_model = state.resolve_catalog_slot(&model);
+    is_bridge_synthetic_model(state, &model, slot_model.as_deref())
+}
+
+fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool) -> bool {
     let clean = requested.trim().trim_start_matches("models/");
     let lower = clean.to_ascii_lowercase();
     if lower.starts_with("custom-") {
         return true;
     }
-    if let Some(num_str) = lower.strip_prefix("model_placeholder_m")
+    if !is_native_upstream
+        && let Some(num_str) = lower.strip_prefix("model_placeholder_m")
         && let Ok(num) = num_str.parse::<u32>()
-        && (800..=1650).contains(&num)
+        && ((334..=365).contains(&num) || (800..=1650).contains(&num))
     {
         return true;
     }
     false
+}
+
+fn is_bridge_synthetic_model(state: &AppState, requested: &str, slot_model: Option<&str>) -> bool {
+    if slot_model.is_some() || state.is_ever_assigned_slot(requested) {
+        return true;
+    }
+    is_bridge_synthetic_placeholder_id(requested, state.is_native_upstream_slot(requested))
 }
 
 fn apply_remote_headers(
@@ -1842,19 +2039,8 @@ fn apply_remote_headers(
     session: Option<&SessionMeta>,
 ) -> reqwest::RequestBuilder {
     let is_google = is_google_api_url(&remote.base_url);
-    if !remote.api_key.trim().is_empty() {
-        match remote.auth_style {
-            AuthStyle::GoogApiKey => {
-                req_builder = req_builder.header("x-goog-api-key", remote.api_key.trim());
-            }
-            AuthStyle::Bearer => {
-                req_builder = req_builder.header(
-                    "authorization",
-                    format!("Bearer {}", remote.api_key.trim()),
-                );
-            }
-        }
-    }
+    let mut has_goog_api_key_hdr = false;
+    let mut has_auth_hdr = false;
     let mut has_session_hdr = false;
     let mut has_parent_session_hdr = false;
     let mut has_conv_hdr = false;
@@ -1865,7 +2051,11 @@ fn apply_remote_headers(
     for (k, v) in &remote.custom_headers {
         let key = k.trim();
         if !key.is_empty() {
-            if key.eq_ignore_ascii_case("x-session-id") {
+            if key.eq_ignore_ascii_case("x-goog-api-key") {
+                has_goog_api_key_hdr = true;
+            } else if key.eq_ignore_ascii_case("authorization") {
+                has_auth_hdr = true;
+            } else if key.eq_ignore_ascii_case("x-session-id") {
                 has_session_hdr = true;
             } else if key.eq_ignore_ascii_case("x-parent-session-id") {
                 has_parent_session_hdr = true;
@@ -1883,31 +2073,45 @@ fn apply_remote_headers(
             req_builder = req_builder.header(key, v.trim());
         }
     }
+    if !remote.api_key.trim().is_empty() {
+        match remote.auth_style {
+            AuthStyle::GoogApiKey if !has_goog_api_key_hdr => {
+                req_builder = req_builder.header("x-goog-api-key", remote.api_key.trim());
+            }
+            AuthStyle::Bearer if !has_auth_hdr => {
+                req_builder = req_builder.header(
+                    "authorization",
+                    format!("Bearer {}", remote.api_key.trim()),
+                );
+            }
+            _ => {}
+        }
+    }
     if !is_google && !has_bridge_client_hdr {
         req_builder = req_builder.header("x-agy-bridge-client", BRIDGE_CLIENT_HEADER);
     }
-    if let Some(meta) = session {
-        if !is_google {
-            if !has_session_hdr
-                && let Some(ref sid) = meta.session_id
-            {
-                req_builder = req_builder.header("x-session-id", sid);
-            }
-            if !has_parent_session_hdr
-                && let Some(ref psid) = meta.parent_session_id
-            {
-                req_builder = req_builder.header("x-parent-session-id", psid);
-            }
-            if !has_conv_hdr
-                && let Some(ref cid) = meta.conversation_id
-            {
-                req_builder = req_builder.header("x-conversation-id", cid);
-            }
-            if !has_bridge_req_type_hdr
-                && let Some(ref rtype) = meta.request_type
-            {
-                req_builder = req_builder.header("x-agy-bridge-request-type", rtype);
-            }
+    if let Some(meta) = session
+        && !is_google
+    {
+        if !has_session_hdr
+            && let Some(ref sid) = meta.session_id
+        {
+            req_builder = req_builder.header("x-session-id", sid);
+        }
+        if !has_parent_session_hdr
+            && let Some(ref psid) = meta.parent_session_id
+        {
+            req_builder = req_builder.header("x-parent-session-id", psid);
+        }
+        if !has_conv_hdr
+            && let Some(ref cid) = meta.conversation_id
+        {
+            req_builder = req_builder.header("x-conversation-id", cid);
+        }
+        if !has_bridge_req_type_hdr
+            && let Some(ref rtype) = meta.request_type
+        {
+            req_builder = req_builder.header("x-agy-bridge-request-type", rtype);
         }
         if !has_goog_reason_hdr
             && let Some(ref reason) = meta.goog_request_reason
@@ -1921,6 +2125,14 @@ fn apply_remote_headers(
         }
     }
     req_builder
+}
+
+fn jittered_retry_delay() -> Duration {
+    Duration::from_millis(150 + (rand::random::<u64>() % 200))
+}
+
+fn is_same_candidate_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 fn is_retryable_remote_status(status: StatusCode) -> bool {
@@ -1962,6 +2174,7 @@ fn estimate_tokens_from_gemini_body(payload: &Value) -> u64 {
 pub fn detect_web_search(body: &Value) -> bool {
     if body
         .get("requestType")
+        .or_else(|| body.get("request_type"))
         .and_then(Value::as_str)
         .is_some_and(|t| t.eq_ignore_ascii_case("web_search"))
     {
@@ -1975,6 +2188,7 @@ pub fn detect_web_search(body: &Value) -> bool {
         tool.get("googleSearch").is_some()
             || tool.get("google_search").is_some()
             || tool.get("googleSearchRetrieval").is_some()
+            || tool.get("google_search_retrieval").is_some()
     })
 }
 
@@ -1996,60 +2210,112 @@ fn has_synced_model_for_native(cfg: &BridgeConfig, native_id: &str) -> bool {
     })
 }
 
-fn unwrap_cloud_code_request(mut parsed: Value) -> Value {
-    let (mut inner, outer_labels) = if let Some(obj) = parsed.as_object_mut()
-        && let Some(req) = obj.remove("request")
-    {
-        let outer_labels = obj
-            .remove("labels")
-            .and_then(|v| match v {
-                Value::Object(map) => Some(map),
-                _ => None,
-            });
-        (req, outer_labels)
-    } else {
-        (parsed, None)
-    };
-
-    if let Some(outer) = outer_labels
-        && let Some(inner_obj) = inner.as_object_mut()
-    {
-        match inner_obj.get_mut("labels").and_then(Value::as_object_mut) {
-            Some(inner_labels) => {
-                for (k, v) in outer {
-                    inner_labels.entry(k).or_insert(v);
-                }
-            }
-            None => {
-                inner_obj.insert("labels".to_owned(), Value::Object(outer));
-            }
-        }
+/// Scrub cryptographic `thoughtSignature` / `thought_signature` tokens and Google-account-owned
+/// `fileData.fileUri` references when a conversation crosses a trust boundary (`Account <-> Remote`
+/// or `Remote A -> Remote B`) so Google cannot cryptographically link personal and fleet accounts.
+fn scrub_cross_boundary_artifacts(val: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(req) = val.get_mut("request") {
+        changed |= scrub_contents_artifacts(req);
     }
-
-    sanitize_gemini_body(inner)
+    changed |= scrub_contents_artifacts(val);
+    changed
 }
 
-fn sanitize_gemini_body(mut val: Value) -> Value {
+fn scrub_contents_artifacts(container: &mut Value) -> bool {
+    let Some(contents) = container.get_mut("contents").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for content in contents {
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            if obj.remove("thoughtSignature").is_some() {
+                changed = true;
+            }
+            if obj.remove("thought_signature").is_some() {
+                changed = true;
+            }
+            for fd_key in ["fileData", "file_data"] {
+                let is_google_file = obj
+                    .get(fd_key)
+                    .and_then(Value::as_object)
+                    .and_then(|fd| fd.get("fileUri").or_else(|| fd.get("file_uri")))
+                    .and_then(Value::as_str)
+                    .is_some_and(is_google_api_url);
+                if is_google_file {
+                    obj.remove(fd_key);
+                    changed = true;
+                }
+            }
+        }
+        let before_len = parts.len();
+        parts.retain(|p| p.as_object().is_none_or(|o| !o.is_empty()));
+        if parts.len() != before_len {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn unwrap_cloud_code_request(mut parsed: Value) -> Value {
+    let inner = if let Some(obj) = parsed.as_object_mut()
+        && let Some(req) = obj.remove("request")
+    {
+        req
+    } else {
+        parsed
+    };
+    sanitize_gemini_body(inner, false)
+}
+
+fn unwrap_cloud_code_request_for_count_tokens(mut parsed: Value) -> Value {
+    let inner = if let Some(obj) = parsed.as_object_mut()
+        && let Some(req) = obj.remove("request")
+    {
+        req
+    } else {
+        parsed
+    };
+    sanitize_gemini_body(inner, true)
+}
+
+/// Strictly allowlist standard Gemini API request body fields so Antigravity Desktop
+/// `labels` (`last_execution_id`, `cascade_id`, `machine_id`, etc.), `userPromptId`,
+/// `metadata`, `clientMetadata`, `cachedContent`, `project`, and other client telemetry
+/// NEVER leak across a multi-account CPA fleet.
+fn sanitize_gemini_body(mut val: Value, allow_count_tokens_wrapper: bool) -> Value {
     if let Some(obj) = val.as_object_mut() {
-        for key in [
-            "model",
-            "modelId",
-            "model_id",
-            "stream",
-            "sessionId",
-            "session_id",
-            "conversationId",
-            "conversation_id",
-            "parentSessionId",
-            "parent_session_id",
-            "userPromptId",
-            "requestType",
-            "request_type",
-            "project",
-            "requestId",
-            "userAgent",
-        ] {
-            obj.remove(key);
+        obj.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "contents"
+                    | "systemInstruction"
+                    | "system_instruction"
+                    | "tools"
+                    | "toolConfig"
+                    | "tool_config"
+                    | "generationConfig"
+                    | "generation_config"
+                    | "safetySettings"
+                    | "safety_settings"
+            ) || (allow_count_tokens_wrapper
+                && matches!(
+                    key.as_str(),
+                    "generateContentRequest" | "generate_content_request"
+                ))
+        });
+        if allow_count_tokens_wrapper {
+            for wrapper_key in ["generateContentRequest", "generate_content_request"] {
+                if let Some(nested) = obj.remove(wrapper_key) {
+                    obj.insert(wrapper_key.to_owned(), sanitize_gemini_body(nested, false));
+                }
+            }
         }
     }
     val
@@ -2377,15 +2643,13 @@ mod tests {
         assert!(req.headers().get("x-session-id").is_none());
         assert!(req.headers().get("x-parent-session-id").is_none());
         assert!(req.headers().get("x-conversation-id").is_none());
+        assert!(req.headers().get("x-goog-request-reason").is_none());
+        assert!(req.headers().get("x-vertex-ai-llm-shared-request-type").is_none());
         assert_eq!(req.headers().get("x-goog-api-key").and_then(|v| v.to_str().ok()), Some("AIza-test"));
-        assert_eq!(
-            req.headers().get("x-goog-request-reason").and_then(|v| v.to_str().ok()),
-            Some("agent_turn")
-        );
     }
 
     #[test]
-    fn redact_path_query_masks_keys_and_unwrap_merges_labels_and_strips_internal_keys() {
+    fn redact_path_query_masks_keys_and_unwrap_strictly_allowlists_gemini_body() {
         assert_eq!(
             redact_path_query("/v1beta/models/gemini:streamGenerateContent?alt=sse&key=AIzaSecret123&access_token=tok"),
             "/v1beta/models/gemini:streamGenerateContent?alt=sse&key=[redacted]&access_token=[redacted]"
@@ -2396,28 +2660,45 @@ mod tests {
             "requestId": "req-1",
             "userAgent": "antigravity",
             "requestType": "agent",
-            "labels": { "outer_only": "v1", "shared": "outer" },
+            "labels": { "machine_id": "m-123", "last_execution_id": "exec-99" },
             "request": {
-                "contents": [],
+                "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
+                "systemInstruction": { "parts": [{ "text": "sys" }] },
+                "generationConfig": { "temperature": 0.2 },
+                "tools": [],
                 "session_id": "s1",
                 "conversation_id": "c1",
                 "userPromptId": "p1",
+                "user_prompt_id": "p2",
                 "request_type": "agent",
-                "labels": { "shared": "inner", "inner_only": "v2" }
+                "metadata": { "deviceId": "dev-1" },
+                "clientMetadata": { "ideType": "ANTIGRAVITY" },
+                "cachedContent": "cachedContents/personal-1",
+                "traceId": "trace-abc",
+                "labels": { "cascade_id": "c-1", "machine_id": "m-inner" }
             }
         }));
-        assert_eq!(unwrapped["labels"]["outer_only"], "v1");
-        assert_eq!(unwrapped["labels"]["shared"], "inner");
-        assert_eq!(unwrapped["labels"]["inner_only"], "v2");
+        // Strict Gemini allowlist keeps standard fields...
+        assert!(unwrapped.get("contents").is_some());
+        assert!(unwrapped.get("systemInstruction").is_some());
+        assert!(unwrapped.get("generationConfig").is_some());
+        assert!(unwrapped.get("tools").is_some());
+        // ...and unconditionally drops labels and ALL Desktop telemetry/metadata fields!
         for removed in [
+            "labels",
             "session_id",
             "conversation_id",
             "userPromptId",
+            "user_prompt_id",
             "requestType",
             "request_type",
             "project",
             "requestId",
             "userAgent",
+            "metadata",
+            "clientMetadata",
+            "cachedContent",
+            "traceId",
         ] {
             assert!(unwrapped.get(removed).is_none(), "key '{removed}' should be removed");
         }
@@ -2430,12 +2711,73 @@ mod tests {
         assert!(is_self_loop_url("http://[::1]:24190/v1beta", 24190));
         assert!(!is_self_loop_url("http://127.0.0.1:8317/v1beta", 24190));
 
-        assert!(is_bridge_synthetic_model("custom-cpa-foo", None));
-        assert!(is_bridge_synthetic_model("MODEL_PLACEHOLDER_M800", None));
-        assert!(is_bridge_synthetic_model("MODEL_PLACEHOLDER_M1650", None));
-        assert!(is_bridge_synthetic_model("MODEL_PLACEHOLDER_M334", Some("cpa/foo")));
-        assert!(!is_bridge_synthetic_model("MODEL_PLACEHOLDER_M501", None));
-        assert!(!is_bridge_synthetic_model("gemini-3-flash", None));
+        assert!(is_bridge_synthetic_placeholder_id("custom-cpa-foo", false));
+        assert!(is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M800", false));
+        assert!(is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M1650", false));
+        // Legacy custom slots M334..=M365 are ALSO blocked when not observed in raw Google catalog:
+        assert!(is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M334", false));
+        assert!(is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M365", false));
+        // Unless Google actually shipped that slot in the raw upstream catalog:
+        assert!(!is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M334", true));
+        assert!(!is_bridge_synthetic_placeholder_id("MODEL_PLACEHOLDER_M501", false));
+        assert!(!is_bridge_synthetic_placeholder_id("gemini-3-flash", false));
+
+        // Same-candidate retry excludes 401/403 (failover chain still retries them across distinct candidates):
+        assert!(!is_same_candidate_retryable_status(StatusCode::UNAUTHORIZED));
+        assert!(!is_same_candidate_retryable_status(StatusCode::FORBIDDEN));
+        assert!(is_same_candidate_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_same_candidate_retryable_status(StatusCode::BAD_GATEWAY));
+
+        // Per-turn userPromptId must NOT override stable root_cascade_id as conversation_id:
+        let stable_meta = extract_session_meta(
+            &json!({
+                "userPromptId": "turn-prompt-uuid-999",
+                "request": {
+                    "labels": {
+                        "cascade_id": "cascade-1",
+                        "root_cascade_id": "root-stable-1"
+                    }
+                }
+            }),
+            &HeaderMap::new(),
+        );
+        assert_eq!(stable_meta.conversation_id.as_deref(), Some("root-stable-1"));
+        assert_eq!(stable_meta.session_id.as_deref(), Some("cascade-1"));
+
+        // Multi-line SSE event handles BOTH pretty-printed JSON AND consecutive `data: {...}\ndata: [DONE]`:
+        let pretty = transform_sse_event_data(&[
+            "{\"candidates\":[{\"content\":{".to_owned(),
+            "\"parts\":[{\"text\":\"ok\"}]}}]}".to_owned(),
+        ]);
+        assert!(pretty.contains("\"response\""));
+        assert!(pretty.contains("\"ok\""));
+
+        let consec = transform_sse_event_data(&[
+            "{\"candidates\":[{\"finishReason\":\"STOP\"}]}".to_owned(),
+            "[DONE]".to_owned(),
+        ]);
+        let consec_lines: Vec<&str> = consec.lines().collect();
+        assert_eq!(consec_lines.len(), 2);
+        assert!(consec_lines[0].contains("\"response\""));
+        assert_eq!(consec_lines[1], "data: [DONE]");
+
+        // Cross-boundary artifact scrubbing strips thoughtSignature and googleapis fileUri:
+        let mut cross = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    { "thought": true, "text": "plan", "thoughtSignature": "sig-secret-123" },
+                    { "fileData": { "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc" } },
+                    { "text": "keep-me" }
+                ]
+            }]
+        });
+        assert!(scrub_cross_boundary_artifacts(&mut cross));
+        let parts = cross["contents"][0]["parts"].as_array().expect("parts");
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].get("thoughtSignature").is_none());
+        assert_eq!(parts[0]["text"], "plan");
+        assert_eq!(parts[1]["text"], "keep-me");
 
         // Sync-disabled models return false so live traffic triggers recovery; User-disabled returns true.
         let mut cfg = BridgeConfig::default();
