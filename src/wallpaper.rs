@@ -44,6 +44,8 @@ struct CdpTarget {
     #[serde(default, rename = "type")]
     kind: String,
     #[serde(default)]
+    title: String,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     web_socket_debugger_url: Option<String>,
@@ -1260,16 +1262,122 @@ pub async fn send_cdp_evaluate(ws_url: &str, expression: &str) -> std::result::R
     Ok(())
 }
 
-fn is_injectable_target_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    !lower.is_empty()
-        && !lower.starts_with("devtools://")
-        && !lower.starts_with("chrome-extension://")
-        && !lower.starts_with("about:")
-        && !lower.starts_with("data:")
+fn is_loopback_http_url(parsed: &Url) -> bool {
+    if parsed.scheme() != "http" || parsed.port().is_none() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
-/// Poll `http://127.0.0.1:{cdp_port}/json/list` and inject `js` into any changed page target.
+fn is_antigravity_bundle_file_url(parsed: &Url) -> bool {
+    if parsed.scheme() != "file" {
+        return false;
+    }
+    let lower_path = parsed.path().to_ascii_lowercase();
+    (lower_path.contains("/resources/app/") || lower_path.contains("/resources/app.asar/"))
+        && (lower_path.ends_with(".html") || lower_path.ends_with(".htm"))
+}
+
+fn same_target_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    if ua.scheme() != ub.scheme() {
+        return false;
+    }
+    match ua.scheme() {
+        "file" => ua.path().eq_ignore_ascii_case(ub.path()),
+        _ => ua.host() == ub.host() && ua.port_or_known_default() == ub.port_or_known_default(),
+    }
+}
+
+fn is_antigravity_title_token(segment: &str) -> bool {
+    const GOOGLE_PREFIX: &str = "google ";
+    const BRAND: &str = "antigravity";
+
+    let mut trimmed = segment.trim();
+    if let Some(gp) = trimmed.get(..GOOGLE_PREFIX.len())
+        && gp.eq_ignore_ascii_case(GOOGLE_PREFIX)
+    {
+        trimmed = trimmed[GOOGLE_PREFIX.len()..].trim_start();
+    }
+
+    let Some(prefix) = trimmed.get(..BRAND.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(BRAND) {
+        return false;
+    }
+    let rest = &trimmed[BRAND.len()..];
+    if rest.is_empty() {
+        return true;
+    }
+    // Allow trailing window qualifiers like "Antigravity [Administrator]" or "Antigravity (WSL)"
+    // while rejecting unrelated titles like "Antigravity Control Panel" or "Antigravity Docs".
+    let after_space = rest.trim_start();
+    rest.len() > after_space.len()
+        && (after_space.starts_with('[') || after_space.starts_with('('))
+}
+
+fn is_antigravity_window_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if is_antigravity_title_token(trimmed) {
+        return true;
+    }
+    for sep in [" - ", " — ", " – ", " | ", " · "] {
+        if let Some((_, suffix)) = trimmed.rsplit_once(sep)
+            && is_antigravity_title_token(suffix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` only for Antigravity Desktop / IDE app shell pages, excluding built-in browser tabs
+/// (external websites, local dev servers, local HTML files, and browser internal pages).
+fn is_injectable_target(target: &CdpTarget, prev_applied_url: Option<&str>) -> bool {
+    if target.kind != "page" {
+        return false;
+    }
+    let trimmed_url = target.url.trim();
+    let Ok(parsed) = Url::parse(trimmed_url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        // VS Code-based Antigravity IDE workbench.
+        "vscode-file" => parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("vscode-app")),
+        // Standalone Antigravity Desktop serves its own UI on an ephemeral loopback HTTP port.
+        "http" => {
+            is_loopback_http_url(&parsed)
+                && (is_antigravity_window_title(&target.title)
+                    || prev_applied_url.is_some_and(|prev| same_target_origin(prev, trimmed_url)))
+        }
+        // Packaged Electron app shell loaded via custom `app://` protocol.
+        "app" => {
+            is_antigravity_window_title(&target.title)
+                || prev_applied_url.is_some_and(|prev| same_target_origin(prev, trimmed_url))
+        }
+        // Packaged Electron workbench HTML under `.../resources/app/...` (excludes user `file://` pages).
+        "file" => {
+            is_antigravity_bundle_file_url(&parsed)
+                && (is_antigravity_window_title(&target.title)
+                    || prev_applied_url.is_some_and(|prev| same_target_origin(prev, trimmed_url)))
+        }
+        _ => false,
+    }
+}
+
+/// Poll `http://127.0.0.1:{cdp_port}/json/list` and inject `js` into any changed Antigravity UI target.
+///
+/// Built-in browser tabs (external websites, local dev servers, local files, etc.) are intentionally skipped.
 ///
 /// # Errors
 /// Returns an error if `/json/list` cannot be reached or decoded.
@@ -1298,7 +1406,8 @@ pub async fn sync_cdp_targets(
     let mut live_ids = std::collections::HashSet::with_capacity(targets.len());
     let mut injected = 0usize;
     for target in targets {
-        if target.kind != "page" || !is_injectable_target_url(&target.url) {
+        let prev_url = applied.get(&target.id).map(|(url, _)| url.as_str());
+        if !is_injectable_target(&target, prev_url) {
             continue;
         }
         let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
@@ -1625,5 +1734,240 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn make_target(id: &str, kind: &str, title: &str, url: &str) -> CdpTarget {
+        CdpTarget {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            url: url.to_owned(),
+            web_socket_debugger_url: Some(format!("ws://127.0.0.1:9222/devtools/page/{id}")),
+        }
+    }
+
+    #[test]
+    fn cdp_target_filter_excludes_builtin_browser_and_allows_antigravity_ui() {
+        // Legitimate Antigravity Desktop & IDE targets.
+        let agy_main = make_target(
+            "AGY1",
+            "page",
+            "Fix Background Image Inject Antigravity - agy-bridge - Antigravity",
+            "http://127.0.0.1:57686/c/71700bd5-d59f-4a99-a531-3d90c5c33350?project=d0ef435d",
+        );
+        assert!(is_injectable_target(&agy_main, None));
+
+        for (title, url) in [
+            ("Antigravity", "http://127.0.0.1:57686/"),
+            ("Google Antigravity", "http://127.0.0.1:57686/"),
+            ("Settings — Antigravity", "http://localhost:57686/settings"),
+            ("Chat - Google Antigravity", "http://[::1]:57686/c/abc"),
+            ("Antigravity [Administrator]", "http://127.0.0.1:57686/"),
+            ("Workspace - Antigravity (WSL)", "http://127.0.0.1:57686/"),
+            (
+                "main.rs - agy-bridge - Antigravity",
+                "vscode-file://vscode-app/c:/Program%20Files/Antigravity/resources/app/out/vs/code/electron-sandbox/workbench/workbench.html",
+            ),
+            (
+                "Antigravity",
+                "file:///C:/Users/Huy/AppData/Local/Programs/Antigravity/resources/app/workbench.html",
+            ),
+            ("Antigravity", "app://antigravity/index.html"),
+        ] {
+            let t = make_target("OK", "page", title, url);
+            assert!(
+                is_injectable_target(&t, None),
+                "expected injectable target for title={title:?}, url={url:?}"
+            );
+        }
+
+        // Continuity for an already-verified Antigravity window when SPA route temporarily changes title.
+        let agy_settings_tmp_title =
+            make_target("AGY1", "page", "Settings", "http://127.0.0.1:57686/settings");
+        assert!(is_injectable_target(
+            &agy_settings_tmp_title,
+            Some("http://127.0.0.1:57686/c/71700bd5")
+        ));
+        // Must NOT carry over continuity to a different port or external origin.
+        let different_port = make_target("AGY1", "page", "Vite App", "http://127.0.0.1:5173/");
+        assert!(!is_injectable_target(
+            &different_port,
+            Some("http://127.0.0.1:57686/c/71700bd5")
+        ));
+        let navigated_external = make_target(
+            "AGY1",
+            "page",
+            "GitHub",
+            "https://github.com/p1ndotdev/CamouManager/actions/runs/50026605183",
+        );
+        assert!(!is_injectable_target(
+            &navigated_external,
+            Some("http://127.0.0.1:57686/c/71700bd5")
+        ));
+
+        // Built-in browser tabs, external sites, local dev servers, and internal views must be rejected.
+        for (kind, title, url) in [
+            (
+                "page",
+                "Release v2.0.2: shared extensions · p1ndotdev/CamouManager · GitHub",
+                "https://github.com/p1ndotdev/CamouManager/actions/runs/50026605183",
+            ),
+            ("page", "Antigravity", "https://antigravity.google/"),
+            ("page", "Google Antigravity", "https://antigravity.google/docs"),
+            ("page", "Antigravity", "http://example.com/"),
+            ("page", "Antigravity", "http://192.168.1.10:8080/"),
+            ("page", "Vite + React", "http://localhost:5173/"),
+            ("page", "Next.js App", "http://127.0.0.1:3000/"),
+            (
+                "page",
+                "agy-bridge — Antigravity Control Panel",
+                "http://127.0.0.1:24190/",
+            ),
+            ("page", "Antigravity Docs", "http://127.0.0.1:4000/"),
+            ("page", "Antigravity", "http://localhost/"),
+            ("page", "Antigravity", "http://127.0.0.1:80/"),
+            ("page", "Antigravity", "file:///C:/Users/Huy/Downloads/test.html"),
+            ("page", "New Tab", "chrome://newtab/"),
+            ("page", "Error", "chrome-error://chromewebdata/"),
+            ("page", "DevTools", "devtools://devtools/bundled/inspector.html"),
+            ("page", "Ext", "chrome-extension://abcdef/popup.html"),
+            ("page", "Webview", "vscode-webview://1234/index.html"),
+            ("page", "Blank", "about:blank"),
+            ("page", "Loading", "data:text/html,<html></html>"),
+            ("page", "Blob", "blob:https://github.com/1234"),
+            ("page", "Tiếng Việt có dấu rất dài", "http://127.0.0.1:3000/"),
+            ("webview", "Antigravity", "http://127.0.0.1:57686/"),
+            ("iframe", "Antigravity", "http://127.0.0.1:57686/"),
+        ] {
+            let t = make_target("BROWSER", kind, title, url);
+            assert!(
+                !is_injectable_target(&t, None),
+                "expected built-in browser / non-UI target to be skipped: kind={kind:?}, title={title:?}, url={url:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_cdp_targets_skips_builtin_browser_tabs_and_injects_antigravity_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let mut ws_paths = Vec::new();
+            // Connection 1: HTTP GET /json/list
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept json/list");
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 512];
+                loop {
+                    let n = sock.read(&mut tmp).await.expect("read http");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = json!([
+                    {
+                        "id": "BROWSER_GH",
+                        "type": "page",
+                        "title": "Release v2.0.2 · GitHub",
+                        "url": "https://github.com/p1ndotdev/CamouManager/actions/runs/50026605183",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/BROWSER_GH")
+                    },
+                    {
+                        "id": "BROWSER_DEV",
+                        "type": "page",
+                        "title": "Vite + React",
+                        "url": "http://127.0.0.1:5173/",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/BROWSER_DEV")
+                    },
+                    {
+                        "id": "LOADING",
+                        "type": "page",
+                        "title": "data:text/html,...",
+                        "url": "data:text/html,<html></html>",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/LOADING")
+                    },
+                    {
+                        "id": "AGY_MAIN",
+                        "type": "page",
+                        "title": "Fix Background - agy-bridge - Antigravity",
+                        "url": "http://127.0.0.1:57686/c/71700bd5",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/AGY_MAIN")
+                    }
+                ])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write list");
+            }
+
+            // Connection 2: WebSocket upgrade should ONLY happen for AGY_MAIN.
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept ws");
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 512];
+                loop {
+                    let n = sock.read(&mut tmp).await.expect("read ws");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("").to_owned();
+                ws_paths.push(first_line);
+
+                let handshake_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+                sock.write_all(handshake_resp.as_bytes())
+                    .await
+                    .expect("write 101");
+
+                let mut hdr = [0_u8; 2];
+                sock.read_exact(&mut hdr).await.expect("hdr");
+                let mut len = usize::from(hdr[1] & 0x7F);
+                if len == 126 {
+                    let mut ext = [0_u8; 2];
+                    sock.read_exact(&mut ext).await.expect("ext16");
+                    len = usize::from(u16::from_be_bytes(ext));
+                }
+                let mut mask = [0_u8; 4];
+                sock.read_exact(&mut mask).await.expect("mask");
+                let mut masked = vec![0_u8; len];
+                sock.read_exact(&mut masked).await.expect("payload");
+
+                let ack_payload = br#"{"id":1,"result":{}}"#;
+                #[allow(clippy::cast_possible_truncation)]
+                let mut ack_frame = vec![0x81, ack_payload.len() as u8];
+                ack_frame.extend_from_slice(ack_payload);
+                let _ = sock.write_all(&ack_frame).await;
+            }
+
+            ws_paths
+        });
+
+        let http = reqwest::Client::new();
+        let mut applied = HashMap::new();
+        let (live, injected) = sync_cdp_targets(&http, port, "window.__wp = 1", 1, &mut applied)
+            .await
+            .expect("sync ok");
+        assert_eq!(live, 1);
+        assert_eq!(injected, 1);
+        assert!(applied.contains_key("AGY_MAIN"));
+        assert!(!applied.contains_key("BROWSER_GH"));
+        assert!(!applied.contains_key("BROWSER_DEV"));
+
+        let ws_paths = server.await.expect("server join");
+        assert_eq!(ws_paths.len(), 1);
+        assert!(ws_paths[0].starts_with("GET /devtools/page/AGY_MAIN "));
     }
 }
