@@ -62,28 +62,35 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            DispatchMessageW, GetMessageW, MSG, TranslateMessage,
         };
         #[expect(
             unsafe_code,
-            reason = "Win32 tray icon requires pumping thread messages via PeekMessageW"
+            reason = "Win32 tray icon requires pumping thread messages via GetMessageW"
         )]
-        // SAFETY: MSG is a plain Win32 C struct where all-zero is a valid initial state before PeekMessageW populates it.
+        // SAFETY: MSG is a plain Win32 C struct where all-zero is a valid initial state before GetMessageW populates it.
         let mut msg: MSG = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
         loop {
             #[expect(
                 unsafe_code,
-                reason = "Win32 tray icon requires pumping thread messages via PeekMessageW"
+                reason = "Blocking GetMessageW avoids idle CPU wakeups while servicing Win32 tray events"
             )]
-            // SAFETY: Non-blocking Win32 message pump on the thread that created the TrayIcon.
-            unsafe {
-                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    TranslateMessage(&raw const msg);
-                    DispatchMessageW(&raw const msg);
-                }
+            // SAFETY: Blocking Win32 message pump on the thread that created the TrayIcon.
+            let got = unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) };
+            if got <= 0 {
+                break;
             }
-            if let Ok(event) = rx.try_recv()
-                && handle_menu_event(
+            #[expect(
+                unsafe_code,
+                reason = "TranslateMessage and DispatchMessageW deliver Win32 menu commands to tray-icon"
+            )]
+            // SAFETY: `msg` was initialized by `GetMessageW` above.
+            unsafe {
+                TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+            while let Ok(event) = rx.try_recv() {
+                if handle_menu_event(
                     &event.id,
                     &open_id,
                     &launch_id,
@@ -92,11 +99,10 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
                     &quit_id,
                     &state,
                     &shutdown,
-                )
-            {
-                break;
+                ) {
+                    return Ok(());
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 
@@ -137,18 +143,24 @@ fn handle_menu_event(
         let url = state.issue_auth_url();
         let _ = open::that(url);
     } else if clicked == launch_id {
-        if let Err(err) = state.launch_antigravity_app() {
-            tracing::error!(error = %err, "tray launch failed");
-        }
+        let launch_state = Arc::clone(state);
+        std::thread::spawn(move || {
+            if let Err(err) = launch_state.launch_antigravity_app() {
+                tracing::error!(error = %err, "tray launch failed");
+            }
+        });
     } else if clicked == toggle_id {
-        let mut cfg = state.config_snapshot();
-        cfg.master_mode = match cfg.master_mode {
-            crate::config::MasterMode::Remote => crate::config::MasterMode::Account,
-            crate::config::MasterMode::Account => crate::config::MasterMode::Remote,
-        };
-        let _ = state.update_config(cfg);
+        if let Err(err) = state.mutate_config(|cfg| {
+            cfg.master_mode = match cfg.master_mode {
+                crate::config::MasterMode::Remote => crate::config::MasterMode::Account,
+                crate::config::MasterMode::Account => crate::config::MasterMode::Remote,
+            };
+            Ok((true, ()))
+        }) {
+            tracing::error!(error = %err, "tray mode toggle failed");
+        }
     } else if clicked == update_id {
-        let url = format!("{}#antigravity", state.issue_auth_url());
+        let url = format!("{}#settings", state.issue_auth_url());
         let _ = open::that(url);
     } else if clicked == quit_id {
         shutdown.notify_waiters();

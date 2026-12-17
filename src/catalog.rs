@@ -93,23 +93,8 @@ const EFFORT_LEVELS: &[(&str, EffortMeta)] = &[
 /// Compute a deterministic, URL-safe catalog slug for a custom model.
 #[must_use]
 pub fn catalog_slug(model: &CustomModelConfig) -> String {
-    let raw = model.id.trim().trim_start_matches("models/");
-    let mut slug = String::with_capacity(raw.len() + 7);
-    slug.push_str("custom-");
-    let mut prev_dash = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            slug.push('-');
-            prev_dash = true;
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
+    let raw = crate::routing::strip_models_prefix(&model.id);
+    format!("custom-{}", sanitize_part(raw))
 }
 
 /// Split a slug like `custom-cpa-claude-opus-5-5-high` into `(group_slug, EffortMeta)`.
@@ -149,29 +134,6 @@ pub fn strip_display_effort(label: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-/// Allocate deterministic placeholder slots (`M334..M365`, then `M800..M1650`) for enabled models.
-#[must_use]
-pub fn allocate_placeholders(
-    models: &[CustomModelConfig],
-    used_upstream_slots: &HashSet<String>,
-) -> HashMap<String, String> {
-    let mut used: HashSet<String> = used_upstream_slots
-        .iter()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .collect();
-    let mut assigned = HashMap::with_capacity(models.len());
-
-    for model in models {
-        if !model.enabled {
-            continue;
-        }
-        if let Some(candidate) = next_free_placeholder(&mut used) {
-            assigned.insert(model.id.clone(), candidate);
-        }
-    }
-    assigned
 }
 
 /// Return `true` for placeholder model IDs ending in `-disabled`.
@@ -961,20 +923,17 @@ fn has_enabled_remote_picker_model(cfg: &BridgeConfig) -> bool {
     })
 }
 
-/// Return `true` when `mirror_remote_catalog` hides a Google-only chat model from Antigravity's
-/// picker because no enabled remote provides an exact 1:1 match and no manual/Account override applies.
+/// Pre-checked helper avoiding repeated `has_enabled_remote_picker_model` scans inside tight loops.
 #[must_use]
-pub fn is_hidden_by_remote_mirror(cfg: &BridgeConfig, model_id: &str) -> bool {
-    if cfg.master_mode != MasterMode::Remote
-        || !cfg.mirror_remote_catalog
-        || !has_enabled_remote_picker_model(cfg)
-    {
+pub fn is_hidden_by_remote_mirror_prechecked(
+    cfg: &BridgeConfig,
+    model_id: &str,
+    mirror_active: bool,
+) -> bool {
+    if !mirror_active {
         return false;
     }
-    let norm = model_id
-        .trim()
-        .trim_start_matches("models/")
-        .to_ascii_lowercase();
+    let norm = crate::routing::strip_models_prefix(model_id).to_ascii_lowercase();
     if norm.is_empty()
         || norm.starts_with("custom-")
         || is_disabled_model_id(&norm)
@@ -990,11 +949,23 @@ pub fn is_hidden_by_remote_mirror(cfg: &BridgeConfig, model_id: &str) -> bool {
         && crate::routing::classify_native_match(cfg, &norm, &decision) == "fallback"
 }
 
+/// Return `true` when remote catalog mirroring is currently active (Remote mode + toggle + >=1 remote picker model).
+#[must_use]
+pub fn is_remote_mirror_active(cfg: &BridgeConfig) -> bool {
+    cfg.master_mode == MasterMode::Remote
+        && cfg.mirror_remote_catalog
+        && has_enabled_remote_picker_model(cfg)
+}
+
+/// Return `true` when `mirror_remote_catalog` hides a Google-only chat model from Antigravity's
+/// picker because no enabled remote provides an exact 1:1 match and no manual/Account override applies.
+#[must_use]
+pub fn is_hidden_by_remote_mirror(cfg: &BridgeConfig, model_id: &str) -> bool {
+    is_hidden_by_remote_mirror_prechecked(cfg, model_id, is_remote_mirror_active(cfg))
+}
+
 fn prune_unmatched_remote_catalog_entries(root: &mut Map<String, Value>, cfg: &BridgeConfig) {
-    if cfg.master_mode != MasterMode::Remote
-        || !cfg.mirror_remote_catalog
-        || !has_enabled_remote_picker_model(cfg)
-    {
+    if !is_remote_mirror_active(cfg) {
         return;
     }
     let pruned_ids: HashSet<String> = root
@@ -1003,7 +974,9 @@ fn prune_unmatched_remote_catalog_entries(root: &mut Map<String, Value>, cfg: &B
         .map(|models_obj| {
             models_obj
                 .iter()
-                .filter(|(id, entry)| !is_entry_disabled(entry) && is_hidden_by_remote_mirror(cfg, id))
+                .filter(|(id, entry)| {
+                    !is_entry_disabled(entry) && is_hidden_by_remote_mirror_prechecked(cfg, id, true)
+                })
                 .map(|(id, _)| id.to_ascii_lowercase())
                 .collect()
         })
@@ -1594,25 +1567,17 @@ fn expand_role_list_with_remotes(
         }
     }
 
-    let mut seen: HashSet<String> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(ToOwned::to_owned)
-        .collect();
-    let mut changed = false;
-    for item in additions {
-        if !item.is_empty() && seen.insert(item.clone()) {
-            arr.push(Value::String(item));
-            changed = true;
-        }
-    }
-    changed
+    append_unique_strings_to_vec(arr, &additions)
 }
 
 fn append_unique_strings(target: Option<&mut Value>, additions: &[String]) -> bool {
     let Some(arr) = target.and_then(Value::as_array_mut) else {
         return false;
     };
+    append_unique_strings_to_vec(arr, additions)
+}
+
+fn append_unique_strings_to_vec(arr: &mut Vec<Value>, additions: &[String]) -> bool {
     let mut seen: HashSet<String> = arr
         .iter()
         .filter_map(Value::as_str)

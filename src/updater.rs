@@ -17,9 +17,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use url::Url;
 
-/// Upstream GitHub repository slug (`owner/repo`).
-pub const GITHUB_REPO: &str = "h2yq2a2g/agy-bridge";
-
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/h2yq2a2g/agy-bridge/releases/latest";
 
 /// Lifecycle state of the auto-updater.
@@ -350,7 +347,9 @@ pub fn cleanup_stale_installers() -> usize {
 /// Spawn periodic non-blocking background update checks (startup + every 6 hours).
 pub fn spawn_background_checks(updater: Arc<Updater>, http: reqwest::Client) {
     tokio::spawn(async move {
-        let removed = cleanup_stale_installers();
+        let removed = tokio::task::spawn_blocking(cleanup_stale_installers)
+            .await
+            .unwrap_or(0);
         if removed > 0 {
             tracing::info!(removed, "cleaned stale agy-bridge installers from temp dir");
         }
@@ -483,33 +482,25 @@ async fn download_to_file(
 
 #[cfg(windows)]
 fn spawn_silent_installer(installer_path: &PathBuf) -> std::result::Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        Command::new(installer_path)
-            .args([
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/CLOSEAPPLICATIONS",
-                "/FORCECLOSEAPPLICATIONS",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("failed to start installer: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = installer_path;
-        Err("in-place installer auto-update is supported on Windows; download from GitHub Releases".to_owned())
-    }
+    Command::new(installer_path)
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/FORCECLOSEAPPLICATIONS",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("failed to start installer: {e}"))?;
+    Ok(())
 }
 
 fn select_windows_installer(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {

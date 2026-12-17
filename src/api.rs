@@ -9,7 +9,8 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Response, StatusCode, header};
+use axum::http::{HeaderMap, Request, Response, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect};
 use futures_util::stream;
 use rust_embed::RustEmbed;
@@ -18,12 +19,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::AppState;
-use crate::antigravity::detect_status;
-use crate::catalog::{is_background_model, is_hidden_by_remote_mirror};
+use crate::antigravity::{detect_status, detect_status_without_log};
+use crate::catalog::{
+    is_background_model, is_hidden_by_remote_mirror_prechecked, is_remote_mirror_active,
+};
 use crate::wallpaper;
 use crate::config::{
-    AuthStyle, BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, ModelDisableReason,
-    RemoteConfig, RouteTarget,
+    BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, ModelDisableReason, RemoteConfig,
+    RouteTarget,
 };
 use crate::proxy::is_loopback_host;
 use crate::routing::{
@@ -35,6 +38,7 @@ use crate::routing::{
 struct WebAssets;
 
 const SESSION_COOKIE: &str = "agy_bridge_session";
+const SESSION_COOKIE_PREFIX: &str = "agy_bridge_session=";
 
 /// Query params for one-time `/auth?code=...` browser login.
 #[derive(Debug, Deserialize)]
@@ -129,6 +133,21 @@ pub async fn serve_favicon(headers: HeaderMap) -> Response<Body> {
     serve_ui(headers, Some(Path("icon.svg".to_owned()))).await
 }
 
+fn ui_asset_mime(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 /// Serve embedded static files under `/ui/` and `/ui/{*path}`.
 pub async fn serve_ui(
     headers: HeaderMap,
@@ -141,23 +160,35 @@ pub async fn serve_ui(
         Some(Path(p)) if !p.is_empty() => p,
         _ => "index.html".to_owned(),
     };
-    let Some(file) = WebAssets::get(&asset_path).or_else(|| WebAssets::get("index.html")) else {
-        return api_error(StatusCode::NOT_FOUND, "ui asset missing");
+    let (resolved_name, file) = match WebAssets::get(&asset_path) {
+        Some(f) => (asset_path.as_str(), f),
+        None => match WebAssets::get("index.html") {
+            Some(f) => ("index.html", f),
+            None => return api_error(StatusCode::NOT_FOUND, "ui asset missing"),
+        },
     };
-    let mime = mime_guess::from_path(&asset_path).first_or_octet_stream();
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CONTENT_TYPE, ui_asset_mime(resolved_name))
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(file.data.into_owned()))
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "asset response error"))
 }
 
-/// `GET /api/config` — return redacted config + current runtime status.
-pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
+/// Axum middleware enforcing loopback Host, Origin, and session cookie on all `/api/*` routes.
+pub async fn control_plane_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    if let Some(err) = verify_control_plane(&state, req.headers()) {
         return err;
     }
+    next.run(req).await
+}
+
+/// `GET /api/config` — return redacted config + current runtime status.
+pub async fn get_config(State(state): State<Arc<AppState>>) -> Response<Body> {
     let cfg = state.config_snapshot();
     Json(cfg.redacted()).into_response()
 }
@@ -165,22 +196,20 @@ pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 /// `PUT /api/config` — validate, encrypt secrets, persist atomically, and hot-reload in memory.
 pub async fn put_config(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(incoming): Json<BridgeConfig>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let res = state.mutate_config(move |current| {
-        let mut next = incoming;
-        let visual_changed =
-            next.wallpaper != current.wallpaper || next.chat_effects != current.chat_effects;
-        let auto_hook_changed = next.auto_hook_antigravity != current.auto_hook_antigravity;
-        ConfigStore::merge_preserved_secrets(&mut next, current);
-        reconcile_model_disable_reasons(&mut next, current);
-        *current = next;
-        Ok((true, (visual_changed, auto_hook_changed)))
-    });
+    let res = state
+        .mutate_config_async(move |current| {
+            let mut next = incoming;
+            let visual_changed =
+                next.wallpaper != current.wallpaper || next.chat_effects != current.chat_effects;
+            let auto_hook_changed = next.auto_hook_antigravity != current.auto_hook_antigravity;
+            ConfigStore::merge_preserved_secrets(&mut next, current);
+            reconcile_model_disable_reasons(&mut next, current);
+            *current = next;
+            Ok((true, (visual_changed, auto_hook_changed)))
+        })
+        .await;
     let (visual_changed, auto_hook_changed) = match res {
         Ok(flags) => flags,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
@@ -197,72 +226,50 @@ pub async fn put_config(
 /// `POST /api/mode` — instant global `Account` ↔ `Remote` toggle.
 pub async fn set_mode(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<ModePayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    if let Err(err) = state.mutate_config(|cfg| {
-        cfg.master_mode = payload.master_mode;
-        Ok((true, ()))
-    }) {
+    let mode = payload.master_mode;
+    if let Err(err) = state
+        .mutate_config_async(move |cfg| {
+            cfg.master_mode = mode;
+            Ok((true, ()))
+        })
+        .await
+    {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
-    Json(json!({ "masterMode": payload.master_mode })).into_response()
+    Json(json!({ "masterMode": mode })).into_response()
 }
 
 /// `POST /api/rules/{id}/target` — instant per-rule `Account` ↔ `Remote` switch.
 pub async fn set_rule_target(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(rule_id): Path<String>,
     Json(payload): Json<RuleTargetPayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let res = state.mutate_config(|cfg| {
-        let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == rule_id) else {
-            return Ok((false, false));
-        };
-        rule.target = payload.target;
-        if let Some(ref target_model_id) = payload.target_model_id {
-            rule.target_model_id = if target_model_id.trim().is_empty() {
-                None
-            } else {
-                Some(target_model_id.clone())
+    let res = state
+        .mutate_config_async(move |cfg| {
+            let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == rule_id) else {
+                return Ok((false, false));
             };
-        }
-        if let Some(enabled) = payload.enabled {
-            rule.enabled = enabled;
-        }
-        Ok((true, true))
-    });
+            rule.target = payload.target;
+            if let Some(ref target_model_id) = payload.target_model_id {
+                rule.target_model_id = if target_model_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(target_model_id.clone())
+                };
+            }
+            if let Some(enabled) = payload.enabled {
+                rule.enabled = enabled;
+            }
+            Ok((true, true))
+        })
+        .await;
     match res {
         Ok(false) => api_error(StatusCode::NOT_FOUND, "rule not found"),
         Ok(true) => Json(state.config_snapshot().redacted()).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
-    }
-}
-
-/// `POST /api/remotes/{id}/fetch` — discover available Gemini models from a configured remote.
-pub async fn fetch_remote_models(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let cfg = state.config_snapshot();
-    let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
-        return api_error(StatusCode::NOT_FOUND, "remote not found");
-    };
-
-    match query_remote_models(&state.http, &remote, state.bound_port()).await {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
-        Err(err) => api_error(StatusCode::BAD_GATEWAY, &err),
     }
 }
 
@@ -435,15 +442,16 @@ fn merge_discovered_models(
 /// returning `(stats, fetched_any_non_empty)` so callers can distinguish transient failures from
 /// healthy syncs.
 pub async fn sync_all_enabled_remotes_detailed(
-    state: &AppState,
+    state: &Arc<AppState>,
     reason: &str,
     timeout: Duration,
 ) -> (SyncMergeStats, bool) {
     let remotes: Vec<RemoteConfig> = state
         .config_snapshot()
         .remotes
-        .into_iter()
+        .iter()
         .filter(|r| r.enabled && !r.base_url.trim().is_empty())
+        .cloned()
         .collect();
     if remotes.is_empty() {
         return (SyncMergeStats::default(), false);
@@ -471,21 +479,23 @@ pub async fn sync_all_enabled_remotes_detailed(
     }
 
     let fetched_any = batches.iter().any(|(_, discovered)| !discovered.is_empty());
-    let res = state.mutate_config(|next| {
-        let mut total = SyncMergeStats::default();
-        for (remote_id, discovered) in &batches {
-            // Skip remotes that were deleted or disabled while the fetch was in flight.
-            if !next.remotes.iter().any(|r| r.id == *remote_id && r.enabled) {
-                continue;
+    let res = state
+        .mutate_config_async(move |next| {
+            let mut total = SyncMergeStats::default();
+            for (remote_id, discovered) in &batches {
+                // Skip remotes that were deleted or disabled while the fetch was in flight.
+                if !next.remotes.iter().any(|r| r.id == *remote_id && r.enabled) {
+                    continue;
+                }
+                let stats = merge_discovered_models(next, remote_id, discovered, false);
+                total.added += stats.added;
+                total.reenabled += stats.reenabled;
+                total.updated += stats.updated;
+                total.disabled += stats.disabled;
             }
-            let stats = merge_discovered_models(next, remote_id, discovered, false);
-            total.added += stats.added;
-            total.reenabled += stats.reenabled;
-            total.updated += stats.updated;
-            total.disabled += stats.disabled;
-        }
-        Ok((total.has_changes(), total))
-    });
+            Ok((total.has_changes(), total))
+        })
+        .await;
 
     let total = match res {
         Ok(total) => {
@@ -498,46 +508,23 @@ pub async fn sync_all_enabled_remotes_detailed(
                     disabled = total.disabled,
                     "auto-synced remote models"
                 );
-                state.logs.push(
-                    "bridge",
-                    "INFO",
-                    &format!(
-                        "auto-sync ({reason}) added {}, re-enabled {}, updated {}, disabled {} remote model(s)",
-                        total.added, total.reenabled, total.updated, total.disabled
-                    ),
-                );
             }
             total
         }
         Err(err) => {
             tracing::warn!(reason, error = %err, "auto-sync failed to persist updated config");
-            state.logs.push(
-                "bridge",
-                "WARN",
-                &format!("auto-sync ({reason}) failed to persist config: {err}"),
-            );
             SyncMergeStats::default()
         }
     };
     (total, fetched_any)
 }
 
-/// Fetch and merge models from all enabled remotes using a custom request timeout,
-/// updating metadata on saved models without overwriting user settings.
-pub async fn sync_all_enabled_remotes_with_timeout(
-    state: &AppState,
-    reason: &str,
-    timeout: Duration,
-) -> SyncMergeStats {
-    sync_all_enabled_remotes_detailed(state, reason, timeout)
+/// Fetch and merge models from all enabled remotes without overwriting existing model settings.
+#[cfg(test)]
+pub async fn sync_all_enabled_remotes(state: &Arc<AppState>, reason: &str) -> usize {
+    sync_all_enabled_remotes_detailed(state, reason, Duration::from_secs(15))
         .await
         .0
-}
-
-/// Fetch and merge models from all enabled remotes without overwriting existing model settings.
-pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
-    sync_all_enabled_remotes_with_timeout(state, reason, Duration::from_secs(15))
-        .await
         .added
 }
 
@@ -545,12 +532,8 @@ pub async fn sync_all_enabled_remotes(state: &AppState, reason: &str) -> usize {
 /// recovering sync-disabled/legacy models while preserving explicit user disables and overrides.
 pub async fn sync_remote_models(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(remote_id): Path<String>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
         return api_error(StatusCode::NOT_FOUND, "remote not found");
@@ -560,14 +543,17 @@ pub async fn sync_remote_models(
         Ok(models) => models,
         Err(err) => return api_error(StatusCode::BAD_GATEWAY, &err),
     };
+    let discovered_len = discovered.len();
 
-    let res = state.mutate_config(|next| {
-        if !next.remotes.iter().any(|r| r.id == remote_id) {
-            return Ok((false, None));
-        }
-        let stats = merge_discovered_models(next, &remote_id, &discovered, true);
-        Ok((true, Some(stats)))
-    });
+    let res = state
+        .mutate_config_async(move |next| {
+            if !next.remotes.iter().any(|r| r.id == remote_id) {
+                return Ok((false, None));
+            }
+            let stats = merge_discovered_models(next, &remote_id, &discovered, true);
+            Ok((true, Some(stats)))
+        })
+        .await;
     let stats = match res {
         Ok(Some(stats)) => stats,
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "remote not found"),
@@ -580,7 +566,7 @@ pub async fn sync_remote_models(
         "reenabled": stats.reenabled,
         "updated": stats.updated,
         "disabled": stats.disabled,
-        "total": discovered.len()
+        "total": discovered_len
     }))
     .into_response()
 }
@@ -588,12 +574,8 @@ pub async fn sync_remote_models(
 /// `POST /api/remotes/{id}/test` — test connectivity and authentication against a remote.
 pub async fn test_remote(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(remote_id): Path<String>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
         return api_error(StatusCode::NOT_FOUND, "remote not found");
@@ -606,12 +588,10 @@ pub async fn test_remote(
 
 /// `GET /api/native-models` — list native Antigravity models observed from catalog & traffic
 /// along with their live resolved routing target (`Account` vs `Remote` + exact matched model).
-pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn get_native_models(State(state): State<Arc<AppState>>) -> Response<Body> {
     let cfg = state.config_snapshot();
     let observed = state.traffic.native_models_snapshot();
+    let mirror_active = is_remote_mirror_active(&cfg);
     let rows: Vec<Value> = observed
         .into_iter()
         .map(|item| {
@@ -619,7 +599,8 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
             let has_exact_remote = has_exact_remote_model(&cfg, &item.id);
             let match_status = classify_native_match(&cfg, &item.id, &decision);
             let has_exact_rule = has_enabled_exact_rule(&cfg, &item.id);
-            let hidden_in_picker = is_hidden_by_remote_mirror(&cfg, &item.id);
+            let hidden_in_picker =
+                is_hidden_by_remote_mirror_prechecked(&cfg, &item.id, mirror_active);
             let (resolved_target, resolved_model, resolved_model_id, matched_rule) = match decision {
                 RouteDecision::Account { matched_rule } => {
                     ("account", "google_account".to_owned(), None, matched_rule)
@@ -654,83 +635,57 @@ pub async fn get_native_models(State(state): State<Arc<AppState>>, headers: Head
 }
 
 /// `GET /api/traffic` — return aggregate counters and recent prompt-free request events.
-pub async fn get_traffic(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn get_traffic(State(state): State<Arc<AppState>>) -> Response<Body> {
     let (stats, events) = state.traffic.snapshot();
     Json(json!({ "stats": stats, "events": events })).into_response()
 }
 
 /// `DELETE /api/traffic` — clear recent traffic rows.
-pub async fn clear_traffic(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn clear_traffic(State(state): State<Arc<AppState>>) -> Response<Body> {
     state.traffic.clear();
     Json(json!({ "ok": true })).into_response()
 }
 
 /// Query params for `GET /api/logs`.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogsQuery {
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub since_id: Option<u64>,
 }
 
 /// `GET /api/logs` — return captured `agy-bridge` and `Antigravity` console log lines.
 pub async fn get_logs(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(query): Query<LogsQuery>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let entries = state.logs.snapshot(query.source.as_deref());
+    let entries = state
+        .logs
+        .snapshot_since(query.source.as_deref(), query.since_id);
     Json(json!({ "entries": entries })).into_response()
 }
 
 /// `DELETE /api/logs` — clear captured runtime logs.
-pub async fn clear_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn clear_logs(State(state): State<Arc<AppState>>) -> Response<Body> {
     state.logs.clear();
     Json(json!({ "ok": true })).into_response()
 }
 
 /// `GET /api/update` — return cached auto-update status.
-pub async fn get_update_status(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Response<Body> {
     Json(state.updater.snapshot()).into_response()
 }
 
 /// `POST /api/update/check` — query GitHub Releases immediately for a newer version.
-pub async fn check_update(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn check_update(State(state): State<Arc<AppState>>) -> Response<Body> {
     let status = state.updater.check_now(&state.http).await;
     Json(status).into_response()
 }
 
 /// `POST /api/update/install` — download and run the silent installer, then shut down for upgrade.
-pub async fn install_update(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn install_update(State(state): State<Arc<AppState>>) -> Response<Body> {
     match state
         .updater
         .install_latest(&state.http, state.shutdown_handle())
@@ -742,13 +697,22 @@ pub async fn install_update(
 }
 
 /// `GET /api/antigravity` — inspect local Antigravity Desktop install and live hook telemetry.
-pub async fn get_antigravity(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn get_antigravity(State(state): State<Arc<AppState>>) -> Response<Body> {
     let cfg = state.config_snapshot();
-    let mut status = detect_status(cfg.antigravity_resources.as_deref(), &state.proxy_url());
     let live = state.live_antigravity_snapshot();
+    let explicit_res = cfg.antigravity_resources.clone();
+    let proxy_url = state.proxy_url();
+    let live_running = live.running;
+    let mut status = tokio::task::spawn_blocking(move || {
+        if live_running {
+            detect_status_without_log(explicit_res.as_deref(), &proxy_url)
+        } else {
+            detect_status(explicit_res.as_deref(), &proxy_url)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| detect_status_without_log(cfg.antigravity_resources.as_deref(), &state.proxy_url()));
+
     status.running = live.running;
     status.pid = live.pid;
     status.hook_state = live.hook_state;
@@ -766,10 +730,7 @@ pub async fn get_antigravity(State(state): State<Arc<AppState>>, headers: Header
 }
 
 /// `POST /api/antigravity/launch` — launch Antigravity Desktop with 0-patch proxy env vars and CDP.
-pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn launch_antigravity(State(state): State<Arc<AppState>>) -> Response<Body> {
     let launch_state = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app()).await {
         Ok(Ok(exe)) => {
@@ -790,13 +751,7 @@ pub async fn launch_antigravity(State(state): State<Arc<AppState>>, headers: Hea
 
 /// `POST /api/antigravity/wsl/mirrored` — write `networkingMode=mirrored` to `%USERPROFILE%\.wslconfig`
 /// and shut down WSL so WSL2 distros can reach `agy-bridge` on `127.0.0.1`.
-pub async fn enable_wsl_mirrored(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn enable_wsl_mirrored(State(state): State<Arc<AppState>>) -> Response<Body> {
     match tokio::task::spawn_blocking(|| {
         let res = crate::antigravity::enable_wsl_mirrored(true)?;
         let wsl = crate::antigravity::detect_wsl_status();
@@ -831,13 +786,7 @@ pub async fn enable_wsl_mirrored(
 }
 
 /// `GET /api/ssh/hosts` — list SSH hosts discovered from Antigravity recent hosts and `~/.ssh/config`.
-pub async fn list_ssh_hosts(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn list_ssh_hosts(State(state): State<Arc<AppState>>) -> Response<Body> {
     let cfg = state.config_snapshot();
     match tokio::task::spawn_blocking(move || crate::remote_ssh::list_ssh_hosts(&cfg)).await {
         Ok(list) => Json(list).into_response(),
@@ -851,12 +800,8 @@ pub async fn list_ssh_hosts(
 /// `POST /api/ssh/probe` — inspect a remote Linux SSH host over OpenSSH.
 pub async fn probe_ssh_host(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<SshHostPayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let port = payload
         .port
         .filter(|&p| p > 0)
@@ -868,12 +813,8 @@ pub async fn probe_ssh_host(
 /// `POST /api/ssh/install` — install Linux `agy-bridge`, sync config, start daemon, and hook env on a remote SSH host.
 pub async fn install_ssh_host(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<SshHostPayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let port = payload.port.filter(|&p| p > 0).unwrap_or(cfg.server.port);
     match crate::remote_ssh::install_ssh_host(
@@ -906,12 +847,8 @@ pub async fn install_ssh_host(
 /// `POST /api/ssh/sync` — push latest local config to an installed remote SSH host and restart remote `agy-bridge`.
 pub async fn sync_ssh_host(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<SshHostPayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let port = payload.port.filter(|&p| p > 0).unwrap_or(cfg.server.port);
     match crate::remote_ssh::sync_ssh_host_config(&cfg, &payload.host, port, payload.restart_ls)
@@ -935,12 +872,8 @@ pub async fn sync_ssh_host(
 /// `POST /api/ssh/uninstall` — stop remote `agy-bridge`, remove env hooks, and delete binary on a remote SSH host.
 pub async fn uninstall_ssh_host(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<SshHostPayload>,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let port = payload
         .port
         .filter(|&p| p > 0)
@@ -971,21 +904,26 @@ pub async fn upload_wallpaper(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let filename =
-        match wallpaper::save_wallpaper_bytes(state.data_dir(), content_type_header(&headers), &body)
-        {
-            Ok(name) => name,
-            Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
-        };
+    let dir = state.data_dir().to_path_buf();
+    let ct = content_type_header(&headers).to_owned();
+    let filename = match tokio::task::spawn_blocking(move || {
+        wallpaper::save_wallpaper_bytes(&dir, &ct, &body)
+    })
+    .await
+    {
+        Ok(Ok(name)) => name,
+        Ok(Err(err)) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
 
-    if let Err(err) = state.mutate_config(|cfg| {
-        cfg.wallpaper.filename = Some(filename.clone());
-        cfg.wallpaper.enabled = true;
-        Ok((true, ()))
-    }) {
+    if let Err(err) = state
+        .mutate_config_async(move |cfg| {
+            cfg.wallpaper.filename = Some(filename);
+            cfg.wallpaper.enabled = true;
+            Ok((true, ()))
+        })
+        .await
+    {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_wallpaper_file_rev();
@@ -998,20 +936,26 @@ pub async fn upload_mascot(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let filename =
-        match wallpaper::save_mascot_bytes(state.data_dir(), content_type_header(&headers), &body) {
-            Ok(name) => name,
-            Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
-        };
+    let dir = state.data_dir().to_path_buf();
+    let ct = content_type_header(&headers).to_owned();
+    let filename = match tokio::task::spawn_blocking(move || {
+        wallpaper::save_mascot_bytes(&dir, &ct, &body)
+    })
+    .await
+    {
+        Ok(Ok(name)) => name,
+        Ok(Err(err)) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
 
-    if let Err(err) = state.mutate_config(|cfg| {
-        cfg.chat_effects.mascot_filename = Some(filename.clone());
-        cfg.chat_effects.mascot_enabled = true;
-        Ok((true, ()))
-    }) {
+    if let Err(err) = state
+        .mutate_config_async(move |cfg| {
+            cfg.chat_effects.mascot_filename = Some(filename);
+            cfg.chat_effects.mascot_enabled = true;
+            Ok((true, ()))
+        })
+        .await
+    {
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_mascot_file_rev();
@@ -1019,19 +963,23 @@ pub async fn upload_mascot(
 }
 
 /// `DELETE /api/mascot` — remove the stored chat mascot and disable the overlay.
-pub async fn delete_mascot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let old_file = match state.mutate_config(|cfg| {
-        let old = cfg.chat_effects.mascot_filename.take();
-        cfg.chat_effects.mascot_enabled = false;
-        Ok((true, old))
-    }) {
+pub async fn delete_mascot(State(state): State<Arc<AppState>>) -> Response<Body> {
+    let old_file = match state
+        .mutate_config_async(|cfg| {
+            let old = cfg.chat_effects.mascot_filename.take();
+            cfg.chat_effects.mascot_enabled = false;
+            Ok((true, old))
+        })
+        .await
+    {
         Ok(old) => old,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    wallpaper::delete_mascot_file(state.data_dir(), old_file.as_deref());
+    let dir = state.data_dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        wallpaper::delete_mascot_file(&dir, old_file.as_deref());
+    })
+    .await;
     state.bump_mascot_file_rev();
     Json(state.config_snapshot().redacted()).into_response()
 }
@@ -1049,9 +997,6 @@ pub async fn upload_blurred_wallpaper(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let is_static = cfg
         .wallpaper
@@ -1064,34 +1009,41 @@ pub async fn upload_blurred_wallpaper(
             "pre-rendered blur only applies to static image wallpapers",
         );
     }
-    match wallpaper::save_blurred_wallpaper_bytes(
-        state.data_dir(),
-        query.px,
-        content_type_header(&headers),
-        &body,
-    ) {
-        Ok(filename) => {
+    let dir = state.data_dir().to_path_buf();
+    let ct = content_type_header(&headers).to_owned();
+    let px = query.px;
+    match tokio::task::spawn_blocking(move || {
+        wallpaper::save_blurred_wallpaper_bytes(&dir, px, &ct, &body)
+    })
+    .await
+    {
+        Ok(Ok(filename)) => {
             state.bump_wallpaper_rev();
             Json(json!({ "ok": true, "filename": filename })).into_response()
         }
-        Err(err) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
 /// `DELETE /api/wallpaper` — remove the stored background image/video and disable the overlay.
-pub async fn delete_wallpaper(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
-    let old_file = match state.mutate_config(|cfg| {
-        let old = cfg.wallpaper.filename.take();
-        cfg.wallpaper.enabled = false;
-        Ok((true, old))
-    }) {
+pub async fn delete_wallpaper(State(state): State<Arc<AppState>>) -> Response<Body> {
+    let old_file = match state
+        .mutate_config_async(|cfg| {
+            let old = cfg.wallpaper.filename.take();
+            cfg.wallpaper.enabled = false;
+            Ok((true, old))
+        })
+        .await
+    {
         Ok(old) => old,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    wallpaper::delete_wallpaper_file(state.data_dir(), old_file.as_deref());
+    let dir = state.data_dir().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        wallpaper::delete_wallpaper_file(&dir, old_file.as_deref());
+    })
+    .await;
     state.bump_wallpaper_file_rev();
     Json(state.config_snapshot().redacted()).into_response()
 }
@@ -1249,9 +1201,6 @@ fn configured_mascot_path(
 
 /// `GET /api/wallpaper/image` — serve the saved wallpaper image/video for Web UI preview.
 pub async fn get_wallpaper_image(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let Some((path, mime)) = configured_wallpaper_path(cfg.wallpaper.filename.as_deref(), state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1261,9 +1210,6 @@ pub async fn get_wallpaper_image(State(state): State<Arc<AppState>>, headers: He
 
 /// `GET /api/mascot/image` — serve the saved mascot image/video for Web UI preview.
 pub async fn get_mascot_image(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
     let cfg = state.config_snapshot();
     let Some((path, mime)) = configured_mascot_path(cfg.chat_effects.mascot_filename.as_deref(), state.data_dir()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1296,10 +1242,7 @@ pub async fn serve_wallpaper_media(
 }
 
 /// `GET /api/export` — export configuration JSON with all API keys stripped.
-pub async fn export_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, &headers) {
-        return err;
-    }
+pub async fn export_config(State(state): State<Arc<AppState>>) -> Response<Body> {
     Json(state.config_snapshot().export_safe()).into_response()
 }
 
@@ -1330,32 +1273,7 @@ async fn query_remote_models_with_timeout(
         return Err("refused proxy self-loop targeting agy-bridge's own listening port".to_owned());
     }
 
-    let is_google = crate::proxy::is_google_api_url(&remote.base_url);
-    let mut req = client.get(&list_url).timeout(timeout);
-    if !remote.api_key.trim().is_empty() {
-        match remote.auth_style {
-            AuthStyle::GoogApiKey => req = req.header("x-goog-api-key", remote.api_key.trim()),
-            AuthStyle::Bearer => {
-                req = req.header("authorization", format!("Bearer {}", remote.api_key.trim()));
-            }
-        }
-    }
-    let mut has_bridge_client_hdr = false;
-    for (k, v) in &remote.custom_headers {
-        let key = k.trim();
-        if !key.is_empty() {
-            if key.eq_ignore_ascii_case("x-agy-bridge-client") {
-                has_bridge_client_hdr = true;
-            }
-            req = req.header(key, v.trim());
-        }
-    }
-    if !is_google && !has_bridge_client_hdr {
-        req = req.header(
-            "x-agy-bridge-client",
-            concat!("agy-bridge/", env!("CARGO_PKG_VERSION")),
-        );
-    }
+    let req = crate::proxy::apply_remote_headers(client.get(&list_url).timeout(timeout), remote, None);
 
     let resp = req
         .send()
@@ -1474,14 +1392,14 @@ fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Respons
         .is_some_and(|raw| {
             raw.split(';').any(|part| {
                 part.trim()
-                    .strip_prefix(&format!("{SESSION_COOKIE}="))
+                    .strip_prefix(SESSION_COOKIE_PREFIX)
                     .is_some_and(|tok| state.verify_session(tok))
             })
         });
     if !cookie_ok {
         return Some(api_error(
             StatusCode::UNAUTHORIZED,
-            "open config from system tray or `agy-bridge open` to authenticate",
+            "open config from system tray or relaunch agy-bridge to authenticate",
         ));
     }
     None

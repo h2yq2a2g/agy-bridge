@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::AppState;
+use crate::{AppState, CLOUD_CODE_DAILY, CLOUD_CODE_PROD};
 use crate::catalog::{
     extract_native_catalog_models, extract_native_upstream_slots, is_background_model,
     merge_catalog_with_icons, merge_orchestrator_roles,
@@ -22,8 +22,6 @@ use crate::catalog::{
 use crate::config::{AuthStyle, BridgeConfig, ModelDisableReason, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route};
 
-const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
-const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AICODE_ORIGIN: &str = "https://aicode.googleapis.com";
 const GEMINI_PUBLIC_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 /// Maximum buffered JSON / SSE line payload (`32 MiB`).
@@ -31,23 +29,30 @@ pub const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 1024 * 1024;
 const BRIDGE_CLIENT_HEADER: &str = concat!("agy-bridge/", env!("CARGO_PKG_VERSION"));
 
+#[derive(serde::Deserialize)]
+struct EnvelopeProbe {
+    #[serde(default)]
+    response: Option<serde::de::IgnoredAny>,
+}
+
 /// Top-level fallback handler that routes Cloud Code, AICode, and Gemini wire requests.
 pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
     if !is_loopback_host(req.headers()) {
         return json_error(StatusCode::FORBIDDEN, "forbidden host header");
     }
 
-    let method = req.method().clone();
-    let uri = req.uri().clone();
-    let path = uri.path().to_owned();
+    let (parts, req_body) = req.into_parts();
+    let method = parts.method;
+    let uri = parts.uri;
+    let headers = parts.headers;
+    let path = uri.path();
     let path_and_query = uri
         .path_and_query()
-        .map_or_else(|| path.clone(), |pq| pq.as_str().to_owned());
-    let headers = req.headers().clone();
+        .map_or(path, axum::http::uri::PathAndQuery::as_str);
 
     let body_bytes = match tokio::time::timeout(
         Duration::from_secs(30),
-        axum::body::to_bytes(req.into_body(), MAX_JSON_BODY),
+        axum::body::to_bytes(req_body, MAX_JSON_BODY),
     )
     .await
     {
@@ -59,22 +64,22 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     let started = Instant::now();
 
     // 1. Cloud Code routes (/v1internal:...)
-    if is_cloud_code_path(&path) {
+    if is_cloud_code_path(path) {
         if method == Method::POST && path == "/v1internal:fetchAvailableModels" {
-            return handle_cloud_code_catalog(state, &method, &path_and_query, &headers, body_bytes, started).await;
+            return handle_cloud_code_catalog(state, &method, path_and_query, &headers, body_bytes, started).await;
         }
         if method == Method::POST && path == "/v1internal:loadCodeAssist" {
-            return handle_cloud_code_load_assist(state, &method, &path_and_query, &headers, body_bytes, started).await;
+            return handle_cloud_code_load_assist(state, &method, path_and_query, &headers, body_bytes, started).await;
         }
         if method == Method::POST && path == "/v1internal:countTokens" {
-            return handle_count_tokens(state, &path_and_query, None, &headers, body_bytes, true, started).await;
+            return handle_count_tokens(state, path_and_query, None, &headers, body_bytes, true).await;
         }
         if method == Method::POST && path == "/v1internal:listExperiments" {
             state.traffic.set_detected_route("cloud_code");
             return handle_experiments_mutate(
                 state,
                 &method,
-                &path_and_query,
+                path_and_query,
                 &headers,
                 body_bytes,
                 &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD],
@@ -87,12 +92,14 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         {
             let is_stream = path.contains("streamGenerateContent")
                 || uri.query().is_some_and(|q| q.contains("alt=sse"));
-            return handle_cloud_code_generation(
+            return handle_generation(
                 state,
-                &path_and_query,
+                path_and_query,
+                None,
                 &headers,
                 body_bytes,
                 is_stream,
+                true,
                 started,
             )
             .await;
@@ -108,24 +115,23 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         return passthrough_upstreams(
             &state,
             &method,
-            &path_and_query,
+            path_and_query,
             &headers,
             body_bytes,
             &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD],
-            started,
             "cloud_code",
         )
         .await;
     }
 
     // 2. AICode routes (/v1alpha:..., /v1main:..., /v1beta:...)
-    if is_aicode_path(&path) {
+    if is_aicode_path(path) {
         state.traffic.set_detected_route("aicode");
         if path.ends_with(":fetchConfig") {
             return handle_experiments_mutate(
                 state,
                 &method,
-                &path_and_query,
+                path_and_query,
                 &headers,
                 body_bytes,
                 &[AICODE_ORIGIN],
@@ -142,11 +148,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         return passthrough_upstreams(
             &state,
             &method,
-            &path_and_query,
+            path_and_query,
             &headers,
             body_bytes,
             &[AICODE_ORIGIN],
-            started,
             "aicode",
         )
         .await;
@@ -154,30 +159,30 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
 
     // 3. Standard Gemini API routes (/v1beta/models/...)
     if method == Method::POST
-        && let Some((model_name, action)) = parse_standard_gemini_action(&path)
+        && let Some((model_name, action)) = parse_standard_gemini_action(path)
     {
         if action == "countTokens" {
             return handle_count_tokens(
                 state,
-                &path_and_query,
+                path_and_query,
                 Some(&model_name),
                 &headers,
                 body_bytes,
                 false,
-                started,
             )
             .await;
         }
         if action == "streamGenerateContent" || action == "generateContent" {
             let is_stream = action == "streamGenerateContent"
                 || uri.query().is_some_and(|q| q.contains("alt=sse"));
-            return handle_standard_gemini_generation(
+            return handle_generation(
                 state,
-                &path_and_query,
-                &model_name,
+                path_and_query,
+                Some(&model_name),
                 &headers,
                 body_bytes,
                 is_stream,
+                false,
                 started,
             )
             .await;
@@ -188,11 +193,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         return passthrough_upstreams(
             &state,
             &method,
-            &path_and_query,
+            path_and_query,
             &headers,
             body_bytes,
             &[GEMINI_PUBLIC_ORIGIN],
-            started,
             "gemini",
         )
         .await;
@@ -232,7 +236,7 @@ async fn handle_cloud_code_catalog(
     let resp = match upstream_res {
         Ok((resp, origin)) => {
             if resp.status().is_success() {
-                state.set_preferred_cloud_code(origin);
+                state.set_preferred_cloud_code(&origin);
             }
             resp
         }
@@ -370,7 +374,7 @@ async fn handle_cloud_code_load_assist(
             let status = resp.status();
             let resp_headers = resp.headers().clone();
             if status.is_success() {
-                state.set_preferred_cloud_code(origin);
+                state.set_preferred_cloud_code(&origin);
                 let raw = match read_decompressed(resp).await {
                     Ok(b) => b,
                     Err(err) => {
@@ -467,10 +471,11 @@ async fn handle_experiments_mutate(
     started: Instant,
 ) -> Response<Body> {
     let cfg = state.config_snapshot();
-    let upstreams: Vec<String> = if default_upstreams.len() > 1 {
-        state.cloud_code_upstreams()
+    let cc_upstreams = state.cloud_code_upstreams();
+    let upstreams: &[&str] = if default_upstreams.len() > 1 {
+        &cc_upstreams
     } else {
-        default_upstreams.iter().map(|s| (*s).to_owned()).collect()
+        default_upstreams
     };
     let timeout = if default_upstreams.len() == 1 {
         Some(Duration::from_secs(2))
@@ -478,12 +483,12 @@ async fn handle_experiments_mutate(
         Some(Duration::from_secs(10))
     };
 
-    let (resp, origin) = match send_upstream(&state.http, &upstreams, method, path_and_query, headers, &body, false, timeout).await {
+    let (resp, origin) = match send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout).await {
         Ok(pair) => pair,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("experiments upstream error: {err}")),
     };
     if default_upstreams.len() > 1 && resp.status().is_success() {
-        state.set_preferred_cloud_code(origin);
+        state.set_preferred_cloud_code(&origin);
     }
 
     let status = resp.status();
@@ -537,12 +542,15 @@ async fn handle_experiments_mutate(
     build_passthrough_response(status, &resp_headers, out, true)
 }
 
-async fn handle_cloud_code_generation(
+#[allow(clippy::too_many_arguments)]
+async fn handle_generation(
     state: Arc<AppState>,
     path_and_query: &str,
+    path_model: Option<&str>,
     headers: &HeaderMap,
     body: Bytes,
     is_stream: bool,
+    wrap_cloud_code: bool,
     started: Instant,
 ) -> Response<Body> {
     let mut parsed: Value = match serde_json::from_slice(&body) {
@@ -550,11 +558,13 @@ async fn handle_cloud_code_generation(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
     };
 
-    let requested_model = extract_model_from_json(&parsed).unwrap_or_else(|| "unknown".to_owned());
+    let requested_model = path_model
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_model_from_json(&parsed))
+        .unwrap_or_else(|| "unknown".to_owned());
 
     let is_web_search = detect_web_search(&parsed);
-    let slot_model = state.resolve_catalog_slot(&requested_model);
-    let is_synthetic = is_bridge_synthetic_model(&state, &requested_model, slot_model.as_deref());
+    let (slot_model, is_synthetic) = resolve_slot_and_synthetic(&state, &requested_model);
     if !is_synthetic {
         state
             .traffic
@@ -597,11 +607,16 @@ async fn handle_cloud_code_generation(
             };
             drop(parsed);
             debug!(model = %requested_model, rule = ?matched_rule, "routing to native Google account");
-            let upstreams = state.cloud_code_upstreams();
+            let cc_upstreams = state.cloud_code_upstreams();
+            let upstreams: &[&str] = if wrap_cloud_code {
+                &cc_upstreams
+            } else {
+                &[GEMINI_PUBLIC_ORIGIN]
+            };
             stream_account_passthrough(
                 state,
                 &cfg,
-                &upstreams,
+                upstreams,
                 &Method::POST,
                 path_and_query,
                 headers,
@@ -616,7 +631,11 @@ async fn handle_cloud_code_generation(
         }
         RouteDecision::Remote { chain, matched_rule } => {
             drop(body);
-            let gemini_payload = unwrap_cloud_code_request(parsed);
+            let gemini_payload = if wrap_cloud_code {
+                unwrap_cloud_code_request(parsed, false)
+            } else {
+                sanitize_gemini_body(parsed, false)
+            };
             dispatch_remote_chain(
                 state,
                 &cfg,
@@ -626,101 +645,7 @@ async fn handle_cloud_code_generation(
                 gemini_payload,
                 session,
                 is_stream,
-                true,
-                is_web_search,
-                matched_rule,
-                started,
-            )
-            .await
-        }
-    }
-}
-
-async fn handle_standard_gemini_generation(
-    state: Arc<AppState>,
-    path_and_query: &str,
-    model_name: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-    is_stream: bool,
-    started: Instant,
-) -> Response<Body> {
-    let mut parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
-    };
-    let is_web_search = detect_web_search(&parsed);
-    let slot_model = state.resolve_catalog_slot(model_name);
-    let is_synthetic = is_bridge_synthetic_model(&state, model_name, slot_model.as_deref());
-    if !is_synthetic {
-        state
-            .traffic
-            .record_native_hit(model_name, is_background_model(model_name));
-    }
-    let cfg = state.config_snapshot();
-    if !is_synthetic && cfg.auto_map_native && !has_synced_model_for_native(&cfg, model_name) {
-        state.trigger_auto_sync("unknown-native-model");
-    }
-    let route_model = slot_model.as_deref().unwrap_or(model_name);
-    let session = extract_session_meta(&parsed, headers);
-
-    match resolve_route(&cfg, route_model, is_web_search) {
-        RouteDecision::Account { matched_rule } => {
-            if is_synthetic {
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                let msg = "custom remote model is currently unavailable (disabled or remote offline)";
-                state.traffic.record(
-                    "POST",
-                    path_and_query,
-                    route_model,
-                    "remote",
-                    "synthetic_blocked",
-                    matched_rule,
-                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                    elapsed,
-                    is_stream,
-                    is_web_search,
-                    Some(msg.to_owned()),
-                );
-                return json_error(StatusCode::SERVICE_UNAVAILABLE, msg);
-            }
-            let outbound_body = if state.record_and_check_route_boundary(&session.boundary_keys(), "account")
-                && scrub_cross_boundary_artifacts(&mut parsed)
-            {
-                serde_json::to_vec(&parsed).map(Bytes::from).unwrap_or(body)
-            } else {
-                body
-            };
-            drop(parsed);
-            stream_account_passthrough(
-                state,
-                &cfg,
-                &[GEMINI_PUBLIC_ORIGIN.to_owned()],
-                &Method::POST,
-                path_and_query,
-                headers,
-                outbound_body,
-                model_name,
-                matched_rule,
-                is_stream,
-                is_web_search,
-                started,
-            )
-            .await
-        }
-        RouteDecision::Remote { chain, matched_rule } => {
-            drop(body);
-            let payload = sanitize_gemini_body(parsed, false);
-            dispatch_remote_chain(
-                state,
-                &cfg,
-                &chain,
-                route_model,
-                path_and_query,
-                payload,
-                session,
-                is_stream,
-                false,
+                wrap_cloud_code,
                 is_web_search,
                 matched_rule,
                 started,
@@ -737,25 +662,35 @@ async fn handle_count_tokens(
     headers: &HeaderMap,
     body: Bytes,
     wrap_cloud_code: bool,
-    started: Instant,
 ) -> Response<Body> {
-    if let Some(pm) = path_model {
-        let pm_slot = state.resolve_catalog_slot(pm);
-        if is_bridge_synthetic_model(&state, pm, pm_slot.as_deref())
-            && serde_json::from_slice::<Value>(&body).is_err()
-        {
-            return json_error(StatusCode::BAD_REQUEST, "invalid json body for custom remote countTokens");
+    let parsed = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            if let Some(pm) = path_model
+                && resolve_slot_and_synthetic(&state, pm).1
+            {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid json body for custom remote countTokens",
+                );
+            }
+            let origins: &[&str] = if wrap_cloud_code {
+                &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD]
+            } else {
+                &[GEMINI_PUBLIC_ORIGIN]
+            };
+            let label = if wrap_cloud_code { "cloud_code" } else { "gemini" };
+            return passthrough_upstreams(
+                &state,
+                &Method::POST,
+                path_and_query,
+                headers,
+                body,
+                origins,
+                label,
+            )
+            .await;
         }
-    }
-
-    let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
-        let origins: &[&str] = if wrap_cloud_code {
-            &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD]
-        } else {
-            &[GEMINI_PUBLIC_ORIGIN]
-        };
-        let label = if wrap_cloud_code { "cloud_code" } else { "gemini" };
-        return passthrough_upstreams(&state, &Method::POST, path_and_query, headers, body, origins, started, label).await;
     };
 
     let requested_model = path_model
@@ -764,8 +699,7 @@ async fn handle_count_tokens(
         .unwrap_or_else(|| "unknown".to_owned());
 
     let cfg = state.config_snapshot();
-    let slot_model = state.resolve_catalog_slot(&requested_model);
-    let is_synthetic = is_bridge_synthetic_model(&state, &requested_model, slot_model.as_deref());
+    let (slot_model, is_synthetic) = resolve_slot_and_synthetic(&state, &requested_model);
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
     let decision = resolve_route(&cfg, route_model, detect_web_search(&parsed));
 
@@ -785,7 +719,6 @@ async fn handle_count_tokens(
                 headers,
                 body,
                 origins,
-                started,
                 label,
             )
             .await;
@@ -796,8 +729,8 @@ async fn handle_count_tokens(
 
     drop(body);
     let session = extract_session_meta(&parsed, headers);
-    let mut gemini_payload = if wrap_cloud_code {
-        unwrap_cloud_code_request_for_count_tokens(parsed)
+    let gemini_payload = if wrap_cloud_code {
+        unwrap_cloud_code_request(parsed, true)
     } else {
         sanitize_gemini_body(parsed, true)
     };
@@ -842,12 +775,11 @@ async fn handle_count_tokens(
         }
     }
 
-    let estimated = if let Some(ref bytes) = payload_bytes {
-        u64::try_from(bytes.len() / 4).unwrap_or(1).max(1)
-    } else {
-        estimate_tokens_from_gemini_body(&gemini_payload)
-    };
-    let _ = &mut gemini_payload;
+    let estimated = payload_bytes
+        .as_ref()
+        .and_then(|bytes| u64::try_from(bytes.len() / 4).ok())
+        .unwrap_or(1)
+        .max(1);
     json_ok(&json!({ "totalTokens": estimated }))
 }
 
@@ -1096,44 +1028,21 @@ fn stream_gemini_sse(
     wrap_cloud_code: bool,
     chunk_idle_timeout: Duration,
 ) -> Response<Body> {
+    // Passthrough SSE needs no extra background task or channel: stream directly inline.
+    if !wrap_cloud_code {
+        let stream = idle_timeout_stream(resp.bytes_stream(), chunk_idle_timeout);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream; charset=utf-8")
+            .header("cache-control", "no-cache")
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"));
+    }
+
     let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
     let mut byte_stream = resp.bytes_stream();
 
     tokio::spawn(async move {
-        if !wrap_cloud_code {
-            loop {
-                let next_item = tokio::select! {
-                    biased;
-                    () = tx.closed() => return,
-                    item = tokio::time::timeout(chunk_idle_timeout, byte_stream.next()) => item,
-                };
-                match next_item {
-                    Ok(Some(Ok(bytes))) => {
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Some(Err(err))) => {
-                        let msg = err.without_url().to_string();
-                        warn!(error = %msg, "SSE passthrough stream error");
-                        let _ = tx.send(Err(std::io::Error::other(msg))).await;
-                        return;
-                    }
-                    Ok(None) => return,
-                    Err(_) => {
-                        warn!("SSE passthrough stream idle timeout");
-                        let _ = tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "upstream SSE stream idle timeout",
-                            )))
-                            .await;
-                        return;
-                    }
-                }
-            }
-        }
-
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut pending_data: Vec<String> = Vec::new();
         let mut pending_data_bytes: usize = 0;
@@ -1173,14 +1082,14 @@ fn stream_gemini_sse(
                         // comments (`:keepalive`), `event:`, `id:`, `retry:` do not prematurely flush `pending_data`.
                         if raw_line.is_empty() {
                             if !pending_data.is_empty() {
-                                let out = transform_sse_event_data(&pending_data);
+                                let mut out = transform_sse_event_data(&pending_data);
+                                out.push('\n');
                                 pending_data.clear();
                                 pending_data_bytes = 0;
                                 if tx.send(Ok(Bytes::from(out))).await.is_err() {
                                     return;
                                 }
-                            }
-                            if tx.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
+                            } else if tx.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
                                 return;
                             }
                         } else if tx.send(Ok(Bytes::from(format!("{raw_line}\n")))).await.is_err() {
@@ -1253,22 +1162,48 @@ fn wrap_sse_json_value(val: Value, fallback_trimmed: &str) -> String {
     }
 }
 
+/// Zero-DOM Cloud Code SSE wrapper for single-line JSON chunks: validates JSON and checks for
+/// top-level `"response"` via `IgnoredAny`, then splices raw bytes directly with no AST allocation.
 fn transform_single_sse_data(data: &str) -> String {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return format!("data: {trimmed}\n");
     }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(val) => wrap_sse_json_value(val, trimmed),
+    if trimmed.starts_with('{') {
+        match serde_json::from_str::<EnvelopeProbe>(trimmed) {
+            Ok(probe) if probe.response.is_some() => {
+                let mut out = String::with_capacity(trimmed.len() + 7);
+                out.push_str("data: ");
+                out.push_str(trimmed);
+                out.push('\n');
+                return out;
+            }
+            Ok(_) => {
+                let mut out = String::with_capacity(trimmed.len() + 20);
+                out.push_str("data: {\"response\":");
+                out.push_str(trimmed);
+                out.push_str("}\n");
+                return out;
+            }
+            Err(_) => return format!("data: {data}\n"),
+        }
+    }
+    match serde_json::from_str::<serde::de::IgnoredAny>(trimmed) {
+        Ok(_) => {
+            let mut out = String::with_capacity(trimmed.len() + 20);
+            out.push_str("data: {\"response\":");
+            out.push_str(trimmed);
+            out.push_str("}\n");
+            out
+        }
         Err(_) => format!("data: {data}\n"),
     }
 }
 
 /// Transform all `data:` lines belonging to a single SSE event:
-/// - Single `data:` line: wrap JSON into Cloud Code `{"response": ...}`.
+/// - Single `data:` line: zero-DOM wrap into Cloud Code `{"response": ...}`.
 /// - Multiple `data:` lines: first try parsing the `\n`-joined text as one multi-line JSON object;
-///   if that fails (e.g. a server sent `data: {...}\ndata: [DONE]\n\n` without a blank line between
-///   them), fall back to wrapping each `data:` line individually so no chunk is silently dropped.
+///   if that fails (e.g. `data: {...}\ndata: [DONE]\n\n`), fall back to wrapping each line individually.
 fn transform_sse_event_data(lines: &[String]) -> String {
     if lines.is_empty() {
         return String::new();
@@ -1301,20 +1236,41 @@ fn transform_sse_line(line: &str) -> String {
 }
 
 fn wrap_non_stream_cloud_code(raw: &[u8]) -> Vec<u8> {
-    let Ok(val) = serde_json::from_slice::<Value>(raw) else {
+    let Ok(text) = std::str::from_utf8(raw) else {
         return raw.to_vec();
     };
-    if val.get("response").is_some() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return raw.to_vec();
     }
-    serde_json::to_vec(&json!({ "response": val })).unwrap_or_else(|_| raw.to_vec())
+    if trimmed.starts_with('{') {
+        match serde_json::from_str::<EnvelopeProbe>(trimmed) {
+            Ok(probe) if probe.response.is_some() => return raw.to_vec(),
+            Ok(_) => {
+                let mut out = Vec::with_capacity(trimmed.len() + 14);
+                out.extend_from_slice(b"{\"response\":");
+                out.extend_from_slice(trimmed.as_bytes());
+                out.push(b'}');
+                return out;
+            }
+            Err(_) => return raw.to_vec(),
+        }
+    }
+    if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
+        let mut out = Vec::with_capacity(trimmed.len() + 14);
+        out.extend_from_slice(b"{\"response\":");
+        out.extend_from_slice(trimmed.as_bytes());
+        out.push(b'}');
+        return out;
+    }
+    raw.to_vec()
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_account_passthrough(
     state: Arc<AppState>,
     cfg: &BridgeConfig,
-    upstreams: &[String],
+    upstreams: &[&str],
     method: &Method,
     path_and_query: &str,
     headers: &HeaderMap,
@@ -1358,7 +1314,7 @@ async fn stream_account_passthrough(
         }
     };
     if upstreams.len() > 1 && resp.status().is_success() {
-        state.set_preferred_cloud_code(origin);
+        state.set_preferred_cloud_code(&origin);
     }
 
     let status = resp.status();
@@ -1390,7 +1346,6 @@ async fn stream_account_passthrough(
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "stream build failed"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn passthrough_upstreams(
     state: &Arc<AppState>,
     method: &Method,
@@ -1398,19 +1353,19 @@ async fn passthrough_upstreams(
     headers: &HeaderMap,
     body: Bytes,
     origins: &[&str],
-    started: Instant,
     label: &str,
 ) -> Response<Body> {
-    let upstreams: Vec<String> = if origins.len() > 1 {
-        state.cloud_code_upstreams()
+    let cc_upstreams = state.cloud_code_upstreams();
+    let upstreams: &[&str] = if origins.len() > 1 {
+        &cc_upstreams
     } else {
-        origins.iter().map(|s| (*s).to_owned()).collect()
+        origins
     };
     let idle_timeout = Duration::from_secs(state.config_snapshot().server.upstream_timeout_sec.max(15));
 
     let (resp, origin) = match send_upstream(
         &state.http,
-        &upstreams,
+        upstreams,
         method,
         path_and_query,
         headers,
@@ -1424,12 +1379,11 @@ async fn passthrough_upstreams(
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("{label} upstream error: {err}")),
     };
     if origins.len() > 1 && resp.status().is_success() {
-        state.set_preferred_cloud_code(origin);
+        state.set_preferred_cloud_code(&origin);
     }
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let _ = started.elapsed();
     let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout);
     let mut builder = Response::builder().status(status);
     copy_response_headers(builder.headers_mut(), &resp_headers, false);
@@ -1524,7 +1478,7 @@ fn should_strip_upstream_header(lower: &str, connection_hops: &[String], preserv
 #[allow(clippy::too_many_arguments)]
 async fn send_upstream(
     client: &reqwest::Client,
-    upstreams: &[String],
+    upstreams: &[&str],
     method: &Method,
     path_and_query: &str,
     headers: &HeaderMap,
@@ -1538,16 +1492,15 @@ async fn send_upstream(
 
     for (idx, origin) in upstreams.iter().enumerate() {
         let target = format!("{}{}", origin.trim_end_matches('/'), path_and_query);
-        let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-            .map_err(|e| format!("invalid method: {e}"))?;
-        let mut req_builder = client.request(req_method, &target);
+        let mut req_builder = client.request(method.clone(), &target);
 
         for (name, value) in headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if should_strip_upstream_header(&lower, &connection_hops, preserve_encoding) {
+            // `http::HeaderName::as_str()` is always lowercase by invariant.
+            let lower = name.as_str();
+            if should_strip_upstream_header(lower, &connection_hops, preserve_encoding) {
                 continue;
             }
-            req_builder = req_builder.header(name.as_str(), value.as_bytes());
+            req_builder = req_builder.header(name, value);
         }
         if !body.is_empty() {
             req_builder = req_builder.body(body.clone());
@@ -1573,10 +1526,10 @@ async fn send_upstream(
                         || status == StatusCode::NOT_FOUND
                         || status.is_server_error());
                 if retryable {
-                    last_resp = Some((resp, origin.clone()));
+                    last_resp = Some((resp, (*origin).to_owned()));
                     continue;
                 }
-                return Ok((resp, origin.clone()));
+                return Ok((resp, (*origin).to_owned()));
             }
             Err(err) => {
                 last_err = err.without_url().to_string();
@@ -1598,13 +1551,16 @@ pub async fn read_bounded_bytes(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, String> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(format!("response exceeded {max_bytes} byte limit"));
-    }
+    let initial_cap = if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("response exceeded {max_bytes} byte limit"));
+        }
+        usize::try_from(len).unwrap_or(0).min(1024 * 1024)
+    } else {
+        0
+    };
     let mut stream = resp.bytes_stream();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(initial_cap);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| e.without_url().to_string())?;
         if out.len().saturating_add(bytes.len()) > max_bytes {
@@ -1676,21 +1632,12 @@ fn copy_response_headers(
     let Some(dst) = dst else {
         return;
     };
-    let mut conn_hops = Vec::new();
-    for val in src.get_all(reqwest::header::CONNECTION) {
-        if let Ok(raw) = val.to_str() {
-            for token in raw.split(',') {
-                let clean = token.trim().to_ascii_lowercase();
-                if !clean.is_empty() {
-                    conn_hops.push(clean);
-                }
-            }
-        }
-    }
+    let conn_hops = collect_connection_hop_headers(src);
     for (name, value) in src {
-        let lower = name.as_str().to_ascii_lowercase();
+        // `http::HeaderName::as_str()` is always lowercase by invariant.
+        let lower = name.as_str();
         if matches!(
-            lower.as_str(),
+            lower,
             "connection"
                 | "content-length"
                 | "transfer-encoding"
@@ -1699,19 +1646,14 @@ fn copy_response_headers(
                 | "te"
                 | "trailers"
         ) || lower.starts_with("proxy-")
-            || conn_hops.iter().any(|h| h == &lower)
+            || conn_hops.iter().any(|h| h == lower)
         {
             continue;
         }
         if strip_encoding && lower == "content-encoding" {
             continue;
         }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(name.as_str().as_bytes()),
-            HeaderValue::from_bytes(value.as_bytes()),
-        ) {
-            dst.append(hn, hv);
-        }
+        dst.append(name.clone(), value.clone());
     }
 }
 
@@ -1749,7 +1691,7 @@ pub fn build_gemini_url(remote: &RemoteConfig, upstream_model: &str, is_stream: 
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct SessionMeta {
+pub(crate) struct SessionMeta {
     session_id: Option<String>,
     parent_session_id: Option<String>,
     conversation_id: Option<String>,
@@ -1781,11 +1723,7 @@ impl SessionMeta {
     /// so Remote B never receives Remote A's raw session/conversation identifiers.
     fn scoped_for_remote(&self, remote_id: &str) -> Self {
         let derive = |raw: &str| -> String {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in remote_id.as_bytes().iter().chain(b"|").chain(raw.as_bytes()) {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
+            let h = fnv1a_64(&[remote_id.as_bytes(), b"|", raw.as_bytes()]);
             format!("r-{h:016x}")
         };
         Self {
@@ -1955,17 +1893,22 @@ pub fn redact_path_query(path_and_query: &str) -> String {
     format!("{path}?{}", parts.join("&"))
 }
 
+fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in *part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 fn authorization_fingerprint(headers: &HeaderMap) -> u64 {
     let Some(val) = headers.get(axum::http::header::AUTHORIZATION) else {
         return 0;
     };
-    // 64-bit FNV-1a hash so we can key per-account caches without retaining the bearer token.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in val.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    fnv1a_64(&[val.as_bytes()])
 }
 
 fn extract_model_from_json(parsed: &Value) -> Option<String> {
@@ -2006,12 +1949,11 @@ fn body_has_synthetic_model(state: &AppState, body: &[u8]) -> bool {
     let Some(model) = extract_model_from_json(&val) else {
         return false;
     };
-    let slot_model = state.resolve_catalog_slot(&model);
-    is_bridge_synthetic_model(state, &model, slot_model.as_deref())
+    resolve_slot_and_synthetic(state, &model).1
 }
 
 fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool) -> bool {
-    let clean = requested.trim().trim_start_matches("models/");
+    let clean = crate::routing::strip_models_prefix(requested);
     let lower = clean.to_ascii_lowercase();
     if lower.starts_with("custom-") {
         return true;
@@ -2026,14 +1968,16 @@ fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool)
     false
 }
 
-fn is_bridge_synthetic_model(state: &AppState, requested: &str, slot_model: Option<&str>) -> bool {
-    if slot_model.is_some() || state.is_ever_assigned_slot(requested) {
-        return true;
-    }
-    is_bridge_synthetic_placeholder_id(requested, state.is_native_upstream_slot(requested))
+/// Resolve both the placeholder slot mapping and synthetic status under a single read lock.
+fn resolve_slot_and_synthetic(state: &AppState, requested: &str) -> (Option<String>, bool) {
+    let (slot_model, ever_assigned, is_native_upstream) = state.resolve_slot_info(requested);
+    let is_synthetic = slot_model.is_some()
+        || ever_assigned
+        || is_bridge_synthetic_placeholder_id(requested, is_native_upstream);
+    (slot_model, is_synthetic)
 }
 
-fn apply_remote_headers(
+pub(crate) fn apply_remote_headers(
     mut req_builder: reqwest::RequestBuilder,
     remote: &RemoteConfig,
     session: Option<&SessionMeta>,
@@ -2164,11 +2108,6 @@ fn drain_sse_lines(buf: &mut Vec<u8>) -> Vec<String> {
     lines
 }
 
-fn estimate_tokens_from_gemini_body(payload: &Value) -> u64 {
-    let serialized = serde_json::to_vec(payload).unwrap_or_default();
-    u64::try_from(serialized.len() / 4).unwrap_or(1).max(1)
-}
-
 /// Detect whether a Cloud Code or Gemini request represents a Web Search grounding turn.
 #[must_use]
 pub fn detect_web_search(body: &Value) -> bool {
@@ -2263,7 +2202,7 @@ fn scrub_contents_artifacts(container: &mut Value) -> bool {
     changed
 }
 
-fn unwrap_cloud_code_request(mut parsed: Value) -> Value {
+fn unwrap_cloud_code_request(mut parsed: Value, allow_count_tokens_wrapper: bool) -> Value {
     let inner = if let Some(obj) = parsed.as_object_mut()
         && let Some(req) = obj.remove("request")
     {
@@ -2271,18 +2210,7 @@ fn unwrap_cloud_code_request(mut parsed: Value) -> Value {
     } else {
         parsed
     };
-    sanitize_gemini_body(inner, false)
-}
-
-fn unwrap_cloud_code_request_for_count_tokens(mut parsed: Value) -> Value {
-    let inner = if let Some(obj) = parsed.as_object_mut()
-        && let Some(req) = obj.remove("request")
-    {
-        req
-    } else {
-        parsed
-    };
-    sanitize_gemini_body(inner, true)
+    sanitize_gemini_body(inner, allow_count_tokens_wrapper)
 }
 
 /// Strictly allowlist standard Gemini API request body fields so Antigravity Desktop
@@ -2559,10 +2487,15 @@ mod tests {
             build_gemini_action_url(&remote, "models/gpt-6-luna", "countTokens", None),
             "http://127.0.0.1:8317/v1beta/models/gpt-6-luna:countTokens"
         );
-        let tokens = estimate_tokens_from_gemini_body(&json!({
-            "contents": [{ "role": "user", "parts": [{ "text": "hello world" }] }]
-        }));
-        assert!(tokens >= 10);
+        // Zero-DOM non-stream wrapper wraps standard Gemini JSON without allocating a DOM
+        // and leaves already-wrapped Cloud Code envelopes byte-identical.
+        let wrapped = wrap_non_stream_cloud_code(br#"{"candidates":[{"finishReason":"STOP"}]}"#);
+        assert_eq!(
+            String::from_utf8(wrapped).expect("utf8"),
+            r#"{"response":{"candidates":[{"finishReason":"STOP"}]}}"#
+        );
+        let already = br#"{"response":{"candidates":[]}}"#;
+        assert_eq!(wrap_non_stream_cloud_code(already), already);
     }
 
     #[test]
@@ -2655,29 +2588,32 @@ mod tests {
             "/v1beta/models/gemini:streamGenerateContent?alt=sse&key=[redacted]&access_token=[redacted]"
         );
 
-        let unwrapped = unwrap_cloud_code_request(json!({
-            "project": "proj-1",
-            "requestId": "req-1",
-            "userAgent": "antigravity",
-            "requestType": "agent",
-            "labels": { "machine_id": "m-123", "last_execution_id": "exec-99" },
-            "request": {
-                "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
-                "systemInstruction": { "parts": [{ "text": "sys" }] },
-                "generationConfig": { "temperature": 0.2 },
-                "tools": [],
-                "session_id": "s1",
-                "conversation_id": "c1",
-                "userPromptId": "p1",
-                "user_prompt_id": "p2",
-                "request_type": "agent",
-                "metadata": { "deviceId": "dev-1" },
-                "clientMetadata": { "ideType": "ANTIGRAVITY" },
-                "cachedContent": "cachedContents/personal-1",
-                "traceId": "trace-abc",
-                "labels": { "cascade_id": "c-1", "machine_id": "m-inner" }
-            }
-        }));
+        let unwrapped = unwrap_cloud_code_request(
+            json!({
+                "project": "proj-1",
+                "requestId": "req-1",
+                "userAgent": "antigravity",
+                "requestType": "agent",
+                "labels": { "machine_id": "m-123", "last_execution_id": "exec-99" },
+                "request": {
+                    "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
+                    "systemInstruction": { "parts": [{ "text": "sys" }] },
+                    "generationConfig": { "temperature": 0.2 },
+                    "tools": [],
+                    "session_id": "s1",
+                    "conversation_id": "c1",
+                    "userPromptId": "p1",
+                    "user_prompt_id": "p2",
+                    "request_type": "agent",
+                    "metadata": { "deviceId": "dev-1" },
+                    "clientMetadata": { "ideType": "ANTIGRAVITY" },
+                    "cachedContent": "cachedContents/personal-1",
+                    "traceId": "trace-abc",
+                    "labels": { "cascade_id": "c-1", "machine_id": "m-inner" }
+                }
+            }),
+            false,
+        );
         // Strict Gemini allowlist keeps standard fields...
         assert!(unwrapped.get("contents").is_some());
         assert!(unwrapped.get("systemInstruction").is_some());

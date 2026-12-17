@@ -134,10 +134,10 @@ async fn main() -> anyhow::Result<()> {
             }
 
             if open_browser {
-                let auth_url = state.issue_auth_url();
                 let open_state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    open_state.wait_ready().await;
+                    let auth_url = open_state.issue_auth_url();
                     tracing::info!(url = %open_state.proxy_url(), "opening config UI in default browser");
                     let _ = open::that(auth_url);
                 });
@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
             if launch {
                 let launch_state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    launch_state.wait_ready().await;
                     match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app())
                         .await
                     {

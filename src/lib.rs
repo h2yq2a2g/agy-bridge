@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{get, post};
 use rand::RngCore;
 use serde::{Serialize, de::DeserializeOwned};
@@ -38,8 +39,8 @@ use crate::logs::RuntimeLog;
 use crate::telemetry::TrafficLog;
 use crate::updater::Updater;
 
-const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
-const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
+pub(crate) const CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
+pub(crate) const CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 const AUTO_SYNC_FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 pub const CATALOG_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
@@ -49,8 +50,22 @@ const MAX_LOGIN_CODES: usize = 64;
 const MAX_SESSIONS: usize = 128;
 const MAX_SESSION_ROUTE_ORIGINS: usize = 2_048;
 const SESSION_ROUTE_ORIGIN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const SESSION_ROUTE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 static JSON_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct SlotIndex {
+    catalog_slots: HashMap<String, String>,
+    ever_assigned_slots: HashSet<String>,
+    native_upstream_slots: HashSet<String>,
+}
+
+#[derive(Default)]
+struct SyncCooldownState {
+    last_ok: Option<Instant>,
+    last_err: Option<Instant>,
+}
 
 struct InFlightGuard<'a>(&'a AtomicBool);
 
@@ -64,23 +79,20 @@ impl Drop for InFlightGuard<'_> {
 pub struct AppState {
     store: ConfigStore,
     config_write_lock: std::sync::Mutex<()>,
-    config: RwLock<BridgeConfig>,
-    preferred_cloud_code: RwLock<String>,
-    catalog_slots: RwLock<HashMap<String, String>>,
-    ever_assigned_slots: RwLock<HashSet<String>>,
-    native_upstream_slots: RwLock<HashSet<String>>,
+    config: RwLock<Arc<BridgeConfig>>,
+    prefer_cloud_code_prod: AtomicBool,
+    slots: RwLock<SlotIndex>,
     catalog_icons: RwLock<LearnedIcons>,
     cached_native_catalog: RwLock<Option<(u64, Vec<u8>)>>,
     cached_load_code_assist: RwLock<Option<(u64, Vec<u8>)>>,
     session_route_origins: RwLock<HashMap<String, (String, Instant)>>,
-    auto_sync_last_ok: RwLock<Option<Instant>>,
-    auto_sync_last_err: RwLock<Option<Instant>>,
+    sync_cooldown: RwLock<SyncCooldownState>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
     bound_host: RwLock<String>,
     bound_port: AtomicU16,
-    cdp_port: AtomicU16,
+    server_ready: Arc<Notify>,
     launch_in_flight: AtomicBool,
     live_monitor: RwLock<LiveMonitorSnapshot>,
     last_launched_hook: RwLock<Option<RuntimeHookRecord>>,
@@ -127,8 +139,12 @@ impl AppState {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(128)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(15))
+            .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| error::BridgeError::Upstream(format!("http client init failed: {e}")))?;
@@ -141,23 +157,24 @@ impl AppState {
         Ok(Self {
             store,
             config_write_lock: std::sync::Mutex::new(()),
-            config: RwLock::new(cfg),
-            preferred_cloud_code: RwLock::new(CLOUD_CODE_DAILY.to_owned()),
-            catalog_slots: RwLock::new(saved_slots),
-            ever_assigned_slots: RwLock::new(ever_assigned),
-            native_upstream_slots: RwLock::new(HashSet::new()),
+            config: RwLock::new(Arc::new(cfg)),
+            prefer_cloud_code_prod: AtomicBool::new(false),
+            slots: RwLock::new(SlotIndex {
+                catalog_slots: saved_slots,
+                ever_assigned_slots: ever_assigned,
+                native_upstream_slots: HashSet::new(),
+            }),
             catalog_icons: RwLock::new(saved_icons),
             cached_native_catalog: RwLock::new(None),
             cached_load_code_assist: RwLock::new(None),
             session_route_origins: RwLock::new(HashMap::new()),
-            auto_sync_last_ok: RwLock::new(None),
-            auto_sync_last_err: RwLock::new(None),
+            sync_cooldown: RwLock::new(SyncCooldownState::default()),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             bound_host: RwLock::new(bound_host),
             bound_port: AtomicU16::new(port),
-            cdp_port: AtomicU16::new(0),
+            server_ready: Arc::new(Notify::new()),
             launch_in_flight: AtomicBool::new(false),
             live_monitor: RwLock::new(LiveMonitorSnapshot::default()),
             last_launched_hook: RwLock::new(saved_hook),
@@ -181,28 +198,18 @@ impl AppState {
         Arc::clone(&self.shutdown)
     }
 
-    /// Snapshot current in-memory configuration without holding a lock across `.await`.
-    #[must_use]
-    pub fn config_snapshot(&self) -> BridgeConfig {
-        self.config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+    /// Wait until the HTTP listener has bound to its local socket.
+    pub async fn wait_ready(&self) {
+        self.server_ready.notified().await;
     }
 
-    /// Persist and hot-reload a validated configuration.
-    ///
-    /// # Errors
-    /// Returns [`error::BridgeError`] if validation or atomic disk save fails.
-    pub fn update_config(&self, cfg: BridgeConfig) -> Result<()> {
-        let _write_guard = self
-            .config_write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.store.save(&cfg)?;
-        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
-        *guard = cfg;
-        Ok(())
+    /// O(1) lock-free-style snapshot of the current in-memory configuration.
+    #[must_use]
+    pub fn config_snapshot(&self) -> Arc<BridgeConfig> {
+        self.config
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(BridgeConfig::default()))
     }
 
     /// Transactionally read, mutate, validate, persist, and hot-reload configuration under
@@ -218,18 +225,29 @@ impl AppState {
             .config_write_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut next = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut next = (**self.config.read().unwrap_or_else(|e| e.into_inner())).clone();
         let (should_save, out) = mutator(&mut next)?;
         if should_save {
             self.store.save(&next)?;
             let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
-            *guard = next;
+            *guard = Arc::new(next);
         }
         Ok(out)
+    }
+
+    /// Async wrapper around [`Self::mutate_config`] that runs encryption and disk persistence
+    /// on Tokio's blocking thread pool so proxy streams never stall on file I/O.
+    ///
+    /// # Errors
+    /// Returns [`error::BridgeError`] if the mutator, validation, disk save, or blocking task fails.
+    pub async fn mutate_config_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        mutator: impl FnOnce(&mut BridgeConfig) -> Result<(bool, T)> + Send + 'static,
+    ) -> Result<T> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.mutate_config(mutator))
+            .await
+            .map_err(|e| error::BridgeError::Upstream(format!("config save task failed: {e}")))?
     }
 
     /// Record the actual TCP host & port the HTTP server bound to.
@@ -240,7 +258,8 @@ impl AppState {
         self.bound_port.store(port, Ordering::Relaxed);
     }
 
-    /// Record the actual TCP port the HTTP server bound to.
+    /// Record the actual TCP port the HTTP server bound to (tests only).
+    #[cfg(test)]
     pub fn set_bound_port(&self, port: u16) {
         self.bound_port.store(port, Ordering::Relaxed);
     }
@@ -266,12 +285,6 @@ impl AppState {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         self.store.data_dir()
-    }
-
-    /// Active loopback CDP port if Antigravity was launched with background injection enabled.
-    #[must_use]
-    pub fn cdp_port(&self) -> u16 {
-        self.cdp_port.load(Ordering::Acquire)
     }
 
     /// Shared-secret query token authorizing loopback `/wallpaper-media` reads.
@@ -375,7 +388,6 @@ impl AppState {
         if let Ok(mut guard) = self.last_launched_hook.write() {
             *guard = Some(rec);
         }
-        self.cdp_port.store(chosen_cdp.unwrap_or(0), Ordering::Release);
         if let Ok(mut mon) = self.live_monitor.write() {
             mon.running = true;
             mon.pid = Some(launched.pid);
@@ -412,8 +424,15 @@ impl AppState {
             let mut prev_logged_state: Option<HookState> = None;
 
             loop {
-                let running_pid = antigravity::find_running_antigravity_pid();
-                let mut sleep_dur = Duration::from_secs(2);
+                let running_pid = tokio::task::spawn_blocking(antigravity::find_running_antigravity_pid)
+                    .await
+                    .ok()
+                    .flatten();
+                let mut sleep_dur = if running_pid.is_some() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(4)
+                };
 
                 if let Some(pid) = running_pid {
                     if tracked_pid != Some(pid) {
@@ -450,7 +469,12 @@ impl AppState {
                                 // Electron app.relaunch() (e.g. Local <-> WSL switch) changes PID
                                 // while preserving our proxy env, WSLENV, and --remote-debugging-port.
                                 rec.pid = pid;
-                                antigravity::save_runtime_hook(state.data_dir(), &rec);
+                                let dir = state.data_dir().to_path_buf();
+                                let rec_save = rec.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    antigravity::save_runtime_hook(&dir, &rec_save);
+                                })
+                                .await;
                                 if let Ok(mut guard) = state.last_launched_hook.write() {
                                     *guard = Some(rec);
                                 }
@@ -459,9 +483,6 @@ impl AppState {
                                 tracked_launched_by_bridge = false;
                             }
                         }
-                        state
-                            .cdp_port
-                            .store(tracked_cdp_port.unwrap_or(0), Ordering::Release);
                         state.logs.push(
                             "bridge",
                             "INFO",
@@ -472,28 +493,47 @@ impl AppState {
                         );
                     }
 
+                    let cfg = state.config_snapshot();
+                    let cfg_for_vis = Arc::clone(&cfg);
+                    let dir_for_vis = state.data_dir().to_path_buf();
+                    let visuals_need_cdp = tokio::task::spawn_blocking(move || {
+                        visuals_require_cdp(&cfg_for_vis, &dir_for_vis)
+                    })
+                    .await
+                    .unwrap_or(false);
+
                     if let Some(port) = tracked_cdp_port {
                         let rev = state.wallpaper_rev.load(Ordering::Acquire);
                         let rev_changed = rev != cached_rev;
                         if rev_changed {
-                            let snap = state.config_snapshot();
+                            let snap = Arc::clone(&cfg);
                             let media_url = state.wallpaper_media_url();
                             let mascot_url = state.mascot_media_url();
-                            cached_js = wallpaper::build_injection_js(
-                                &snap.wallpaper,
-                                &snap.chat_effects,
-                                state.data_dir(),
-                                Some(&media_url),
-                                Some(&mascot_url),
-                            );
+                            let dir = state.data_dir().to_path_buf();
+                            cached_js = tokio::task::spawn_blocking(move || {
+                                wallpaper::build_injection_js(
+                                    &snap.wallpaper,
+                                    &snap.chat_effects,
+                                    &dir,
+                                    Some(&media_url),
+                                    Some(&mascot_url),
+                                )
+                            })
+                            .await
+                            .unwrap_or_default();
                             cached_rev = rev;
                         }
+                        // Once CDP is confirmed attached and visuals are disabled, skip idle 12s polling
+                        // until a wallpaper/chat-effects revision bump arrives.
                         let should_sync = rev_changed
                             || !cdp_active
-                            || cdp_targets == 0 && last_cdp_sync_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
-                            || pid_first_seen.elapsed() < Duration::from_secs(30)
-                            || last_cdp_sync_at
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
+                            || (visuals_need_cdp
+                                && (cdp_targets == 0
+                                    && last_cdp_sync_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                                    || pid_first_seen.elapsed() < Duration::from_secs(30)
+                                    || last_cdp_sync_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(12))));
                         if should_sync {
                             last_cdp_sync_at = Some(Instant::now());
                             match wallpaper::sync_cdp_targets(
@@ -512,7 +552,7 @@ impl AppState {
                                 }
                                 Err(_) => {
                                     if pid_first_seen.elapsed() >= Duration::from_secs(15)
-                                        || last_cdp_sync_at.is_some() && !cdp_active
+                                        || !cdp_active
                                     {
                                         cdp_active = false;
                                         cdp_targets = 0;
@@ -584,32 +624,29 @@ impl AppState {
                         prev_logged_state = Some(hook_state);
                     }
 
-                    let cfg = state.config_snapshot();
-                    let visuals_need_cdp = visuals_require_cdp(&cfg, state.data_dir());
-                    let auto_hook_candidate = cfg.auto_hook_antigravity
-                        && !tracked_launched_by_bridge
-                        && !state.launch_in_flight.load(Ordering::Acquire)
-                        && last_auto_hook_pid != Some(pid)
-                        && last_auto_hook_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-                    let has_visible_window = if auto_hook_candidate
-                        && matches!(hook_state, HookState::Unhooked | HookState::ProxyOnly)
-                    {
-                        antigravity::process_has_visible_window(pid)
-                    } else {
-                        true
-                    };
-                    let should_auto_hook = should_trigger_auto_hook(
+                    let launch_in_flight = state.launch_in_flight.load(Ordering::Acquire);
+                    let in_cooldown =
+                        last_auto_hook_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+                    let needs_visibility_check = should_trigger_auto_hook(
                         cfg.auto_hook_antigravity,
                         tracked_launched_by_bridge,
-                        state.launch_in_flight.load(Ordering::Acquire),
+                        launch_in_flight,
                         last_auto_hook_pid == Some(pid),
-                        last_auto_hook_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
+                        in_cooldown,
                         hook_state,
                         tracked_cdp_port.is_some(),
                         visuals_need_cdp,
-                        has_visible_window,
+                        true,
                     );
+                    let should_auto_hook = if needs_visibility_check {
+                        tokio::task::spawn_blocking(move || {
+                            antigravity::process_has_visible_window(pid)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
 
                     if let Ok(mut mon) = state.live_monitor.write() {
                         mon.running = true;
@@ -673,7 +710,6 @@ impl AppState {
                     applied.clear();
                     last_cdp_sync_at = None;
                     prev_logged_state = None;
-                    state.cdp_port.store(0, Ordering::Release);
                     if let Ok(mut mon) = state.live_monitor.write() {
                         *mon = LiveMonitorSnapshot::default();
                     }
@@ -695,49 +731,41 @@ impl AppState {
         self.require_auth
     }
 
-    /// Ordered Cloud Code upstream origins, preferring the last successful tier.
+    /// Ordered Cloud Code upstream origins, preferring the last successful tier (lock-free, zero-alloc).
     #[must_use]
-    pub fn cloud_code_upstreams(&self) -> Vec<String> {
-        let pref = self
-            .preferred_cloud_code
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| CLOUD_CODE_DAILY.to_owned());
-        if pref == CLOUD_CODE_PROD {
-            vec![CLOUD_CODE_PROD.to_owned(), CLOUD_CODE_DAILY.to_owned()]
+    pub fn cloud_code_upstreams(&self) -> [&'static str; 2] {
+        if self.prefer_cloud_code_prod.load(Ordering::Relaxed) {
+            [CLOUD_CODE_PROD, CLOUD_CODE_DAILY]
         } else {
-            vec![CLOUD_CODE_DAILY.to_owned(), CLOUD_CODE_PROD.to_owned()]
+            [CLOUD_CODE_DAILY, CLOUD_CODE_PROD]
         }
     }
 
     /// Remember which Cloud Code origin succeeded for this account.
-    pub fn set_preferred_cloud_code(&self, origin: String) {
-        if let Ok(mut guard) = self.preferred_cloud_code.write() {
-            *guard = origin;
-        }
+    pub fn set_preferred_cloud_code(&self, origin: &str) {
+        self.prefer_cloud_code_prod
+            .store(origin == CLOUD_CODE_PROD, Ordering::Relaxed);
     }
 
     /// Snapshot the current `placeholder_slot -> custom_model.id` map for sticky slot reuse.
     #[must_use]
     pub fn catalog_slots(&self) -> HashMap<String, String> {
-        self.catalog_slots
+        self.slots
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.catalog_slots.clone())
             .unwrap_or_default()
     }
 
     /// Cache and persist the latest `placeholder_slot -> custom_model.id` map produced by catalog merge.
     pub fn set_catalog_slots(&self, slots: HashMap<String, String>) {
-        if let Ok(mut ever) = self.ever_assigned_slots.write() {
+        let changed = if let Ok(mut guard) = self.slots.write() {
             for key in slots.keys() {
-                ever.insert(key.clone());
+                guard.ever_assigned_slots.insert(key.clone());
             }
-        }
-        let changed = if let Ok(mut guard) = self.catalog_slots.write() {
-            if *guard == slots {
+            if guard.catalog_slots == slots {
                 false
             } else {
-                *guard = slots.clone();
+                guard.catalog_slots = slots.clone();
                 true
             }
         } else {
@@ -750,30 +778,30 @@ impl AppState {
 
     /// Record the raw placeholder slot IDs observed from upstream Google Cloud Code catalogs.
     pub fn set_native_upstream_slots(&self, slots: HashSet<String>) {
-        if let Ok(mut guard) = self.native_upstream_slots.write() {
-            *guard = slots;
+        if let Ok(mut guard) = self.slots.write() {
+            guard.native_upstream_slots = slots;
         }
     }
 
-    /// Return `true` when `slot` was observed in a genuine upstream Google Cloud Code catalog.
+    /// Resolve a placeholder slot and its synthetic/native classification under a single read lock.
     #[must_use]
-    pub fn is_native_upstream_slot(&self, slot: &str) -> bool {
-        let key = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
-        self.native_upstream_slots
-            .read()
-            .map(|g| g.contains(&key))
-            .unwrap_or(false)
+    pub fn resolve_slot_info(&self, requested: &str) -> (Option<String>, bool, bool) {
+        let key = crate::routing::strip_models_prefix(requested).to_ascii_lowercase();
+        let Ok(guard) = self.slots.read() else {
+            return (None, false, false);
+        };
+        (
+            guard.catalog_slots.get(&key).cloned(),
+            guard.ever_assigned_slots.contains(&key),
+            guard.native_upstream_slots.contains(&key),
+        )
     }
 
-    /// Return `true` when `slot` was ever allocated as a bridge custom/synthetic placeholder slot
-    /// (including tombstoned slots whose custom model was later disabled or deleted).
+    /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
     #[must_use]
-    pub fn is_ever_assigned_slot(&self, slot: &str) -> bool {
-        let key = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
-        self.ever_assigned_slots
-            .read()
-            .map(|g| g.contains(&key))
-            .unwrap_or(false)
+    pub fn resolve_catalog_slot(&self, requested: &str) -> Option<String> {
+        let key = crate::routing::strip_models_prefix(requested).to_ascii_lowercase();
+        self.slots.read().ok()?.catalog_slots.get(&key).cloned()
     }
 
     /// Snapshot persisted `iconDetails` tables learned from Google Cloud Code catalogs.
@@ -857,6 +885,19 @@ impl AppState {
             return false;
         }
         let now = Instant::now();
+        // Shared read-lock fast path: steady-state turns on the same origin avoid write contention
+        // and heap allocations completely under 50+ concurrent streams.
+        if let Ok(guard) = self.session_route_origins.read() {
+            let all_fresh_same = clean_keys.iter().all(|key| {
+                guard.get(*key).is_some_and(|(prev_origin, ts)| {
+                    prev_origin == target_origin
+                        && now.saturating_duration_since(*ts) < SESSION_ROUTE_REFRESH_INTERVAL
+                })
+            });
+            if all_fresh_same {
+                return false;
+            }
+        }
         let Ok(mut guard) = self.session_route_origins.write() else {
             return false;
         };
@@ -882,28 +923,24 @@ impl AppState {
             }
         }
         for key in clean_keys {
-            guard.insert(key.to_owned(), (target_origin.to_owned(), now));
+            if let Some((prev_origin, ts)) = guard.get_mut(key) {
+                if prev_origin != target_origin {
+                    prev_origin.clear();
+                    prev_origin.push_str(target_origin);
+                }
+                *ts = now;
+            } else {
+                guard.insert(key.to_owned(), (target_origin.to_owned(), now));
+            }
         }
         crossed
     }
 
-    /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
-    #[must_use]
-    pub fn resolve_catalog_slot(&self, requested: &str) -> Option<String> {
-        let key = requested
-            .trim()
-            .trim_start_matches("models/")
-            .to_ascii_lowercase();
-        self.catalog_slots.read().ok()?.get(&key).cloned()
-    }
-
     /// Clear the auto-sync cooldown so the next catalog request refreshes remote models immediately.
     pub fn reset_auto_sync_cooldown(&self) {
-        if let Ok(mut guard) = self.auto_sync_last_ok.write() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.auto_sync_last_err.write() {
-            *guard = None;
+        if let Ok(mut guard) = self.sync_cooldown.write() {
+            guard.last_ok = None;
+            guard.last_err = None;
         }
     }
 
@@ -915,35 +952,30 @@ impl AppState {
     }
 
     fn is_in_sync_cooldown(&self, cooldown: Duration) -> bool {
-        if let Ok(guard) = self.auto_sync_last_ok.read()
-            && guard.is_some_and(|t| t.elapsed() < cooldown)
-        {
-            return true;
-        }
-        if let Ok(guard) = self.auto_sync_last_err.read()
-            && guard.is_some_and(|t| t.elapsed() < AUTO_SYNC_FAILURE_BACKOFF)
-        {
-            return true;
-        }
-        false
+        let Ok(guard) = self.sync_cooldown.read() else {
+            return false;
+        };
+        guard.last_ok.is_some_and(|t| t.elapsed() < cooldown)
+            || guard
+                .last_err
+                .is_some_and(|t| t.elapsed() < AUTO_SYNC_FAILURE_BACKOFF)
     }
 
     fn record_sync_outcome(&self, fetched_any: bool) {
-        if fetched_any {
-            if let Ok(mut guard) = self.auto_sync_last_ok.write() {
-                *guard = Some(Instant::now());
+        if let Ok(mut guard) = self.sync_cooldown.write() {
+            let now = Instant::now();
+            if fetched_any {
+                guard.last_ok = Some(now);
+                guard.last_err = None;
+            } else {
+                guard.last_err = Some(now);
             }
-            if let Ok(mut guard) = self.auto_sync_last_err.write() {
-                *guard = None;
-            }
-        } else if let Ok(mut guard) = self.auto_sync_last_err.write() {
-            *guard = Some(Instant::now());
         }
     }
 
     /// Synchronously refresh enabled remotes once when stale beyond `cooldown` using a bounded `timeout`.
     pub async fn sync_remotes_if_stale(
-        &self,
+        self: &Arc<Self>,
         reason: &'static str,
         cooldown: Duration,
         timeout: Duration,
@@ -1066,6 +1098,51 @@ fn matches_bridge_relaunch(
 
 /// Construct the Axum router combining control-plane `/api/*`, embedded `/ui/*`, and Gemini proxy fallback.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_routes = Router::new()
+        .route("/config", get(api::get_config).put(api::put_config))
+        .route("/mode", post(api::set_mode))
+        .route("/rules/{id}/target", post(api::set_rule_target))
+        .route("/remotes/{id}/sync", post(api::sync_remote_models))
+        .route("/remotes/{id}/test", post(api::test_remote))
+        .route("/native-models", get(api::get_native_models))
+        .route("/traffic", get(api::get_traffic).delete(api::clear_traffic))
+        .route("/logs", get(api::get_logs).delete(api::clear_logs))
+        .route("/update", get(api::get_update_status))
+        .route("/update/check", post(api::check_update))
+        .route("/update/install", post(api::install_update))
+        .route("/antigravity", get(api::get_antigravity))
+        .route("/antigravity/launch", post(api::launch_antigravity))
+        .route("/antigravity/wsl/mirrored", post(api::enable_wsl_mirrored))
+        .route("/ssh/hosts", get(api::list_ssh_hosts))
+        .route("/ssh/probe", post(api::probe_ssh_host))
+        .route("/ssh/install", post(api::install_ssh_host))
+        .route("/ssh/sync", post(api::sync_ssh_host))
+        .route("/ssh/uninstall", post(api::uninstall_ssh_host))
+        .route(
+            "/wallpaper",
+            post(api::upload_wallpaper)
+                .delete(api::delete_wallpaper)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
+        )
+        .route(
+            "/wallpaper/blur",
+            post(api::upload_blurred_wallpaper)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_BLURRED_WALLPAPER_BYTES)),
+        )
+        .route("/wallpaper/image", get(api::get_wallpaper_image))
+        .route(
+            "/mascot",
+            post(api::upload_mascot)
+                .delete(api::delete_mascot)
+                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
+        )
+        .route("/mascot/image", get(api::get_mascot_image))
+        .route("/export", get(api::export_config))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            api::control_plane_auth_middleware,
+        ));
+
     Router::new()
         .route("/", get(api::root_redirect))
         .route("/favicon.ico", get(api::serve_favicon))
@@ -1074,47 +1151,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ui", get(api::serve_ui))
         .route("/ui/", get(api::serve_ui))
         .route("/ui/{*path}", get(api::serve_ui))
-        .route("/api/config", get(api::get_config).put(api::put_config))
-        .route("/api/mode", post(api::set_mode))
-        .route("/api/rules/{id}/target", post(api::set_rule_target))
-        .route("/api/remotes/{id}/fetch", post(api::fetch_remote_models))
-        .route("/api/remotes/{id}/sync", post(api::sync_remote_models))
-        .route("/api/remotes/{id}/test", post(api::test_remote))
-        .route("/api/native-models", get(api::get_native_models))
-        .route("/api/traffic", get(api::get_traffic).delete(api::clear_traffic))
-        .route("/api/logs", get(api::get_logs).delete(api::clear_logs))
-        .route("/api/update", get(api::get_update_status))
-        .route("/api/update/check", post(api::check_update))
-        .route("/api/update/install", post(api::install_update))
-        .route("/api/antigravity", get(api::get_antigravity))
-        .route("/api/antigravity/launch", post(api::launch_antigravity))
-        .route("/api/antigravity/wsl/mirrored", post(api::enable_wsl_mirrored))
-        .route("/api/ssh/hosts", get(api::list_ssh_hosts))
-        .route("/api/ssh/probe", post(api::probe_ssh_host))
-        .route("/api/ssh/install", post(api::install_ssh_host))
-        .route("/api/ssh/sync", post(api::sync_ssh_host))
-        .route("/api/ssh/uninstall", post(api::uninstall_ssh_host))
-        .route(
-            "/api/wallpaper",
-            post(api::upload_wallpaper)
-                .delete(api::delete_wallpaper)
-                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
-        )
-        .route(
-            "/api/wallpaper/blur",
-            post(api::upload_blurred_wallpaper)
-                .layer(DefaultBodyLimit::max(wallpaper::MAX_BLURRED_WALLPAPER_BYTES)),
-        )
-        .route("/api/wallpaper/image", get(api::get_wallpaper_image))
-        .route(
-            "/api/mascot",
-            post(api::upload_mascot)
-                .delete(api::delete_mascot)
-                .layer(DefaultBodyLimit::max(wallpaper::MAX_WALLPAPER_BYTES)),
-        )
-        .route("/api/mascot/image", get(api::get_mascot_image))
         .route("/wallpaper-media", get(api::serve_wallpaper_media))
-        .route("/api/export", get(api::export_config))
+        .nest("/api", api_routes)
         .fallback(proxy::handle_proxy)
         .with_state(state)
 }
@@ -1154,6 +1192,7 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
+    state.server_ready.notify_waiters();
     state.trigger_auto_sync("startup");
 
     tracing::info!(

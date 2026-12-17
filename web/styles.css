@@ -27,11 +27,9 @@
   --s-4: 16px;
   --s-5: 24px;
   --s-6: 32px;
-  --s-7: 48px;
 
   --r-sm: 4px;
   --r-md: 6px;
-  --r-lg: 8px;
 
   /* Motion tokens (design-taste-frontend) */
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -329,43 +327,11 @@ h3 {
   border-radius: var(--r-md);
 }
 
-.toolbar-label {
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-.quick-rule {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-.seg-btn-xs {
-  padding: 3px 9px;
-  font-size: 12px;
-}
-
 select.qr-model {
   min-height: 28px;
   padding: 2px 26px 2px 8px;
   font-size: 12.5px;
   max-width: 160px;
-}
-
-/* Toggle Strip (Tab 1 quick switches) */
-.toggle-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--s-3) var(--s-5);
-  padding: 13px 18px;
-  margin-bottom: var(--s-6);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
 }
 
 /* Cards & Tables */
@@ -453,13 +419,6 @@ select.qr-model {
   background: #22252c;
   color: var(--ink);
   box-shadow: inset 0 0 0 1px #3e4452;
-}
-
-.seg-btn.is-auto {
-  background: var(--surface-alt);
-  color: var(--ink-strong);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
-  font-weight: 600;
 }
 
 /* Buttons — strict pair + quiet ghost, hover step + press scale */
@@ -672,12 +631,6 @@ select.qr-model {
   background: var(--surface-alt);
   border: 1px solid var(--border);
   color: var(--ink-dim);
-}
-
-.rule-chip-remote {
-  background: var(--tone-active-bg);
-  border-color: var(--tone-active-border);
-  color: var(--tone-active-ink);
 }
 
 .rule-chip-override {
@@ -1324,7 +1277,6 @@ select.nm-model {
   padding-top: 18px;
 }
 
-.disclosure-body .toggle-strip,
 .disclosure-body .toolbar-strip {
   background: var(--bg);
   margin-bottom: var(--s-4);

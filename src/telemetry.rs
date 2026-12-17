@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -66,8 +66,27 @@ struct Inner {
 /// Thread-safe bounded telemetry store with optional persistence for observed native models.
 #[derive(Default)]
 pub struct TrafficLog {
-    inner: RwLock<Inner>,
+    inner: Mutex<Inner>,
     native_cache_path: Option<PathBuf>,
+}
+
+static NATIVE_CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn write_native_cache_sync(path: &PathBuf, list: &[ObservedNativeModel]) {
+    let _write_guard = NATIVE_CACHE_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let nonce: u32 = rand::random();
+        let tmp = path.with_extension(format!("json.{}.{nonce:08x}.tmp", std::process::id()));
+        if fs::write(&tmp, format!("{json}\n")).is_ok() && fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(path);
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 impl TrafficLog {
@@ -85,26 +104,19 @@ impl TrafficLog {
             }
         }
         Self {
-            inner: RwLock::new(inner),
+            inner: Mutex::new(inner),
             native_cache_path: Some(path),
         }
     }
 
-    fn persist_native_models(&self, list: &[ObservedNativeModel]) {
-        let Some(ref path) = self.native_cache_path else {
+    fn persist_native_models(&self, list: Vec<ObservedNativeModel>) {
+        let Some(path) = self.native_cache_path.clone() else {
             return;
         };
-        if let Ok(json) = serde_json::to_string_pretty(list) {
-            let nonce: u32 = rand::random();
-            let tmp = path.with_extension(format!("json.{}.{nonce:08x}.tmp", std::process::id()));
-            if fs::write(&tmp, format!("{json}\n")).is_ok()
-                && fs::rename(&tmp, path).is_err()
-            {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp, path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || write_native_cache_sync(&path, &list));
+        } else {
+            write_native_cache_sync(&path, &list);
         }
     }
     /// Record a completed request without retaining any sensitive payload.
@@ -123,12 +135,9 @@ impl TrafficLog {
         is_web_search: bool,
         error: Option<String>,
     ) {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let now_ms = current_time_ms();
 
-        let Ok(mut guard) = self.inner.write() else {
+        let Ok(mut guard) = self.inner.lock() else {
             return;
         };
         guard.next_id += 1;
@@ -164,7 +173,9 @@ impl TrafficLog {
 
     /// Record whether Antigravity is hitting AICode or Cloud Code for experiment flags.
     pub fn set_detected_route(&self, route: &str) {
-        if let Ok(mut guard) = self.inner.write() {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.stats.detected_route != route
+        {
             guard.stats.detected_route = route.to_owned();
         }
     }
@@ -172,7 +183,7 @@ impl TrafficLog {
     /// Snapshot current stats and recent events.
     #[must_use]
     pub fn snapshot(&self) -> (TrafficStats, Vec<TrafficEvent>) {
-        let Ok(guard) = self.inner.read() else {
+        let Ok(guard) = self.inner.lock() else {
             return (TrafficStats::default(), Vec::new());
         };
         (guard.stats.clone(), guard.events.iter().cloned().collect())
@@ -187,7 +198,7 @@ impl TrafficLog {
             .filter(|id| !is_disabled_model_id(id))
             .collect();
         let snapshot = {
-            let Ok(mut guard) = self.inner.write() else {
+            let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             if active_ids.is_empty() {
@@ -207,7 +218,9 @@ impl TrafficLog {
                     .entry(id.clone())
                     .and_modify(|existing| {
                         existing.display_name.clone_from(display);
-                        existing.category = category.to_owned();
+                        if existing.category != category {
+                            existing.category = category.to_owned();
+                        }
                         existing.last_seen_ms = now_ms;
                     })
                     .or_insert_with(|| ObservedNativeModel {
@@ -220,7 +233,7 @@ impl TrafficLog {
             }
             guard.native_models.values().cloned().collect::<Vec<_>>()
         };
-        self.persist_native_models(&snapshot);
+        self.persist_native_models(snapshot);
     }
 
     /// Record a live generation request for a native model (captures hidden background models too).
@@ -228,7 +241,9 @@ impl TrafficLog {
         let clean = model_id.trim().trim_start_matches("models/");
         if clean.is_empty()
             || clean.starts_with("custom-")
-            || clean.to_ascii_lowercase().starts_with("model_placeholder_")
+            || clean
+                .get(..18)
+                .is_some_and(|p| p.eq_ignore_ascii_case("model_placeholder_"))
             || clean == "unknown"
             || is_disabled_model_id(clean)
         {
@@ -236,64 +251,55 @@ impl TrafficLog {
         }
         let now_ms = current_time_ms();
         let inserted_new = {
-            let Ok(mut guard) = self.inner.write() else {
+            let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            let is_new = !guard.native_models.contains_key(clean);
-            if is_new
-                && guard.native_models.len() >= MAX_NATIVE_MODELS
-                && let Some(evict_key) = guard
-                    .native_models
-                    .iter()
-                    .min_by_key(|(_, m)| (m.hits, m.last_seen_ms))
-                    .map(|(k, _)| k.clone())
-            {
-                guard.native_models.remove(&evict_key);
-            }
-            guard
-                .native_models
-                .entry(clean.to_owned())
-                .and_modify(|existing| {
-                    existing.hits += 1;
-                    existing.last_seen_ms = now_ms;
-                })
-                .or_insert_with(|| ObservedNativeModel {
-                    id: clean.to_owned(),
-                    display_name: clean.to_owned(),
-                    category: if is_background { "background" } else { "picker" }.to_owned(),
-                    hits: 1,
-                    last_seen_ms: now_ms,
-                });
-            if is_new {
-                Some(guard.native_models.values().cloned().collect::<Vec<_>>())
-            } else {
+            if let Some(existing) = guard.native_models.get_mut(clean) {
+                existing.hits += 1;
+                existing.last_seen_ms = now_ms;
                 None
+            } else {
+                if guard.native_models.len() >= MAX_NATIVE_MODELS
+                    && let Some(evict_key) = guard
+                        .native_models
+                        .iter()
+                        .min_by_key(|(_, m)| (m.hits, m.last_seen_ms))
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.native_models.remove(&evict_key);
+                }
+                guard.native_models.insert(
+                    clean.to_owned(),
+                    ObservedNativeModel {
+                        id: clean.to_owned(),
+                        display_name: clean.to_owned(),
+                        category: if is_background { "background" } else { "picker" }.to_owned(),
+                        hits: 1,
+                        last_seen_ms: now_ms,
+                    },
+                );
+                Some(guard.native_models.values().cloned().collect::<Vec<_>>())
             }
         };
         if let Some(snapshot) = inserted_new {
-            self.persist_native_models(&snapshot);
+            self.persist_native_models(snapshot);
         }
     }
 
     /// Return all observed native models sorted with active/background models first.
     #[must_use]
     pub fn native_models_snapshot(&self) -> Vec<ObservedNativeModel> {
-        let Ok(guard) = self.inner.read() else {
+        let Ok(guard) = self.inner.lock() else {
             return Vec::new();
         };
-        let mut list: Vec<ObservedNativeModel> = guard
-            .native_models
-            .values()
-            .filter(|m| !is_disabled_model_id(&m.id))
-            .cloned()
-            .collect();
+        let mut list: Vec<ObservedNativeModel> = guard.native_models.values().cloned().collect();
         list.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.id.cmp(&b.id)));
         list
     }
 
     /// Clear recorded events while preserving cumulative route detection.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.write() {
+        if let Ok(mut guard) = self.inner.lock() {
             guard.events.clear();
         }
     }
@@ -302,7 +308,7 @@ impl TrafficLog {
     #[must_use]
     pub fn last_request_ms(&self) -> Option<u64> {
         self.inner
-            .read()
+            .lock()
             .ok()?
             .events
             .front()

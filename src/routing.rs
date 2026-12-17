@@ -182,16 +182,10 @@ pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &Rou
 }
 
 fn match_auto_map_remote<'a>(cfg: &'a BridgeConfig, normalized_native: &str) -> Option<&'a CustomModelConfig> {
-    let target = normalized_native.to_ascii_lowercase();
     cfg.models.iter().find(|m| {
-        if !m.enabled {
-            return false;
-        }
-        let upstream = strip_models_prefix(&m.upstream_model).to_ascii_lowercase();
-        if upstream != target {
-            return false;
-        }
-        cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+        m.enabled
+            && strip_models_prefix(&m.upstream_model).eq_ignore_ascii_case(normalized_native)
+            && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
     })
 }
 
@@ -400,24 +394,30 @@ fn pick_auto_remote_fallback<'a>(
 }
 
 fn match_direct_custom_model<'a>(cfg: &'a BridgeConfig, normalized: &str) -> Option<&'a CustomModelConfig> {
+    let may_be_slug = normalized
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("custom-"));
     cfg.models.iter().find(|m| {
         if !m.enabled {
             return false;
         }
         let id_clean = strip_models_prefix(&m.id);
-        let slug = catalog_slug(m);
-        id_clean.eq_ignore_ascii_case(normalized) || slug.eq_ignore_ascii_case(normalized)
+        id_clean.eq_ignore_ascii_case(normalized)
+            || (may_be_slug && catalog_slug(m).eq_ignore_ascii_case(normalized))
     })
 }
 
 /// Build an ordered deduplicated chain `[primary, ...fallbacks]` of enabled model + remote pairs.
 #[must_use]
-pub fn build_fallback_chain(cfg: &BridgeConfig, primary: &CustomModelConfig) -> Vec<RemoteCandidate> {
-    let mut visited = HashSet::new();
+pub fn build_fallback_chain<'a>(
+    cfg: &'a BridgeConfig,
+    primary: &'a CustomModelConfig,
+) -> Vec<RemoteCandidate> {
+    let mut visited: HashSet<&str> = HashSet::with_capacity(1 + primary.fallback_models.len());
     let mut chain = Vec::with_capacity(1 + primary.fallback_models.len());
 
-    let mut push_model = |model: &CustomModelConfig| {
-        if !model.enabled || !visited.insert(model.id.clone()) {
+    let mut push_model = |model: &'a CustomModelConfig| {
+        if !model.enabled || !visited.insert(model.id.as_str()) {
             return;
         }
         if let Some(remote) = cfg
@@ -501,7 +501,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn strip_models_prefix(s: &str) -> &str {
+pub(crate) fn strip_models_prefix(s: &str) -> &str {
     let trimmed = s.trim();
     trimmed
         .strip_prefix("models/")

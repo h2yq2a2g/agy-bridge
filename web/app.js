@@ -4,7 +4,6 @@
   const I18N = {
     en: {
       skip: 'Skip to content',
-      'mode.auto': 'Auto',
       'mode.remote': 'Remote',
       'mode.account': 'Account',
       'action.launch': 'Launch Antigravity',
@@ -50,15 +49,10 @@
       'kpi.failed': 'Errors',
       'routing.title': 'Model Routing',
       'routing.desc': 'Choose whether each Antigravity model uses your Account quota or a Remote model.',
-      'routing.webSearch': 'Web Search',
-      'routing.bgFlash': 'Background Fallback',
       'routing.override': 'Override',
       'routing.resetAuto': 'Reset to auto',
       'routing.resetPreset': 'Default Preset',
       'routing.autoAllRemote': '100% Remote (Auto)',
-      'routing.batch': 'Visible:',
-      'routing.allRemote': 'All Remote',
-      'routing.allAccount': 'All Account',
       'cov.allRemote': '100% Remote',
       'cov.mixed': 'Mixed routing',
       'cov.account': 'Account only',
@@ -84,14 +78,12 @@
       'cat.all': 'All',
       'ph.searchModels': 'Search models...',
       'col.model': 'Model',
-      'col.activeRoute': 'Current Route',
       'col.routeVia': 'Use',
       'col.remoteModel': 'Remote Model',
       'col.on': 'On',
       'col.rule': 'Rule',
       'col.match': 'Matches',
       'col.inMenu': 'In Menu',
-      'col.agentRoles': 'Agent Roles',
       'col.fallback': 'Backup Model',
       'col.time': 'Time',
       'col.requested': 'Requested',
@@ -125,7 +117,6 @@
       'prov.title': 'Remote Providers',
       'prov.desc': 'Connect CLIProxyAPI or any Gemini-compatible server. Keys are stored encrypted on this device.',
       'prov.add': 'Add Provider',
-      'prov.f.id': 'Short ID',
       'prov.f.name': 'Display Name',
       'prov.f.url': 'Server URL',
       'prov.f.auth': 'Auth Header',
@@ -139,13 +130,9 @@
       'ext.title': 'Synced Models',
       'ext.desc': 'Enable models to use them in Routing or show them in Antigravity\'s menu.',
       'ext.groupThinking': 'Group thinking levels',
-      'ext.advanced': 'Advanced columns',
       'ext.filterAll': 'All',
       'ext.filterEnabled': 'Enabled',
       'ext.allProviders': 'All providers',
-      'ext.hiddenMenu': 'hidden from menu',
-      'ext.enableAll': 'Enable Visible',
-      'ext.disableAll': 'Disable Visible',
       'ext.clearRoles': 'Clear All Roles',
       'ext.deleteAll': 'Delete All',
       'ext.addManual': 'Add Model',
@@ -206,16 +193,12 @@
       'fx.speed': 'Speed',
       'fx.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject chat effects.',
       'fx.savedHint': 'Chat effects saved — click "Launch Antigravity" above to apply them.',
-      'set.agyTitle': 'Antigravity App',
-      'set.agyDesc': 'Launch Antigravity connected to this bridge without modifying its app files.',
       'set.export': 'Export Config',
       'set.status': 'Status',
       'set.hookStatus': 'Hook Status',
       'set.running': 'Running',
       'set.stopped': 'Stopped',
-      'set.version': 'Version',
       'set.exe': 'App Path',
-      'set.route': 'Account Route',
       'set.proxyConn': 'Bridge Connection',
       'set.connOk': 'Connected via bridge',
       'set.connBypass': 'Bypassing bridge (unhooked)',
@@ -236,7 +219,6 @@
       'env.summaryWslNeeds': 'WSL2 needs setup',
       'env.summarySshNeedsOne': '1 SSH needs attention',
       'env.summarySshNeeds': '{n} SSH need attention',
-      'env.summaryActive': '{parts}',
       'ssh.phHost': 'user@host or ~/.ssh/config name (e.g. ubuntu@1.2.3.4)',
       'ssh.empty': 'No SSH servers found yet. Click "+ Add SSH" to connect a Linux server (SSH key login).',
       'ssh.noClient': 'OpenSSH (ssh) was not found on this PC.',
@@ -294,23 +276,17 @@
       'hook.detail.proxy_only': 'Proxy attached (no CDP debugger port)',
       'hook.detail.unhooked': 'Bypassing bridge (relaunch to hook)',
       'hook.detail.hooking': 'Attaching bridge & CDP...',
-      'set.bridgeUrl': 'Bridge Address',
       'set.detected': 'Detected',
       'set.notFound': 'Not found',
-      'set.bridgeTitle': 'Bridge Settings',
       'set.port': 'Local Port (restart required)',
       'set.timeout': 'Request Timeout (seconds)',
       'set.agyFolder': 'Custom Antigravity Folder (optional)',
       'set.save': 'Save Settings',
-      'update.title': 'Software Updates',
-      'update.desc': 'Checks GitHub Releases and installs updates automatically while keeping your settings.',
       'update.check': 'Check for Updates',
       'update.checking': 'Checking...',
       'update.install': 'Update & Restart',
       'update.downloading': 'Downloading...',
       'update.installing': 'Installing...',
-      'update.current': 'Current Version',
-      'update.latest': 'Latest Release',
       'update.notes': 'Release Notes',
       'update.st.idle': 'Not checked yet',
       'update.st.checking': 'Checking GitHub Releases...',
@@ -327,8 +303,6 @@
       'toast.modelsCleared': 'Deleted all synced models',
       'toast.syncFirst': 'Sync remote models first in Providers & Models',
       'toast.noEnabledRemote': 'Add or enable a provider in Providers & Models first',
-      'toast.batchRemote': 'Visible models routed to Remote',
-      'toast.batchAccount': 'Visible models set to Account',
       'toast.presetRestored': 'Restored default routing preset',
       'toast.allRemoteClean': '100% Remote routing enabled',
       'toast.allRemoteMismatches': '100% Remote active ({n} mismatched model(s) ready to pick below)',
@@ -338,7 +312,6 @@
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
-      'mode.auto': 'Tự động',
       'mode.remote': 'Remote',
       'mode.account': 'Tài khoản',
       'action.launch': 'Mở Antigravity',
@@ -384,15 +357,10 @@
       'kpi.failed': 'Lỗi',
       'routing.title': 'Điều hướng Model',
       'routing.desc': 'Chọn từng model của Antigravity sẽ chạy bằng quota Tài khoản hay model Remote.',
-      'routing.webSearch': 'Tìm kiếm Web',
-      'routing.bgFlash': 'Fallback nền',
       'routing.override': 'Ghi đè',
       'routing.resetAuto': 'Về tự động',
       'routing.resetPreset': 'Preset mặc định',
       'routing.autoAllRemote': '100% Remote (Tự động)',
-      'routing.batch': 'Đang hiện:',
-      'routing.allRemote': 'Remote hết',
-      'routing.allAccount': 'Tài khoản hết',
       'cov.allRemote': '100% Remote',
       'cov.mixed': 'Hỗn hợp',
       'cov.account': 'Chỉ dùng Tài khoản',
@@ -418,14 +386,12 @@
       'cat.all': 'Tất cả',
       'ph.searchModels': 'Tìm model...',
       'col.model': 'Model',
-      'col.activeRoute': 'Đang chạy qua',
       'col.routeVia': 'Nguồn chạy',
       'col.remoteModel': 'Model Remote thay thế',
       'col.on': 'Bật',
       'col.rule': 'Quy tắc',
       'col.match': 'Áp dụng cho',
       'col.inMenu': 'Hiện menu',
-      'col.agentRoles': 'Vai trò Agent',
       'col.fallback': 'Model dự phòng',
       'col.time': 'Giờ',
       'col.requested': 'Model gọi',
@@ -459,7 +425,6 @@
       'prov.title': 'Nguồn API Remote',
       'prov.desc': 'Kết nối CLIProxyAPI hoặc server tương thích Gemini. API key được mã hóa ngay trên máy.',
       'prov.add': 'Thêm nguồn',
-      'prov.f.id': 'Mã ngắn',
       'prov.f.name': 'Tên hiển thị',
       'prov.f.url': 'Địa chỉ server',
       'prov.f.auth': 'Kiểu xác thực',
@@ -473,13 +438,9 @@
       'ext.title': 'Model đã đồng bộ',
       'ext.desc': 'Bật model để dùng ở tab Điều hướng hoặc hiện trong menu chọn của Antigravity.',
       'ext.groupThinking': 'Gộp các mức thinking',
-      'ext.advanced': 'Hiện cột nâng cao',
       'ext.filterAll': 'Tất cả',
       'ext.filterEnabled': 'Đang bật',
       'ext.allProviders': 'Mọi nguồn',
-      'ext.hiddenMenu': 'ẩn khỏi menu',
-      'ext.enableAll': 'Bật đang hiện',
-      'ext.disableAll': 'Tắt đang hiện',
       'ext.clearRoles': 'Bỏ hết vai trò',
       'ext.deleteAll': 'Xóa hết',
       'ext.addManual': 'Thêm model',
@@ -540,16 +501,12 @@
       'fx.speed': 'Tốc độ',
       'fx.relaunchHint': 'Sau khi bật mascot hoặc đổi hiệu ứng, bấm "Mở Antigravity" ở góc trên 1 lần để áp vào app.',
       'fx.savedHint': 'Đã lưu hiệu ứng chat — bấm "Mở Antigravity" ở góc trên để áp vào app.',
-      'set.agyTitle': 'Ứng dụng Antigravity',
-      'set.agyDesc': 'Mở Antigravity kết nối sẵn qua cầu nối mà không chỉnh sửa file cài đặt.',
       'set.export': 'Xuất cấu hình',
       'set.status': 'Trạng thái',
       'set.hookStatus': 'Trạng thái Hook',
       'set.running': 'Đang chạy',
       'set.stopped': 'Đã tắt (OFF)',
-      'set.version': 'Phiên bản',
       'set.exe': 'Đường dẫn app',
-      'set.route': 'Tuyến tài khoản',
       'set.proxyConn': 'Kết nối Bridge',
       'set.connOk': 'Đang đi qua Bridge',
       'set.connBypass': 'Đang đi thẳng Google (chưa hook)',
@@ -570,7 +527,6 @@
       'env.summaryWslNeeds': 'WSL2 cần bật',
       'env.summarySshNeedsOne': '1 SSH cần xử lý',
       'env.summarySshNeeds': '{n} SSH cần xử lý',
-      'env.summaryActive': '{parts}',
       'ssh.phHost': 'user@host hoặc tên trong ~/.ssh/config (VD ubuntu@1.2.3.4)',
       'ssh.empty': 'Chưa tìm thấy máy chủ SSH nào. Bấm "+ Thêm SSH" để nối máy Linux (dùng SSH key).',
       'ssh.noClient': 'Không tìm thấy OpenSSH (ssh) trên máy này.',
@@ -628,23 +584,17 @@
       'hook.detail.proxy_only': 'Đã nối Proxy (chưa có cổng CDP)',
       'hook.detail.unhooked': 'Chưa đi qua Bridge (bấm Hook hoặc bật tự động)',
       'hook.detail.hooking': 'Đang gắn Proxy & CDP...',
-      'set.bridgeUrl': 'Địa chỉ cầu nối',
       'set.detected': 'Đã tìm thấy',
       'set.notFound': 'Chưa tìm thấy',
-      'set.bridgeTitle': 'Cài đặt cầu nối',
       'set.port': 'Cổng nội bộ (cần mở lại app)',
       'set.timeout': 'Thời gian chờ tối đa (giây)',
       'set.agyFolder': 'Thư mục Antigravity tùy chỉnh (tùy chọn)',
       'set.save': 'Lưu cài đặt',
-      'update.title': 'Cập nhật phần mềm',
-      'update.desc': 'Tự kiểm tra GitHub Releases và cập nhật bản mới mà vẫn giữ nguyên cấu hình.',
       'update.check': 'Kiểm tra cập nhật',
       'update.checking': 'Đang kiểm tra...',
       'update.install': 'Cập nhật & Khởi động lại',
       'update.downloading': 'Đang tải...',
       'update.installing': 'Đang cài đặt...',
-      'update.current': 'Bản hiện tại',
-      'update.latest': 'Bản mới nhất',
       'update.notes': 'Ghi chú bản phát hành',
       'update.st.idle': 'Chưa kiểm tra',
       'update.st.checking': 'Đang kiểm tra GitHub...',
@@ -661,8 +611,6 @@
       'toast.modelsCleared': 'Đã xóa toàn bộ model đã đồng bộ',
       'toast.syncFirst': 'Hãy đồng bộ model trước trong tab Nguồn & Model',
       'toast.noEnabledRemote': 'Hãy thêm hoặc bật một nguồn Remote trong tab Nguồn & Model trước',
-      'toast.batchRemote': 'Đã chuyển các model đang hiện sang Remote',
-      'toast.batchAccount': 'Đã chuyển các model đang hiện về Tài khoản',
       'toast.presetRestored': 'Đã khôi phục preset mặc định',
       'toast.allRemoteClean': 'Đã bật điều hướng 100% Remote',
       'toast.allRemoteMismatches': 'Đã bật 100% Remote (còn {n} model lệch tên cần chọn thay thế bên dưới)',
@@ -680,6 +628,11 @@
   let logsOpen = false;
   let logSourceFilter = 'all';
   let latestLogEntries = [];
+  let lastLogId = 0;
+  let renderedLogFilter = null;
+  let lastTrafficSig = '';
+  let lastLiveVisualSig = '';
+  let lastLiveWslSig = '';
   let latestUpdateStatus = null;
   let extStateFilter = 'all';
   let extProviderFilter = 'all';
@@ -788,7 +741,8 @@
       || s.includes('embedding')
       || s === 'gemini-2.5-flash'
       || s === 'gemini-2.5-flash-thinking'
-      || s === 'gemini-3-flash';
+      || s === 'gemini-3-flash'
+      || s === 'gemini-flash-worker-agy';
   }
 
   function isAgentNative(m) {
@@ -877,7 +831,8 @@
     const focusSnap = captureFocusState();
     const prevPort = config?.server?.port;
     config = await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
-    if (prevPort && config?.server?.port && prevPort !== config.server.port) {
+    const portChanged = Boolean(prevPort && config?.server?.port && prevPort !== config.server.port);
+    if (portChanged) {
       Object.keys(sshProbes).forEach((k) => delete sshProbes[k]);
       Object.keys(sshProbeTs).forEach((k) => delete sshProbeTs[k]);
     }
@@ -885,7 +840,9 @@
     if (activeTab === 'routing') {
       await refreshNativeModels(true);
     }
-    refreshSshHosts();
+    if (activeTab === 'settings' || portChanged) {
+      refreshSshHosts();
+    }
     restoreFocusState(focusSnap, scrollY);
     if (notice) showToast(notice);
   }
@@ -938,7 +895,7 @@
 
   function isNonTextRemoteModel(idOrUpstream) {
     const s = String(idOrUpstream || '').toLowerCase();
-    return ['image', 'imagen', 'tts', 'audio', 'embedding', 'veo'].some((kw) => s.includes(kw));
+    return ['image', 'imagen', 'nano-banana', 'tts', 'audio', 'embedding', 'veo'].some((kw) => s.includes(kw));
   }
 
   function suggestedRemoteModels(nativeId) {
@@ -1844,6 +1801,27 @@
       return;
     }
 
+    const emptyOpt = `<option value="">${esc(t('select.model'))}</option>`;
+    const enabledOpts = allModels
+      .filter((m) => m.enabled)
+      .map((m) => {
+        const val = esc(m.id);
+        const name = esc(m.displayName);
+        return {
+          id: m.id,
+          opt: `<option value="${val}">${name}</option>`,
+          sel: `<option value="${val}" selected>${name}</option>`,
+        };
+      });
+    const buildBackupOptions = (selectedId, excludeId) => {
+      const parts = [emptyOpt];
+      for (const o of enabledOpts) {
+        if (o.id === excludeId) continue;
+        parts.push(o.id === selectedId ? o.sel : o.opt);
+      }
+      return parts.join('');
+    };
+
     tbody.innerHTML = models.map((m) => {
       const fb = (m.fallbackModels || [])[0] || '';
       const validFb = fb && fb !== m.id ? fb : '';
@@ -1870,7 +1848,7 @@
             </label>
           </td>
           <td>
-            <select class="m-fb" aria-label="Backup for ${esc(m.displayName)}">${modelOptionsHtml(validFb, t('select.model'), m.id)}</select>
+            <select class="m-fb" aria-label="Backup for ${esc(m.displayName)}">${buildBackupOptions(validFb, m.id)}</select>
           </td>
           <td>
             <button type="button" class="btn-icon m-del" title="${esc(t('action.remove'))}">&times;</button>
@@ -1927,7 +1905,7 @@
       });
     });
 
-    $('nm-fallback').innerHTML = modelOptionsHtml('');
+    $('nm-fallback').innerHTML = buildBackupOptions('', null);
   }
 
   async function refreshTraffic() {
@@ -1944,8 +1922,15 @@
         rb.classList.remove('hidden');
       }
 
-      const tbody = $('traffic-tbody');
+      if (activeTab !== 'activity') return;
+
       const events = data.events || [];
+      const first = events[0];
+      const sig = `${lang}:${s.totalRequests ?? 0}:${events.length}:${first?.timestampMs ?? 0}:${first?.status ?? 0}:${first?.latencyMs ?? 0}`;
+      if (sig === lastTrafficSig) return;
+      lastTrafficSig = sig;
+
+      const tbody = $('traffic-tbody');
       if (!events.length) {
         tbody.innerHTML = `<tr><td colspan="7" class="empty-row">${esc(t('act.empty'))}</td></tr>`;
         return;
@@ -2039,14 +2024,23 @@
 
     $('proxy-bypass-banner')?.classList.toggle('hidden', !(st.running && (hs === 'unhooked' || st.proxyConnected === false)));
     updateWslBanner();
-    renderEnvironments();
+
+    const wslSig = JSON.stringify([agyRunning, st.wsl || null]);
+    if (wslSig !== lastLiveWslSig) {
+      lastLiveWslSig = wslSig;
+      renderEnvironments();
+    }
     if (st.detectedLogRoute && $('route-badge').classList.contains('hidden')) {
       $('route-badge').textContent = st.detectedLogRoute;
       $('route-badge').classList.remove('hidden');
     }
 
-    renderWallpaper();
-    renderChatEffects();
+    const visualSig = `${agyRunning ? 1 : 0}:${cdpActive ? 1 : 0}`;
+    if (visualSig !== lastLiveVisualSig) {
+      lastLiveVisualSig = visualSig;
+      renderWallpaper();
+      renderChatEffects();
+    }
   }
 
   async function refreshAntigravity() {
@@ -2074,10 +2068,14 @@
       masterMode: cfg.masterMode,
       port: cfg.server?.port,
       timeout: cfg.server?.upstreamTimeoutSec,
+      autoMapNative: cfg.autoMapNative,
+      hideBackgroundInPicker: cfg.hideBackgroundInPicker,
+      hideMappedDuplicatesInPicker: cfg.hideMappedDuplicatesInPicker,
+      mirrorRemoteCatalog: cfg.mirrorRemoteCatalog,
+      groupThinkingLevels: cfg.groupThinkingLevels,
       remotes: cfg.remotes || [],
       models: cfg.models || [],
       rules: cfg.rules || [],
-      agentRoles: cfg.agentRoles || {},
     });
     let hash = 0x811c9dc5;
     for (let i = 0; i < payload.length; i += 1) {
@@ -2642,26 +2640,48 @@
     }
   }
 
-  async function refreshLogs() {
+  function formatLogLineHtml(entry) {
+    const tag = entry.source === 'antigravity' ? 'AGY' : entry.level;
+    const lvlCls = entry.level === 'ERROR'
+      ? 'log-tag-error'
+      : entry.level === 'WARN'
+        ? 'log-tag-warn'
+        : '';
+    return `<div class="log-line"><span class="log-ts">${fmtTime(entry.timestampMs)}</span><span class="log-tag ${lvlCls}">${esc(tag)}</span><span class="log-msg">${esc(entry.message)}</span></div>`;
+  }
+
+  async function refreshLogs(reset = false) {
     if (!logsOpen) return;
     try {
-      const data = await api(`/api/logs?source=${encodeURIComponent(logSourceFilter)}`);
-      latestLogEntries = data.entries || [];
+      const fullReload = reset || renderedLogFilter !== logSourceFilter || lastLogId === 0;
+      const sinceParam = !fullReload && lastLogId > 0 ? `&sinceId=${lastLogId}` : '';
+      const data = await api(`/api/logs?source=${encodeURIComponent(logSourceFilter)}${sinceParam}`);
+      const incoming = data.entries || [];
       const el = $('logs-output');
       const stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-      if (!latestLogEntries.length) {
-        el.innerHTML = `<div class="log-empty">${esc(t('logs.empty'))}</div>`;
+
+      if (fullReload) {
+        renderedLogFilter = logSourceFilter;
+        latestLogEntries = incoming;
+        lastLogId = incoming.length ? (incoming[incoming.length - 1].id || 0) : 0;
+        if (!latestLogEntries.length) {
+          el.innerHTML = `<div class="log-empty">${esc(t('logs.empty'))}</div>`;
+          return;
+        }
+        el.innerHTML = latestLogEntries.map(formatLogLineHtml).join('');
+        if (stickBottom) el.scrollTop = el.scrollHeight;
         return;
       }
-      el.innerHTML = latestLogEntries.map((entry) => {
-        const tag = entry.source === 'antigravity' ? 'AGY' : entry.level;
-        const lvlCls = entry.level === 'ERROR'
-          ? 'log-tag-error'
-          : entry.level === 'WARN'
-            ? 'log-tag-warn'
-            : '';
-        return `<div class="log-line"><span class="log-ts">${fmtTime(entry.timestampMs)}</span><span class="log-tag ${lvlCls}">${esc(tag)}</span><span class="log-msg">${esc(entry.message)}</span></div>`;
-      }).join('');
+
+      if (!incoming.length) return;
+      if (!latestLogEntries.length) el.innerHTML = '';
+      latestLogEntries.push(...incoming);
+      el.insertAdjacentHTML('beforeend', incoming.map(formatLogLineHtml).join(''));
+      while (latestLogEntries.length > 1000) {
+        latestLogEntries.shift();
+        el.firstElementChild?.remove();
+      }
+      lastLogId = incoming[incoming.length - 1].id || lastLogId;
       if (stickBottom) el.scrollTop = el.scrollHeight;
     } catch { /* ignore */ }
   }
@@ -2883,7 +2903,11 @@
         vidEl.src = mediaPath;
       }
       vidEl.classList.remove('hidden');
-      vidEl.play?.().catch(() => {});
+      if (activeTab === 'settings') {
+        vidEl.play?.().catch(() => {});
+      } else {
+        try { vidEl.pause(); } catch { /* ignore */ }
+      }
       emptyEl.classList.add('hidden');
     } else {
       try { vidEl.pause(); } catch { /* ignore */ }
@@ -3015,6 +3039,12 @@
     });
     syncTabIndicator();
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
+    ['wp-preview-video', 'mascot-preview-video'].forEach((id) => {
+      const v = $(id);
+      if (!v || v.classList.contains('hidden')) return;
+      if (activeTab === 'settings') v.play?.().catch(() => {});
+      else try { v.pause(); } catch { /* ignore */ }
+    });
     updateWslBanner();
     if (activeTab === 'routing') refreshNativeModels(true);
     if (activeTab === 'activity') {
@@ -3033,12 +3063,15 @@
     btn.addEventListener('click', () => {
       lang = btn.dataset.lang;
       localStorage.setItem('agy_bridge_lang', lang);
+      lastTrafficSig = '';
+      renderedLogFilter = null;
       applyStaticI18n();
       renderAll();
       if (latestAntigravity) renderAntigravityLive(latestAntigravity);
       renderEnvironments();
       refreshAntigravity();
-      if (logsOpen) refreshLogs();
+      if (activeTab === 'activity') refreshTraffic();
+      if (logsOpen) refreshLogs(true);
     });
   });
 
@@ -3426,6 +3459,7 @@
 
   $('btn-clear-traffic').addEventListener('click', async () => {
     await api('/api/traffic', { method: 'DELETE' });
+    lastTrafficSig = '';
     refreshTraffic();
     showToast(t('action.clear'));
   });
@@ -3434,7 +3468,7 @@
   $('btn-close-logs').addEventListener('click', () => setLogsOpen(false));
   $('btn-clear-logs').addEventListener('click', async () => {
     await api('/api/logs', { method: 'DELETE' });
-    refreshLogs();
+    refreshLogs(true);
     showToast(t('logs.clear'));
   });
   $('btn-copy-logs').addEventListener('click', async () => {
@@ -3452,7 +3486,7 @@
     btn.addEventListener('click', () => {
       logSourceFilter = btn.dataset.logSrc;
       document.querySelectorAll('.log-src-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
-      refreshLogs();
+      refreshLogs(true);
     });
   });
 

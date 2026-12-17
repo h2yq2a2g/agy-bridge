@@ -127,8 +127,30 @@ pub fn reserve_loopback_port() -> Option<u16> {
 /// Inspect the local machine for a standalone Antigravity Desktop installation.
 #[must_use]
 pub fn detect_status(explicit_resources: Option<&str>, proxy_url: &str) -> AntigravityStatus {
+    detect_status_inner(explicit_resources, proxy_url, true)
+}
+
+/// Inspect the local machine while skipping `language_server.log` parsing (for callers that
+/// already overlay live monitor status).
+#[must_use]
+pub fn detect_status_without_log(
+    explicit_resources: Option<&str>,
+    proxy_url: &str,
+) -> AntigravityStatus {
+    detect_status_inner(explicit_resources, proxy_url, false)
+}
+
+fn detect_status_inner(
+    explicit_resources: Option<&str>,
+    proxy_url: &str,
+    read_log: bool,
+) -> AntigravityStatus {
     let found_paths = locate_antigravity(explicit_resources);
-    let (log_route, proxy_connected) = inspect_ls_log(proxy_url);
+    let (log_route, proxy_connected) = if read_log {
+        inspect_ls_log(proxy_url)
+    } else {
+        (None, None)
+    };
     let wsl = detect_wsl_status();
     match found_paths {
         Some((exe, resources, version)) => AntigravityStatus {
@@ -181,22 +203,6 @@ pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> R
     launch_with_proxy_options(explicit_resources, proxy_url, None, None)
 }
 
-/// Launch Antigravity Desktop silently (no console window) and stream stdout/stderr into `logs`.
-///
-/// # Errors
-/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
-pub fn launch_with_proxy_with_logs(
-    explicit_resources: Option<&str>,
-    proxy_url: &str,
-    logs: Option<Arc<RuntimeLog>>,
-) -> Result<String> {
-    launch_with_proxy_options(explicit_resources, proxy_url, logs, None)
-}
-
-/// Launch Antigravity Desktop silently with proxy env vars, optional logs, and optional loopback CDP port.
-///
-/// # Errors
-/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 /// Persist the latest bridge launch PID & CDP port so restarts can seamlessly re-attach.
 pub fn save_runtime_hook(data_dir: &Path, record: &RuntimeHookRecord) {
     let Ok(json) = serde_json::to_string_pretty(record) else {
@@ -204,12 +210,16 @@ pub fn save_runtime_hook(data_dir: &Path, record: &RuntimeHookRecord) {
     };
     let _ = fs::create_dir_all(data_dir);
     let target = data_dir.join(RUNTIME_HOOK_FILE);
-    let tmp = data_dir.join(format!("{RUNTIME_HOOK_FILE}.tmp"));
-    if fs::write(&tmp, format!("{json}\n")).is_ok()
-        && fs::rename(&tmp, &target).is_err()
-    {
+    let nonce: u32 = rand::random();
+    let tmp = data_dir.join(format!(
+        ".{RUNTIME_HOOK_FILE}.{}.{nonce:08x}.tmp",
+        std::process::id()
+    ));
+    if fs::write(&tmp, format!("{json}\n")).is_ok() && fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&target);
-        let _ = fs::rename(&tmp, &target);
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -249,6 +259,15 @@ pub fn select_main_antigravity_pid(agy_procs: &[(u32, u32)], ls_parents: &HashSe
         .or_else(|| agy_procs.iter().map(|&(pid, _)| pid).min())
 }
 
+#[cfg(windows)]
+fn utf16_eq_ignore_ascii_case(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    wide.len() == bytes.len()
+        && wide.iter().zip(bytes.iter()).all(|(&w, &b)| {
+            u8::try_from(w).is_ok_and(|wb| wb.eq_ignore_ascii_case(&b))
+        })
+}
+
 /// Detect whether Antigravity Desktop is currently running and return its main Electron PID.
 #[must_use]
 pub fn find_running_antigravity_pid() -> Option<u32> {
@@ -285,11 +304,11 @@ pub fn find_running_antigravity_pid() -> Option<u32> {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
-                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                    if exe_name.eq_ignore_ascii_case("antigravity.exe") {
+                    let exe_slice = &entry.szExeFile[..end];
+                    if utf16_eq_ignore_ascii_case(exe_slice, "antigravity.exe") {
                         agy.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                    } else if exe_name.eq_ignore_ascii_case("language_server.exe")
-                        || exe_name.eq_ignore_ascii_case("wsl.exe")
+                    } else if utf16_eq_ignore_ascii_case(exe_slice, "language_server.exe")
+                        || utf16_eq_ignore_ascii_case(exe_slice, "wsl.exe")
                     {
                         ls.insert(entry.th32ParentProcessID);
                     }
@@ -695,12 +714,23 @@ fn probe_install_root(root: &Path) -> Option<(PathBuf, PathBuf, Option<String>)>
     }
 }
 
+struct LsLogCache {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    proxy_url: String,
+    result: (Option<String>, Option<bool>),
+}
+
+static LS_LOG_CACHE: std::sync::Mutex<Option<LsLogCache>> = std::sync::Mutex::new(None);
+
 fn inspect_ls_log(proxy_url: &str) -> (Option<String>, Option<bool>) {
     inspect_ls_log_since(proxy_url, None)
 }
 
 /// Inspect the tail (up to 256 KiB) of Antigravity's `language_server.log`,
 /// returning `(None, None)` if the file predates `min_mtime`.
+/// Caches the parsed result by `(path, len, mtime, proxy_url)` to avoid redundant 256 KiB reads.
 #[must_use]
 pub fn inspect_ls_log_since(
     proxy_url: &str,
@@ -715,16 +745,27 @@ pub fn inspect_ls_log_since(
     let Ok(meta) = fs::metadata(&log_path) else {
         return (None, None);
     };
+    let modified = meta.modified().ok();
     if let Some(since) = min_mtime
-        && let Ok(modified) = meta.modified()
-        && modified < since
+        && let Some(mtime) = modified
+        && mtime < since
     {
         return (None, None);
     }
+    let len = meta.len();
+    if let Ok(guard) = LS_LOG_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == log_path
+        && cached.len == len
+        && cached.modified == modified
+        && cached.proxy_url == proxy_url
+    {
+        return cached.result.clone();
+    }
+
     let Ok(mut file) = File::open(&log_path) else {
         return (None, None);
     };
-    let len = meta.len();
     let start = len.saturating_sub(TAIL_BYTES);
     if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
         return (None, None);
@@ -734,7 +775,17 @@ pub fn inspect_ls_log_since(
         return (None, None);
     }
     let raw = String::from_utf8_lossy(&buf);
-    inspect_ls_log_str(&raw, proxy_url)
+    let result = inspect_ls_log_str(&raw, proxy_url);
+    if let Ok(mut guard) = LS_LOG_CACHE.lock() {
+        *guard = Some(LsLogCache {
+            path: log_path,
+            len,
+            modified,
+            proxy_url: proxy_url.to_owned(),
+            result: result.clone(),
+        });
+    }
+    result
 }
 
 fn matches_proxy_url_prefix(candidate: &str, base: &str) -> bool {

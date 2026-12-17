@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -32,7 +32,7 @@ pub struct LogEntry {
 #[derive(Default)]
 pub struct RuntimeLog {
     next_id: AtomicU64,
-    entries: RwLock<VecDeque<LogEntry>>,
+    entries: Mutex<VecDeque<LogEntry>>,
 }
 
 impl RuntimeLog {
@@ -44,7 +44,11 @@ impl RuntimeLog {
 
     /// Append a line (stripping ANSI escape codes and skipping empty lines).
     pub fn push(&self, source: &str, level: &str, raw_message: &str) {
-        let cleaned = strip_ansi(raw_message);
+        let cleaned = if raw_message.as_bytes().contains(&0x1b) {
+            std::borrow::Cow::Owned(strip_ansi(raw_message))
+        } else {
+            std::borrow::Cow::Borrowed(raw_message)
+        };
         let trimmed = cleaned.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
             return;
@@ -55,7 +59,7 @@ impl RuntimeLog {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
-        let Ok(mut guard) = self.entries.write() else {
+        let Ok(mut guard) = self.entries.lock() else {
             return;
         };
         if guard.len() >= MAX_LOG_LINES {
@@ -70,21 +74,32 @@ impl RuntimeLog {
         });
     }
 
-    /// Return captured log lines in chronological order, optionally filtered by source.
+    /// Return captured log lines in chronological order, optionally filtered by source and `since_id`.
     #[must_use]
     pub fn snapshot(&self, source_filter: Option<&str>) -> Vec<LogEntry> {
-        let Ok(guard) = self.entries.read() else {
+        self.snapshot_since(source_filter, None)
+    }
+
+    /// Return captured log lines strictly newer than `since_id` (if provided).
+    #[must_use]
+    pub fn snapshot_since(&self, source_filter: Option<&str>, since_id: Option<u64>) -> Vec<LogEntry> {
+        let Ok(guard) = self.entries.lock() else {
             return Vec::new();
         };
-        match source_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
-            Some(src) => guard.iter().filter(|e| e.source == src).cloned().collect(),
-            None => guard.iter().cloned().collect(),
-        }
+        let src = source_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let after = since_id.unwrap_or(0);
+        guard
+            .iter()
+            .filter(|e| e.id > after && src.is_none_or(|f| e.source == f))
+            .cloned()
+            .collect()
     }
 
     /// Clear all stored runtime log lines.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
+        if let Ok(mut guard) = self.entries.lock() {
             guard.clear();
         }
     }
