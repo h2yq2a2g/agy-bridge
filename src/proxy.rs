@@ -575,7 +575,15 @@ async fn handle_generation(
         state.trigger_auto_sync("unknown-native-model");
     }
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
-    let session = extract_session_meta(&parsed, headers);
+    let is_bg_request = is_background_model(&requested_model) || is_background_model(route_model);
+    let session = {
+        let meta = extract_session_meta(&parsed, headers);
+        if is_bg_request {
+            meta.without_session_affinity()
+        } else {
+            meta
+        }
+    };
     let decision = resolve_route(&cfg, route_model, is_web_search);
 
     match decision {
@@ -728,7 +736,15 @@ async fn handle_count_tokens(
     };
 
     drop(body);
-    let session = extract_session_meta(&parsed, headers);
+    let is_bg_request = is_background_model(&requested_model) || is_background_model(route_model);
+    let session = {
+        let meta = extract_session_meta(&parsed, headers);
+        if is_bg_request {
+            meta.without_session_affinity()
+        } else {
+            meta
+        }
+    };
     let gemini_payload = if wrap_cloud_code {
         unwrap_cloud_code_request(parsed, true)
     } else {
@@ -748,15 +764,16 @@ async fn handle_count_tokens(
             if is_self_loop_url(&target_url, bound_port) {
                 continue;
             }
-            let effective_session = if idx > 0
+            let switched_remote = idx > 0
                 && chain
                     .first()
-                    .is_some_and(|first| first.remote.id != candidate.remote.id)
-            {
-                session.scoped_for_remote(&candidate.remote.id)
-            } else {
-                session.clone()
-            };
+                    .is_some_and(|first| first.remote.id != candidate.remote.id);
+            let effective_session = session.for_remote_candidate(
+                route_model,
+                &candidate.model.upstream_model,
+                switched_remote,
+                &candidate.remote.id,
+            );
             let req = state
                 .http
                 .post(&target_url)
@@ -798,10 +815,14 @@ async fn dispatch_remote_chain(
     matched_rule: Option<String>,
     started: Instant,
 ) -> Response<Body> {
-    let first_remote_id = chain.first().map(|c| c.remote.id.as_str()).unwrap_or("");
+    let first_candidate = chain.first();
+    let first_remote_id = first_candidate.map(|c| c.remote.id.as_str()).unwrap_or("");
+    let primary_is_bg = is_background_model(requested_model)
+        || first_candidate.is_some_and(|c| is_background_model(&c.model.upstream_model));
     let initial_origin = format!("remote:{first_remote_id}");
     let boundary_keys = session.boundary_keys();
     let initial_crossed = !first_remote_id.is_empty()
+        && !primary_is_bg
         && state.record_and_check_route_boundary(&boundary_keys, &initial_origin);
     if initial_crossed {
         scrub_cross_boundary_artifacts(&mut gemini_payload);
@@ -837,8 +858,10 @@ async fn dispatch_remote_chain(
             warn!(remote = %candidate.remote.id, "refused remote self-loop");
             continue;
         }
+        let is_bg_candidate = is_background_model(requested_model)
+            || is_background_model(&candidate.model.upstream_model);
         let switched_remote = idx > 0 && candidate.remote.id != first_remote_id;
-        if switched_remote {
+        if switched_remote && !is_bg_candidate {
             let _ = state.record_and_check_route_boundary(
                 &boundary_keys,
                 &format!("remote:{}", candidate.remote.id),
@@ -849,11 +872,12 @@ async fn dispatch_remote_chain(
         } else {
             &primary_payload
         };
-        let effective_session = if switched_remote {
-            session.scoped_for_remote(&candidate.remote.id)
-        } else {
-            session.clone()
-        };
+        let effective_session = session.for_remote_candidate(
+            requested_model,
+            &candidate.model.upstream_model,
+            switched_remote,
+            &candidate.remote.id,
+        );
         let max_attempts = if chain.len() == 1 { 2 } else { 1 };
 
         for attempt in 0..max_attempts {
@@ -1719,6 +1743,40 @@ impl SessionMeta {
         keys
     }
 
+    /// Strip session/conversation affinity identifiers (used for background utility models
+    /// tagged `bg` such as `flash-lite`, `tab_*`, `-tiered`, etc.) so ephemeral background
+    /// calls never bind or poison the main chat session's upstream CPA auth affinity.
+    fn without_session_affinity(&self) -> Self {
+        Self {
+            session_id: None,
+            parent_session_id: None,
+            conversation_id: None,
+            request_type: self.request_type.clone(),
+            goog_request_reason: self.goog_request_reason.clone(),
+            vertex_shared_request_type: self.vertex_shared_request_type.clone(),
+        }
+    }
+
+    /// Derive the effective session metadata for a remote candidate:
+    /// - Background-tagged models omit `x-session-id`, `x-parent-session-id`, and `x-conversation-id`.
+    /// - Cross-remote failovers derive a remote-scoped session identity.
+    /// - Primary chat/agent models keep their full session metadata intact.
+    fn for_remote_candidate(
+        &self,
+        requested_model: &str,
+        candidate_upstream_model: &str,
+        switched_remote: bool,
+        remote_id: &str,
+    ) -> Self {
+        if is_background_model(requested_model) || is_background_model(candidate_upstream_model) {
+            self.without_session_affinity()
+        } else if switched_remote {
+            self.scoped_for_remote(remote_id)
+        } else {
+            self.clone()
+        }
+    }
+
     /// Derive a remote-scoped session identity when failing over across distinct remotes
     /// so Remote B never receives Remote A's raw session/conversation identifiers.
     fn scoped_for_remote(&self, remote_id: &str) -> Self {
@@ -2470,6 +2528,70 @@ mod tests {
         assert_eq!(req.headers().get("x-agy-bridge-client").and_then(|v| v.to_str().ok()), Some(BRIDGE_CLIENT_HEADER));
         assert_eq!(req.headers().get("x-goog-request-reason").and_then(|v| v.to_str().ok()), Some("custom-reason"));
         assert_eq!(req.headers().get("x-vertex-ai-llm-shared-request-type").and_then(|v| v.to_str().ok()), Some("shared-default"));
+    }
+
+    #[test]
+    fn background_models_omit_session_affinity_headers_while_chat_models_keep_them() {
+        let remote = RemoteConfig {
+            id: "cpa".to_owned(),
+            name: "CPA".to_owned(),
+            enabled: true,
+            base_url: "http://127.0.0.1:8317".to_owned(),
+            auth_style: AuthStyle::GoogApiKey,
+            api_key: "sk-test".to_owned(),
+            custom_headers: std::collections::BTreeMap::new(),
+        };
+        let meta = SessionMeta {
+            session_id: Some("sess-chat-1".to_owned()),
+            parent_session_id: Some("sess-parent-0".to_owned()),
+            conversation_id: Some("conv-root-0".to_owned()),
+            request_type: Some("agent".to_owned()),
+            goog_request_reason: Some("agent_turn".to_owned()),
+            vertex_shared_request_type: Some("interactive".to_owned()),
+        };
+        let client = reqwest::Client::new();
+
+        for (requested, upstream, switched) in [
+            ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", false),
+            ("gemini-3.5-flash-lite", "gemini-4-neon-xhigh", true),
+            ("MODEL_PLACEHOLDER_M800", "gemini-3-flash", false),
+            ("tab_flash_lite_preview", "tab_flash_lite_preview", true),
+            ("gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-high", false),
+            ("gemini-flash-worker-agy", "gemini-flash-worker-agy", false),
+        ] {
+            let eff = meta.for_remote_candidate(requested, upstream, switched, "cpa-b");
+            assert!(eff.boundary_keys().is_empty(), "bg pair ({requested}, {upstream}) must have no boundary keys");
+            let req = apply_remote_headers(
+                client.post("http://127.0.0.1:8317/v1beta/models/m:streamGenerateContent?alt=sse"),
+                &remote,
+                Some(&eff),
+            )
+            .build()
+            .expect("build bg request");
+            assert!(req.headers().get("x-session-id").is_none(), "bg pair ({requested}, {upstream}) must omit x-session-id");
+            assert!(req.headers().get("x-parent-session-id").is_none(), "bg pair ({requested}, {upstream}) must omit x-parent-session-id");
+            assert!(req.headers().get("x-conversation-id").is_none(), "bg pair ({requested}, {upstream}) must omit x-conversation-id");
+            assert_eq!(req.headers().get("x-agy-bridge-client").and_then(|v| v.to_str().ok()), Some(BRIDGE_CLIENT_HEADER));
+            assert_eq!(req.headers().get("x-agy-bridge-request-type").and_then(|v| v.to_str().ok()), Some("agent"));
+            assert_eq!(req.headers().get("x-goog-request-reason").and_then(|v| v.to_str().ok()), Some("agent_turn"));
+            assert_eq!(req.headers().get("x-vertex-ai-llm-shared-request-type").and_then(|v| v.to_str().ok()), Some("interactive"));
+        }
+
+        // Chat and orchestrator models keep full session affinity on primary remote and scoped IDs on failover.
+        for (requested, upstream) in [
+            ("gemini-helium-xhigh", "gemini-helium-xhigh"),
+            ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh"),
+            ("gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon"),
+        ] {
+            let primary = meta.for_remote_candidate(requested, upstream, false, "cpa");
+            assert_eq!(primary.session_id.as_deref(), Some("sess-chat-1"));
+            assert_eq!(primary.parent_session_id.as_deref(), Some("sess-parent-0"));
+            assert_eq!(primary.conversation_id.as_deref(), Some("conv-root-0"));
+
+            let failover = meta.for_remote_candidate(requested, upstream, true, "cpa-b");
+            assert!(failover.session_id.as_deref().is_some_and(|s| s.starts_with("r-")));
+            assert!(failover.conversation_id.as_deref().is_some_and(|s| s.starts_with("r-")));
+        }
     }
 
     #[test]
