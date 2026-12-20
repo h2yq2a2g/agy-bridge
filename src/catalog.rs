@@ -90,6 +90,50 @@ const EFFORT_LEVELS: &[(&str, EffortMeta)] = &[
     ),
 ];
 
+/// Separator used in persisted `catalog_slots.json` targets to encode a synthetic thinking level
+/// alongside a base [`CustomModelConfig::id`] (e.g. `cpa/gpt-6-astra::xhigh`).
+pub const THINKING_SLOT_SEP: &str = "::";
+
+/// Look up effort metadata by canonical suffix (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+#[must_use]
+pub fn effort_meta_by_suffix(suffix: &str) -> Option<EffortMeta> {
+    let lower = suffix.trim().to_ascii_lowercase();
+    EFFORT_LEVELS
+        .iter()
+        .find(|(k, _)| *k == lower)
+        .map(|(_, meta)| *meta)
+}
+
+/// Encode a placeholder slot target (`model_id` or `model_id::level`).
+#[must_use]
+pub fn encode_slot_target(model_id: &str, thinking_level: Option<&str>) -> String {
+    match thinking_level.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(level) => format!("{model_id}{THINKING_SLOT_SEP}{level}"),
+        None => model_id.to_owned(),
+    }
+}
+
+/// Decode a placeholder slot target back into `(base_model_id, optional_thinking_level)`.
+#[must_use]
+pub fn decode_slot_target(raw: &str) -> (&str, Option<&str>) {
+    if let Some((base, suffix)) = raw.rsplit_once(THINKING_SLOT_SEP)
+        && !base.is_empty()
+        && effort_meta_by_suffix(suffix).is_some()
+    {
+        return (base, Some(suffix));
+    }
+    (raw, None)
+}
+
+fn resolve_thinking_level_metas(levels: &[String]) -> Vec<EffortMeta> {
+    let mut metas: Vec<EffortMeta> = crate::config::normalize_thinking_levels(levels)
+        .into_iter()
+        .filter_map(|lvl| effort_meta_by_suffix(&lvl))
+        .collect();
+    metas.sort_by_key(|m| m.order);
+    metas
+}
+
 /// Compute a deterministic, URL-safe catalog slug for a custom model.
 #[must_use]
 pub fn catalog_slug(model: &CustomModelConfig) -> String {
@@ -924,21 +968,104 @@ pub fn merge_catalog_with_icons(
         }
     }
 
-    // Two-pass allocation keeps existing sticky/preferred slots from being stolen by newly added models.
-    let mut resolved_slots: Vec<Option<String>> = vec![None; picker_models.len()];
-    for (idx, model) in picker_models.iter().enumerate() {
+    let mut explicit_effort_groups: HashSet<String> = HashSet::new();
+    for model in &picker_models {
         let norm = model
             .upstream_model
             .trim()
             .trim_start_matches("models/")
             .to_ascii_lowercase();
-        let is_agent_native = is_native_orchestrator_id(&norm) || is_native_worker_id(&norm);
-        if is_agent_native
-            && let Some(pref) = preferred_native_slot(&norm)
+        if is_native_orchestrator_id(&norm) || is_native_worker_id(&norm) {
+            continue;
+        }
+        let slug = catalog_slug(model);
+        if let Some((prefix, _)) = parse_slug_effort(&slug) {
+            let group_key = model
+                .effort_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| prefix.to_owned(), |g| format!("custom-{}", sanitize_part(g)));
+            explicit_effort_groups.insert(group_key);
+        }
+    }
+
+    struct PlannedPickerEntry<'a> {
+        model: &'a CustomModelConfig,
+        norm: String,
+        is_worker: bool,
+        is_agent_native: bool,
+        slug: String,
+        slot_target: String,
+        virtual_effort: Option<(String, EffortMeta)>,
+    }
+
+    let mut planned: Vec<PlannedPickerEntry<'_>> = Vec::with_capacity(picker_models.len());
+    for model in &picker_models {
+        let norm = model
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        let is_orch = is_native_orchestrator_id(&norm);
+        let is_worker = is_native_worker_id(&norm);
+        let is_agent_native = is_orch || is_worker;
+        let base_slug = if is_agent_native {
+            norm.clone()
+        } else {
+            catalog_slug(model)
+        };
+
+        let virtual_group_key = model
+            .effort_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| base_slug.clone(), |g| format!("custom-{}", sanitize_part(g)));
+        let virtual_metas = if cfg.group_thinking_levels
+            && !is_agent_native
+            && parse_slug_effort(&base_slug).is_none()
+            && !explicit_effort_groups.contains(&virtual_group_key)
+        {
+            resolve_thinking_level_metas(&model.thinking_levels)
+        } else {
+            Vec::new()
+        };
+
+        if virtual_metas.len() >= 2 {
+            for meta in virtual_metas {
+                planned.push(PlannedPickerEntry {
+                    model,
+                    norm: norm.clone(),
+                    is_worker,
+                    is_agent_native: false,
+                    slug: format!("{virtual_group_key}-{}", meta.suffix),
+                    slot_target: encode_slot_target(&model.id, Some(meta.suffix)),
+                    virtual_effort: Some((virtual_group_key.clone(), meta)),
+                });
+            }
+        } else {
+            planned.push(PlannedPickerEntry {
+                model,
+                norm,
+                is_worker,
+                is_agent_native,
+                slug: base_slug,
+                slot_target: model.id.clone(),
+                virtual_effort: None,
+            });
+        }
+    }
+
+    // Two-pass allocation keeps existing sticky/preferred slots from being stolen by newly added models.
+    let mut resolved_slots: Vec<Option<String>> = vec![None; planned.len()];
+    for (idx, item) in planned.iter().enumerate() {
+        if item.is_agent_native
+            && let Some(pref) = preferred_native_slot(&item.norm)
             && used_slots.insert(pref.to_owned())
         {
             resolved_slots[idx] = Some(pref.to_owned());
-        } else if let Some((_, sticky)) = sticky_by_model.get(model.id.as_str())
+        } else if let Some((_, sticky)) = sticky_by_model.get(item.slot_target.as_str())
             && used_slots.insert(sticky.clone())
         {
             resolved_slots[idx] = Some(sticky.clone());
@@ -950,35 +1077,25 @@ pub fn merge_catalog_with_icons(
         }
     }
 
-    let mut assigned_slots: HashMap<String, String> = HashMap::with_capacity(picker_models.len());
-    let mut added_slugs = Vec::with_capacity(picker_models.len() + promoted_native_keys.len() + 2);
+    let mut assigned_slots: HashMap<String, String> = HashMap::with_capacity(planned.len());
+    let mut added_slugs = Vec::with_capacity(planned.len() + promoted_native_keys.len() + 2);
     added_slugs.extend(promoted_native_keys);
-    let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(picker_models.len());
+    let mut variant_meta: Vec<VariantEntry<'_>> = Vec::with_capacity(planned.len());
 
-    for (model, slot_opt) in picker_models.iter().zip(resolved_slots) {
-        let norm = model
-            .upstream_model
-            .trim()
-            .trim_start_matches("models/")
-            .to_ascii_lowercase();
-        let is_orch = is_native_orchestrator_id(&norm);
-        let is_worker = is_native_worker_id(&norm);
-        let is_agent_native = is_orch || is_worker;
-
-        let slug = if is_agent_native {
-            norm.clone()
-        } else {
-            catalog_slug(model)
-        };
+    for (item, slot_opt) in planned.into_iter().zip(resolved_slots) {
+        let model = item.model;
         let Some(slot) = slot_opt else {
             continue;
         };
-        assigned_slots.insert(slot.to_ascii_lowercase(), model.id.clone());
+        assigned_slots.insert(slot.to_ascii_lowercase(), item.slot_target);
 
-        let parsed = if is_agent_native {
+        let is_virtual = item.virtual_effort.is_some();
+        let parsed = if let Some(virt) = item.virtual_effort {
+            Some(virt)
+        } else if item.is_agent_native {
             None
         } else {
-            parse_slug_effort(&slug).map(|(prefix, meta)| {
+            parse_slug_effort(&item.slug).map(|(prefix, meta)| {
                 let group_key = model
                     .effort_group
                     .as_deref()
@@ -993,17 +1110,28 @@ pub fn merge_catalog_with_icons(
         if display.is_empty() {
             display.clone_from(&model.upstream_model);
         }
-        if !is_agent_native && used_labels.contains(&display.to_ascii_lowercase()) {
+        if is_virtual
+            && let Some((_, meta)) = &parsed
+        {
+            let clean_base = strip_display_effort(&display);
+            let base = if clean_base.is_empty() {
+                model.upstream_model.trim()
+            } else {
+                clean_base.as_str()
+            };
+            display = format!("{base} ({})", meta.display_name);
+        }
+        if !item.is_agent_native && used_labels.contains(&display.to_ascii_lowercase()) {
             display = format!("{display} (Remote)");
         }
         used_labels.insert(display.to_ascii_lowercase());
 
-        let provider = infer_model_provider(&norm);
-        let icon_details = effective_icons.resolve(&norm, provider);
+        let provider = infer_model_provider(&item.norm);
+        let icon_details = effective_icons.resolve(&item.norm, provider);
         let mut entry = build_synthetic_model_entry(
             &slot,
             &display,
-            !is_worker,
+            !item.is_worker,
             model.context_window,
             model.max_output_tokens,
             model.supports_images,
@@ -1022,9 +1150,9 @@ pub fn merge_catalog_with_icons(
             obj.insert("supportsThoughtCirculation".to_owned(), Value::Bool(true));
         }
 
-        models_obj.insert(slug.clone(), entry);
-        if !is_worker || !model.native_roles.is_empty() {
-            added_slugs.push(slug);
+        models_obj.insert(item.slug.clone(), entry);
+        if !item.is_worker || !model.native_roles.is_empty() {
+            added_slugs.push(item.slug);
         }
         variant_meta.push(VariantEntry {
             model,
@@ -1335,7 +1463,7 @@ fn repair_default_model_ids(root: &mut Map<String, Value>) {
 
 fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &BridgeConfig) {
     for (key, entry) in models_obj.iter_mut() {
-        if is_entry_disabled(entry) {
+        if is_entry_disabled(entry) || key.trim().to_ascii_lowercase().starts_with("custom-") {
             continue;
         }
         if let crate::routing::RouteDecision::Remote { chain, .. } =
@@ -1529,6 +1657,31 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
         }
     };
 
+    let push_model_role_ids =
+        |target: &mut Vec<String>, seen: &mut HashSet<String>, model: &CustomModelConfig| {
+            let slug = catalog_slug(model);
+            let native_id = model.upstream_model.trim().trim_start_matches("models/");
+            push_ids(target, seen, &slug);
+            if !native_id.is_empty() {
+                push_ids(target, seen, native_id);
+            }
+            if cfg.group_thinking_levels && parse_slug_effort(&slug).is_none() {
+                let virtual_metas = resolve_thinking_level_metas(&model.thinking_levels);
+                if virtual_metas.len() >= 2 {
+                    let group_key = model
+                        .effort_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| slug.clone(), |g| format!("custom-{}", sanitize_part(g)));
+                    push_ids(target, seen, &group_key);
+                    for meta in virtual_metas {
+                        push_ids(target, seen, &format!("{group_key}-{}", meta.suffix));
+                    }
+                }
+            }
+        };
+
     for model in &cfg.models {
         if !model.enabled || !enabled_remotes.contains(model.remote_id.as_str()) {
             continue;
@@ -1536,19 +1689,11 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
         if model.native_roles.is_empty() {
             continue;
         }
-        let slug = catalog_slug(model);
-        let native_id = model.upstream_model.trim().trim_start_matches("models/");
         if model.native_roles.contains(&NativeRole::Orchestrator) {
-            push_ids(&mut orch, &mut seen_orch, &slug);
-            if !native_id.is_empty() {
-                push_ids(&mut orch, &mut seen_orch, native_id);
-            }
+            push_model_role_ids(&mut orch, &mut seen_orch, model);
         }
         if model.native_roles.contains(&NativeRole::Executor) {
-            push_ids(&mut exec, &mut seen_exec, &slug);
-            if !native_id.is_empty() {
-                push_ids(&mut exec, &mut seen_exec, native_id);
-            }
+            push_model_role_ids(&mut exec, &mut seen_exec, model);
         }
     }
 
@@ -1567,19 +1712,11 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
             else {
                 continue;
             };
-            let slug = catalog_slug(target_model);
-            let native_id = target_model.upstream_model.trim().trim_start_matches("models/");
             if rule_specificity("gemini-pro-orchestrator", &rule.pattern) >= 2 {
-                push_ids(&mut orch, &mut seen_orch, &slug);
-                if !native_id.is_empty() {
-                    push_ids(&mut orch, &mut seen_orch, native_id);
-                }
+                push_model_role_ids(&mut orch, &mut seen_orch, target_model);
             }
             if rule_specificity("gemini-flash-worker-agy", &rule.pattern) >= 2 {
-                push_ids(&mut exec, &mut seen_exec, &slug);
-                if !native_id.is_empty() {
-                    push_ids(&mut exec, &mut seen_exec, native_id);
-                }
+                push_model_role_ids(&mut exec, &mut seen_exec, target_model);
             }
         }
     }
@@ -1875,6 +2012,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1892,6 +2030,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1954,6 +2093,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2016,6 +2156,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2048,6 +2189,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2091,6 +2233,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2180,6 +2323,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2197,6 +2341,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2298,6 +2443,7 @@ mod tests {
                 context_window: 1_048_576,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             })
@@ -2353,6 +2499,7 @@ mod tests {
             context_window: 1_048_576,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         })
@@ -2417,6 +2564,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2436,6 +2584,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2496,6 +2645,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2575,6 +2725,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2629,6 +2780,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2677,6 +2829,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2726,6 +2879,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2743,6 +2897,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2760,6 +2915,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2777,6 +2933,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2947,6 +3104,7 @@ mod tests {
                 context_window: 1_000_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2964,6 +3122,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2981,6 +3140,7 @@ mod tests {
                 context_window: 32_768,
                 max_output_tokens: 8_192,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: false,
                 supports_thinking: false,
             },
@@ -3086,6 +3246,7 @@ mod tests {
                 context_window: 128_000,
                 max_output_tokens: 16_384,
                 custom_token_limits: true,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -3103,6 +3264,7 @@ mod tests {
                 context_window: 1_048_576,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -3206,5 +3368,134 @@ mod tests {
         assert_eq!(argon["maxTokens"], 1_048_576);
         assert!(argon.get("modelExperiments").is_none());
         assert!(argon.get("ignoreExperimentNames").is_none());
+    }
+
+    #[test]
+    fn synthesizes_virtual_thinking_level_slots_and_grouped_models_only_when_metadata_present() {
+        let cfg = BridgeConfig {
+            master_mode: MasterMode::Remote,
+            auto_map_native: true,
+            mirror_remote_catalog: false,
+            group_thinking_levels: true,
+            models: vec![
+                // Single external model WITH CPA thinking_levels -> expands into 4 virtual slots + groupedModels.
+                CustomModelConfig {
+                    id: "cpa/gpt-6-astra".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gpt-6-astra".to_owned(),
+                    display_name: "GPT 6 Astra".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![NativeRole::Orchestrator],
+                    fallback_models: vec![],
+                    context_window: 400_000,
+                    max_output_tokens: 65_536,
+                    custom_token_limits: false,
+                    thinking_levels: vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                        "xhigh".to_owned(),
+                    ],
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                // External model WITHOUT thinking_levels -> 1 flat entry, NO groupedModels.
+                CustomModelConfig {
+                    id: "cpa/grok-plain".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "grok-plain".to_owned(),
+                    display_name: "Grok Plain".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 16_384,
+                    custom_token_limits: false,
+                    thinking_levels: Vec::new(),
+                    supports_images: false,
+                    supports_thinking: false,
+                },
+                // Suffixed model even if thinking_levels were populated -> NEVER double-expands.
+                CustomModelConfig {
+                    id: "cpa/claude-opus-5-5-high".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "claude-opus-5-5-high".to_owned(),
+                    display_name: "Claude Opus 5.5 (High)".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 200_000,
+                    max_output_tokens: 65_536,
+                    custom_token_limits: false,
+                    thinking_levels: vec!["low".to_owned(), "high".to_owned()],
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+            ],
+            ..BridgeConfig::default()
+        };
+
+        let mut upstream = json!({
+            "models": {},
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }],
+            "groupedModels": {}
+        });
+
+        let slots = merge_catalog(&mut upstream, &cfg);
+
+        // 1. Virtual thinking levels expanded into 4 distinct models + slots + 1 groupedModels entry.
+        for (suffix, expected_lvl) in [("low", 1), ("medium", 2), ("high", 3), ("xhigh", 7)] {
+            let slug = format!("custom-cpa-gpt-6-astra-{suffix}");
+            let entry = &upstream["models"][&slug];
+            assert!(entry.is_object(), "missing {slug}");
+            assert_eq!(entry["thinkingLevel"], json!(expected_lvl));
+            assert_eq!(entry["supportsThinking"], json!(true));
+            let slot = entry["model"].as_str().expect("slot").to_ascii_lowercase();
+            let target = slots.get(&slot).expect("slot target");
+            assert_eq!(decode_slot_target(target), ("cpa/gpt-6-astra", Some(suffix)));
+        }
+        assert!(upstream["models"].get("custom-cpa-gpt-6-astra").is_none());
+
+        let grouped = &upstream["groupedModels"]["custom-cpa-gpt-6-astra"];
+        assert_eq!(grouped["displayName"], "GPT 6 Astra");
+        assert_eq!(grouped["defaultThinkingSuffix"], "high");
+        let suffixes: Vec<&str> = grouped["supportedThinkingLevels"]
+            .as_array()
+            .expect("levels")
+            .iter()
+            .filter_map(|v| v["thinkingSuffix"].as_str())
+            .collect();
+        assert_eq!(suffixes, vec!["low", "medium", "high", "xhigh"]);
+
+        // 2. Model without thinking_levels stays flat with NO groupedModels entry.
+        assert!(upstream["models"]["custom-cpa-grok-plain"].is_object());
+        assert!(upstream["groupedModels"].get("custom-cpa-grok-plain").is_none());
+
+        // 3. Suffixed model is NOT double-expanded into `-high-low`.
+        assert!(upstream["models"]["custom-cpa-claude-opus-5-5-high"].is_object());
+        assert!(upstream["models"].get("custom-cpa-claude-opus-5-5-high-low").is_none());
+
+        // 4. Sticky slots stay pinned across catalog refresh.
+        let mut upstream2 = json!({
+            "models": {},
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }],
+            "groupedModels": {}
+        });
+        let (slots2, _) = merge_catalog_with_icons(&mut upstream2, &cfg, None, Some(&slots));
+        assert_eq!(slots2, slots);
+
+        // 5. Orchestrator role IDs include expanded virtual variants.
+        let (orch, _) = opted_in_role_ids(&cfg);
+        assert!(orch.iter().any(|id| id == "custom-cpa-gpt-6-astra"));
+        assert!(orch.iter().any(|id| id == "custom-cpa-gpt-6-astra-xhigh"));
     }
 }

@@ -1640,6 +1640,13 @@ select.nm-model {
   padding: 0 5px;
 }
 
+.thinking-levels-chip {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-color: rgba(139, 174, 240, 0.35);
+  color: var(--accent-soft, var(--accent));
+}
+
 .notice-update {
   background: var(--surface);
   border: 1px solid var(--border-strong);

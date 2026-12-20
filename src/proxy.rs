@@ -564,7 +564,8 @@ async fn handle_generation(
         .unwrap_or_else(|| "unknown".to_owned());
 
     let is_web_search = detect_web_search(&parsed);
-    let (slot_model, is_synthetic) = resolve_slot_and_synthetic(&state, &requested_model);
+    let (slot_model, slot_thinking_level, is_synthetic) =
+        resolve_slot_and_synthetic(&state, &requested_model);
     if !is_synthetic {
         state
             .traffic
@@ -639,11 +640,14 @@ async fn handle_generation(
         }
         RouteDecision::Remote { chain, matched_rule } => {
             drop(body);
-            let gemini_payload = if wrap_cloud_code {
+            let mut gemini_payload = if wrap_cloud_code {
                 unwrap_cloud_code_request(parsed, false)
             } else {
                 sanitize_gemini_body(parsed, false)
             };
+            if let Some(level) = slot_thinking_level.as_deref() {
+                apply_thinking_level_override(&mut gemini_payload, level);
+            }
             dispatch_remote_chain(
                 state,
                 &cfg,
@@ -675,7 +679,7 @@ async fn handle_count_tokens(
         Ok(v) => v,
         Err(_) => {
             if let Some(pm) = path_model
-                && resolve_slot_and_synthetic(&state, pm).1
+                && resolve_slot_and_synthetic(&state, pm).2
             {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -707,7 +711,8 @@ async fn handle_count_tokens(
         .unwrap_or_else(|| "unknown".to_owned());
 
     let cfg = state.config_snapshot();
-    let (slot_model, is_synthetic) = resolve_slot_and_synthetic(&state, &requested_model);
+    let (slot_model, _slot_thinking_level, is_synthetic) =
+        resolve_slot_and_synthetic(&state, &requested_model);
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
     let decision = resolve_route(&cfg, route_model, detect_web_search(&parsed));
 
@@ -2007,7 +2012,7 @@ fn body_has_synthetic_model(state: &AppState, body: &[u8]) -> bool {
     let Some(model) = extract_model_from_json(&val) else {
         return false;
     };
-    resolve_slot_and_synthetic(state, &model).1
+    resolve_slot_and_synthetic(state, &model).2
 }
 
 fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool) -> bool {
@@ -2026,13 +2031,71 @@ fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool)
     false
 }
 
-/// Resolve both the placeholder slot mapping and synthetic status under a single read lock.
-fn resolve_slot_and_synthetic(state: &AppState, requested: &str) -> (Option<String>, bool) {
-    let (slot_model, ever_assigned, is_native_upstream) = state.resolve_slot_info(requested);
-    let is_synthetic = slot_model.is_some()
+/// Resolve the placeholder slot target `(base_model_id, optional_thinking_level, is_synthetic)`
+/// under a single read lock.
+fn resolve_slot_and_synthetic(
+    state: &AppState,
+    requested: &str,
+) -> (Option<String>, Option<String>, bool) {
+    let (raw_target, ever_assigned, is_native_upstream) = state.resolve_slot_info(requested);
+    let is_synthetic = raw_target.is_some()
         || ever_assigned
         || is_bridge_synthetic_placeholder_id(requested, is_native_upstream);
-    (slot_model, is_synthetic)
+    let (base_model, thinking_level) = match raw_target {
+        Some(raw) => {
+            let (base, level) = crate::catalog::decode_slot_target(&raw);
+            (Some(base.to_owned()), level.map(ToOwned::to_owned))
+        }
+        None => (None, None),
+    };
+    (base_model, thinking_level, is_synthetic)
+}
+
+/// Ensure `generationConfig.thinkingConfig.thinkingLevel` matches the synthetic effort slot
+/// selected by the user in Antigravity before forwarding to CLIProxyAPI / Gemini remotes.
+fn apply_thinking_level_override(gemini_payload: &mut Value, level: &str) {
+    let Some(root) = gemini_payload.as_object_mut() else {
+        return;
+    };
+    if !root.contains_key("generationConfig")
+        && let Some(snake) = root.remove("generation_config")
+    {
+        root.insert("generationConfig".to_owned(), snake);
+    }
+    let gen_cfg = root
+        .entry("generationConfig")
+        .or_insert_with(|| json!({}));
+    if !gen_cfg.is_object() {
+        *gen_cfg = json!({});
+    }
+    let Some(gen_obj) = gen_cfg.as_object_mut() else {
+        return;
+    };
+    if !gen_obj.contains_key("thinkingConfig")
+        && let Some(snake) = gen_obj.remove("thinking_config")
+    {
+        gen_obj.insert("thinkingConfig".to_owned(), snake);
+    } else {
+        gen_obj.remove("thinking_config");
+    }
+    let tc = gen_obj
+        .entry("thinkingConfig")
+        .or_insert_with(|| json!({}));
+    if !tc.is_object() {
+        *tc = json!({});
+    }
+    if let Some(tc_obj) = tc.as_object_mut() {
+        tc_obj.remove("thinkingBudget");
+        tc_obj.remove("thinking_budget");
+        tc_obj.remove("thinking_level");
+        tc_obj.insert(
+            "thinkingLevel".to_owned(),
+            Value::String(level.trim().to_ascii_uppercase()),
+        );
+        if !tc_obj.contains_key("includeThoughts") && !tc_obj.contains_key("include_thoughts") {
+            tc_obj.insert("includeThoughts".to_owned(), Value::Bool(true));
+        }
+    }
 }
 
 pub(crate) fn apply_remote_headers(
@@ -2853,6 +2916,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -2870,10 +2934,41 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
         assert!(!has_synced_model_for_native(&cfg, "sync-off-model"));
         assert!(has_synced_model_for_native(&cfg, "user-off-model"));
+    }
+
+    #[test]
+    fn applies_synthetic_thinking_level_override_cleanly() {
+        let mut payload = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "solve" }] }],
+            "generation_config": {
+                "temperature": 0.2,
+                "thinking_config": {
+                    "thinking_budget": 1024,
+                    "include_thoughts": true
+                }
+            }
+        });
+        apply_thinking_level_override(&mut payload, "xhigh");
+        assert!(payload.get("generation_config").is_none());
+        assert_eq!(payload["generationConfig"]["temperature"], json!(0.2));
+        let tc = &payload["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc["thinkingLevel"], json!("XHIGH"));
+        assert!(tc.get("thinking_budget").is_none());
+        assert!(tc.get("thinkingBudget").is_none());
+        assert_eq!(tc["include_thoughts"], json!(true));
+
+        // Payload without generationConfig gets a clean thinkingConfig with includeThoughts=true.
+        let mut bare = json!({ "contents": [] });
+        apply_thinking_level_override(&mut bare, "low");
+        assert_eq!(
+            bare["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "LOW", "includeThoughts": true })
+        );
     }
 }

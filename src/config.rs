@@ -149,10 +149,49 @@ pub struct CustomModelConfig {
     /// When `true`, `context_window` and `max_output_tokens` were manually customized and are not overwritten by sync.
     #[serde(default, skip_serializing_if = "is_false")]
     pub custom_token_limits: bool,
+    /// Discrete thinking levels advertised by the remote (e.g. `["low", "medium", "high", "xhigh"]`).
+    /// When empty, no synthetic thinking-level submenu is generated for this model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_levels: Vec<String>,
     #[serde(default = "default_true")]
     pub supports_images: bool,
     #[serde(default = "default_true")]
     pub supports_thinking: bool,
+}
+
+/// Canonical discrete thinking levels recognized by both Antigravity Desktop and CLIProxyAPI,
+/// ordered from lowest to highest reasoning effort.
+pub const CANONICAL_THINKING_LEVELS: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Filter, deduplicate, and canonically sort a raw thinking-level list.
+#[must_use]
+pub fn normalize_thinking_levels<S: AsRef<str>>(raw: &[S]) -> Vec<String> {
+    let mut present = [false; 6];
+    for item in raw {
+        let lower = item.as_ref().trim().to_ascii_lowercase();
+        let norm = lower
+            .strip_prefix("thinking_level_")
+            .unwrap_or(lower.as_str());
+        let mapped = match norm {
+            "minimal" => Some(0),
+            "low" => Some(1),
+            "medium" => Some(2),
+            "high" => Some(3),
+            "xhigh" | "extra_high" | "extra high" => Some(4),
+            "max" => Some(5),
+            _ => None,
+        };
+        if let Some(idx) = mapped {
+            present[idx] = true;
+        }
+    }
+    CANONICAL_THINKING_LEVELS
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| present[*idx])
+        .map(|(_, &lvl)| lvl.to_owned())
+        .collect()
 }
 
 /// Kind of native Antigravity traffic matched by an intercept rule.
@@ -921,6 +960,7 @@ mod tests {
                 context_window: cw,
                 max_output_tokens: max_out,
                 custom_token_limits: true,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             }],

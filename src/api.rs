@@ -90,6 +90,8 @@ pub struct DiscoveredModel {
     pub supports_images: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_levels: Vec<String>,
 }
 
 /// Lightweight health check endpoint (`GET /healthz`).
@@ -298,6 +300,10 @@ fn reconcile_model_disable_reasons(incoming: &mut BridgeConfig, existing: &Bridg
         .map(|m| (m.id.as_str(), m))
         .collect();
     for model in &mut incoming.models {
+        model.thinking_levels = crate::config::normalize_thinking_levels(&model.thinking_levels);
+        if model.thinking_levels.len() < 2 {
+            model.thinking_levels.clear();
+        }
         if let Some(prev) = prev_by_id.get(model.id.as_str())
             && (model.context_window != prev.context_window
                 || model.max_output_tokens != prev.max_output_tokens)
@@ -394,6 +400,19 @@ fn merge_discovered_models(
                     m.supports_thinking = think;
                     changed = true;
                 }
+                let synced_levels = if item.thinking_levels.len() >= 2 {
+                    item.thinking_levels.clone()
+                } else {
+                    Vec::new()
+                };
+                if m.thinking_levels != synced_levels {
+                    m.thinking_levels = synced_levels;
+                    changed = true;
+                }
+                if !m.thinking_levels.is_empty() && !m.supports_thinking {
+                    m.supports_thinking = true;
+                    changed = true;
+                }
                 if changed {
                     stats.updated += 1;
                 }
@@ -411,6 +430,16 @@ fn merge_discovered_models(
         let max_output_tokens = item
             .max_output_tokens
             .unwrap_or_else(|| 65_536u32.min(context_window / 2).max(1_024));
+        let thinking_levels = if item.thinking_levels.len() >= 2 {
+            item.thinking_levels.clone()
+        } else {
+            Vec::new()
+        };
+        let supports_thinking = if !thinking_levels.is_empty() {
+            true
+        } else {
+            item.supports_thinking.unwrap_or(true)
+        };
         next.models.push(CustomModelConfig {
             id: unique_id,
             remote_id: remote_id.to_owned(),
@@ -425,8 +454,9 @@ fn merge_discovered_models(
             context_window,
             max_output_tokens,
             custom_token_limits: false,
+            thinking_levels,
             supports_images: item.supports_images.unwrap_or(true),
-            supports_thinking: item.supports_thinking.unwrap_or(true),
+            supports_thinking,
         });
         stats.added += 1;
     }
@@ -1310,14 +1340,47 @@ async fn query_remote_models_with_timeout(
     Ok(parse_discovered_models(&body))
 }
 
-fn parse_discovered_thinking(item: &Value) -> Option<bool> {
+fn parse_discovered_thinking_levels(item: &Value) -> Vec<String> {
+    const LEVEL_PTRS: &[&str] = &[
+        "/supportedThinkingLevels",
+        "/supported_thinking_levels",
+        "/thinkingLevels",
+        "/thinking_levels",
+        "/thinking/levels",
+        "/supported_reasoning_levels",
+        "/reasoning_efforts",
+    ];
+    for ptr in LEVEL_PTRS {
+        let Some(arr) = item.pointer(ptr).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut raw = Vec::with_capacity(arr.len());
+        for elem in arr {
+            if let Some(s) = elem.as_str() {
+                raw.push(s);
+            } else if let Some(s) = elem
+                .get("thinkingSuffix")
+                .or_else(|| elem.get("effort"))
+                .or_else(|| elem.get("value"))
+                .and_then(Value::as_str)
+            {
+                raw.push(s);
+            }
+        }
+        return crate::config::normalize_thinking_levels(&raw);
+    }
+    Vec::new()
+}
+
+fn parse_discovered_thinking(item: &Value, levels: &[String]) -> Option<bool> {
     match item.get("thinking") {
         Some(Value::Bool(flag)) => Some(*flag),
         Some(Value::Object(map)) => Some(!map.is_empty()),
         _ => item
             .get("supportsThinking")
             .or_else(|| item.get("supports_thinking"))
-            .and_then(Value::as_bool),
+            .and_then(Value::as_bool)
+            .or_else(|| (!levels.is_empty()).then_some(true)),
     }
 }
 
@@ -1403,7 +1466,8 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                 let context_window = parse_discovered_context_window(item);
                 let max_output_tokens = parse_discovered_max_output(item);
                 let supports_images = parse_discovered_images(item);
-                let supports_thinking = parse_discovered_thinking(item);
+                let thinking_levels = parse_discovered_thinking_levels(item);
+                let supports_thinking = parse_discovered_thinking(item, &thinking_levels);
                 out.push(DiscoveredModel {
                     id,
                     display_name,
@@ -1411,6 +1475,7 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     max_output_tokens,
                     supports_images,
                     supports_thinking,
+                    thinking_levels,
                 });
             }
         }
@@ -1426,13 +1491,15 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(id)
                     .to_owned();
+                let thinking_levels = parse_discovered_thinking_levels(item);
                 out.push(DiscoveredModel {
                     id: id.to_owned(),
                     display_name,
                     context_window: parse_discovered_context_window(item),
                     max_output_tokens: parse_discovered_max_output(item),
                     supports_images: parse_discovered_images(item),
-                    supports_thinking: parse_discovered_thinking(item),
+                    supports_thinking: parse_discovered_thinking(item, &thinking_levels),
+                    thinking_levels,
                 });
             }
         }
@@ -1498,6 +1565,7 @@ mod tests {
             max_output_tokens: Some(65_536),
             supports_images: Some(true),
             supports_thinking: Some(true),
+            thinking_levels: Vec::new(),
         }
     }
 
@@ -1519,6 +1587,7 @@ mod tests {
                     context_window: 100_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1536,6 +1605,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1553,6 +1623,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1570,6 +1641,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1699,6 +1771,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1716,6 +1789,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1733,6 +1807,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1938,6 +2013,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             }],
@@ -1966,5 +2042,73 @@ mod tests {
         assert_eq!(stats2.updated, 1);
         assert_eq!(incoming.models[0].context_window, 1_000_000);
         assert_eq!(incoming.models[0].max_output_tokens, 65_536);
+    }
+
+    #[test]
+    fn parses_and_syncs_thinking_levels_metadata_from_cpa_plugin() {
+        let body = json!({
+            "models": [
+                {
+                    "name": "models/gpt-6.3-astra",
+                    "displayName": "GPT 6.3 Astra",
+                    "inputTokenLimit": 400_000,
+                    "outputTokenLimit": 128_000,
+                    "thinking": true,
+                    "supportedThinkingLevels": ["max", "low", "xhigh", "medium", "high", "ultra"]
+                },
+                {
+                    "name": "models/plain-no-levels",
+                    "displayName": "Plain Model",
+                    "inputTokenLimit": 200_000,
+                    "thinking": false
+                },
+                {
+                    "name": "models/single-level",
+                    "displayName": "Single Level",
+                    "supportedThinkingLevels": ["high"]
+                }
+            ]
+        });
+
+        let discovered_list = parse_discovered_models(&body);
+        assert_eq!(discovered_list.len(), 3);
+
+        let astra = discovered_list
+            .iter()
+            .find(|m| m.id == "gpt-6.3-astra")
+            .expect("astra");
+        assert_eq!(
+            astra.thinking_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(astra.supports_thinking, Some(true));
+
+        let plain = discovered_list
+            .iter()
+            .find(|m| m.id == "plain-no-levels")
+            .expect("plain");
+        assert!(plain.thinking_levels.is_empty());
+
+        let mut cfg = BridgeConfig::default();
+        let stats = merge_discovered_models(&mut cfg, "cpa", &discovered_list, false);
+        assert_eq!(stats.added, 3);
+
+        let cfg_astra = cfg.models.iter().find(|m| m.upstream_model == "gpt-6.3-astra").expect("cfg astra");
+        assert_eq!(cfg_astra.thinking_levels, vec!["low", "medium", "high", "xhigh", "max"]);
+
+        // Single-level metadata does not produce a multi-level picker.
+        let cfg_single = cfg.models.iter().find(|m| m.upstream_model == "single-level").expect("cfg single");
+        assert!(cfg_single.thinking_levels.is_empty());
+
+        // If a subsequent sync drops supportedThinkingLevels, thinking_levels clears cleanly.
+        let no_levels_body = json!({
+            "models": [
+                { "name": "models/gpt-6.3-astra", "displayName": "GPT 6.3 Astra", "inputTokenLimit": 400_000 }
+            ]
+        });
+        let stats_clear = merge_discovered_models(&mut cfg, "cpa", &parse_discovered_models(&no_levels_body), false);
+        assert_eq!(stats_clear.updated, 1);
+        let cfg_astra_after = cfg.models.iter().find(|m| m.upstream_model == "gpt-6.3-astra").expect("cfg astra");
+        assert!(cfg_astra_after.thinking_levels.is_empty());
     }
 }

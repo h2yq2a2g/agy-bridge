@@ -541,6 +541,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -558,6 +559,7 @@ mod tests {
                     context_window: 200_000,
                     max_output_tokens: 65_536,
                     custom_token_limits: false,
+                    thinking_levels: Vec::new(),
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -680,6 +682,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -729,6 +732,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -771,6 +775,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -826,6 +831,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -857,6 +863,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: false,
         });
@@ -874,6 +881,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -917,6 +925,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: false,
         });
@@ -934,6 +943,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -970,6 +980,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -988,6 +999,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -1077,6 +1089,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: true,
         });
@@ -1122,6 +1135,7 @@ mod tests {
                 context_window: 200_000,
                 max_output_tokens: 65_536,
                 custom_token_limits: false,
+                thinking_levels: Vec::new(),
                 supports_images: true,
                 supports_thinking: false,
             },
@@ -1140,6 +1154,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: 65_536,
             custom_token_limits: false,
+            thinking_levels: Vec::new(),
             supports_images: true,
             supports_thinking: false,
         });

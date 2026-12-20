@@ -150,6 +150,7 @@
       'ext.usable': '~{n} usable',
       'ext.custom': 'custom',
       'ext.presetsTip': 'Antigravity context-window dropdown presets',
+      'ext.thinkingLevelsTip': 'Thinking levels from remote metadata (shown as Antigravity effort submenu)',
       'ext.tokenResetTip': 'Unlock so Sync Models can auto-update token limits',
       'ext.empty': 'No synced models yet. Click Sync Models on a provider above.',
       'ext.noMatch': 'No models match your search.',
@@ -470,6 +471,7 @@
       'ext.usable': '~{n} khả dụng',
       'ext.custom': 'tùy chỉnh',
       'ext.presetsTip': 'Các mức Context Window sẽ hiện sẵn trong dropdown của Antigravity',
+      'ext.thinkingLevelsTip': 'Các mức Thinking lấy từ metadata của remote (tự hiện submenu chọn mức trong Antigravity)',
       'ext.tokenResetTip': 'Mở khóa để Đồng bộ Model tự cập nhật lại giới hạn token',
       'ext.empty': 'Chưa có model nào. Bấm Đồng bộ Model ở nguồn phía trên.',
       'ext.noMatch': 'Không tìm thấy model phù hợp.',
@@ -1892,9 +1894,25 @@
       const fb = (m.fallbackModels || [])[0] || '';
       const validFb = fb && fb !== m.id ? fb : '';
       const roles = m.nativeRoles || [];
+      const thinkingLevels = Array.isArray(m.thinkingLevels) ? m.thinkingLevels : [];
+      const fmtThinkingLvl = (lvl) => {
+        switch (String(lvl || '').toLowerCase()) {
+          case 'minimal': return 'Min';
+          case 'low': return 'Low';
+          case 'medium': return 'Med';
+          case 'high': return 'High';
+          case 'xhigh': return 'XHigh';
+          case 'max': return 'Max';
+          default: return String(lvl || '');
+        }
+      };
+      const thinkingChip = thinkingLevels.length >= 2
+        ? `<span class="rule-chip thinking-levels-chip" title="${esc(t('ext.thinkingLevelsTip'))}">${esc(thinkingLevels.map(fmtThinkingLvl).join(' · '))}</span>`
+        : '';
       const roleChips = [
         roles.includes('orchestrator') ? '<span class="rule-chip">Orchestrator</span>' : '',
         roles.includes('executor') ? '<span class="rule-chip">Worker</span>' : '',
+        thinkingChip,
       ].filter(Boolean).join('');
       const cw = Number(m.contextWindow) || 200000;
       const out = Number(m.maxOutputTokens) || 65536;
