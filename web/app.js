@@ -154,6 +154,19 @@
       'ext.presetsTip': 'Antigravity context-window dropdown presets',
       'ext.thinkingLevelsTip': 'Thinking levels from remote metadata (shown as Antigravity effort submenu)',
       'ext.tokenResetTip': 'Unlock so Sync Models can auto-update token limits',
+      'globalCtx.title': 'Global Context Window Limit',
+      'globalCtx.desc': 'Cap every model\'s context window without inflating smaller models. Reload Antigravity after changing.',
+      'globalCtx.phAuto': 'Auto',
+      'globalCtx.unlimited': 'Unlimited',
+      'globalCtx.autoShort': 'Auto',
+      'globalCtx.modeHard': 'Hard Cap',
+      'globalCtx.modeSoft': 'Soft Default',
+      'globalCtx.hintUnlimited': 'Each model uses its own configured context window.',
+      'globalCtx.hintHard': 'Strict ceiling ({cap}): caps both default context and Antigravity dropdown presets across all models.',
+      'globalCtx.hintSoft': 'New chats start at {cap} for speed & quality, while larger presets (e.g. 1M) remain selectable in Antigravity.',
+      'globalCtx.cappedChip': 'cap {n}',
+      'globalCtx.defaultChip': 'default {n}',
+      'globalCtx.invalid': 'Global context limit must be between 4,096 and 10,000,000 tokens (or blank for Unlimited).',
       'ext.empty': 'No synced models yet. Click Sync Models on a provider above.',
       'ext.noMatch': 'No models match your search.',
       'ext.autoDisabled': 'offline on remote',
@@ -480,6 +493,19 @@
       'ext.presetsTip': 'Các mức Context Window sẽ hiện sẵn trong dropdown của Antigravity',
       'ext.thinkingLevelsTip': 'Các mức Thinking lấy từ metadata của remote (tự hiện submenu chọn mức trong Antigravity)',
       'ext.tokenResetTip': 'Mở khóa để Đồng bộ Model tự cập nhật lại giới hạn token',
+      'globalCtx.title': 'Giới hạn Context Window tổng',
+      'globalCtx.desc': 'Giới hạn trần context cho mọi model (model nhỏ hơn vẫn giữ nguyên). Reload Antigravity sau khi đổi.',
+      'globalCtx.phAuto': 'Tự động',
+      'globalCtx.unlimited': 'Không giới hạn',
+      'globalCtx.autoShort': 'Auto',
+      'globalCtx.modeHard': 'Trần cứng',
+      'globalCtx.modeSoft': 'Mặc định gọn',
+      'globalCtx.hintUnlimited': 'Mỗi model dùng đúng mức context riêng của nó.',
+      'globalCtx.hintHard': 'Trần cứng ({cap}): chặn cả mặc định lẫn menu preset trong Antigravity trên toàn bộ model.',
+      'globalCtx.hintSoft': 'Chat mới mặc định chạy ở {cap} (nhanh, gọn, đỡ context rot), vẫn giữ sẵn preset lớn (VD 1M) trong Antigravity khi cần.',
+      'globalCtx.cappedChip': 'trần {n}',
+      'globalCtx.defaultChip': 'mặc định {n}',
+      'globalCtx.invalid': 'Giới hạn context tổng phải từ 4.096 đến 10.000.000 token (hoặc để trống để không giới hạn).',
       'ext.empty': 'Chưa có model nào. Bấm Đồng bộ Model ở nguồn phía trên.',
       'ext.noMatch': 'Không tìm thấy model phù hợp.',
       'ext.autoDisabled': 'tạm vắng trên nguồn',
@@ -1789,6 +1815,40 @@
   const MAX_CONTEXT_WINDOW = 10000000;
   const MIN_MAX_OUTPUT_TOKENS = 256;
   const MAX_MAX_OUTPUT_TOKENS = 1000000;
+  const GLOBAL_CTX_NOTCHES = [64000, 128000, 200000, 256000, 400000, 512000, 768000, 1000000, 0];
+  let previewGlobalCtxCap; // undefined = use config; null = unlimited; number = live slider preview
+
+  function activeGlobalCtxCap() {
+    if (previewGlobalCtxCap !== undefined) return previewGlobalCtxCap;
+    const raw = Number(config?.globalMaxContextWindow);
+    return Number.isFinite(raw) && raw >= MIN_CONTEXT_WINDOW ? raw : null;
+  }
+
+  function activeGlobalCtxMode() {
+    return config?.globalContextCapMode === 'soft_default' ? 'soft_default' : 'hard_cap';
+  }
+
+  function nearestGlobalCtxNotchIndex(cap) {
+    if (!cap) return GLOBAL_CTX_NOTCHES.length - 1;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < GLOBAL_CTX_NOTCHES.length - 1; i += 1) {
+      const dist = Math.abs(GLOBAL_CTX_NOTCHES[i] - cap);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function resolveEffectiveContextWindows(modelCw, globalCap, capMode) {
+    if (!globalCap || globalCap <= 0) return { defaultCw: modelCw, maxPresetCw: modelCw };
+    const capped = Math.min(modelCw, globalCap);
+    return capMode === 'soft_default'
+      ? { defaultCw: capped, maxPresetCw: modelCw }
+      : { defaultCw: capped, maxPresetCw: capped };
+  }
 
   function computeUsableContext(cw, maxOut) {
     const c = Math.max(1, Number(cw) || 200000);
@@ -1799,7 +1859,7 @@
 
   function fmtTokenShort(n) {
     const v = Number(n) || 0;
-    if (v >= 1000000) {
+    if (v >= 999500) {
       if (v % 1048576 === 0) return `${v / 1048576}M`;
       if (v % 1000000 === 0) return `${v / 1000000}M`;
       const tenths = Math.round(v / 100000);
@@ -1809,22 +1869,81 @@
     return String(v);
   }
 
-  function contextPresetLabels(cw) {
-    const v = Number(cw) || 0;
-    if (v <= 256000) return [];
+  function contextPresetLabels(defaultCw, maxPresetCw) {
+    const def = Number(defaultCw) || 0;
+    const maxV = Number(maxPresetCw ?? defaultCw) || 0;
+    const softActive = def < maxV;
     const tiers = [
       [200000, '200K'],
       [500000, '500K'],
       [1000000, '1M'],
     ];
-    const out = [];
+    const items = [];
     for (const [val, label] of tiers) {
-      if (val + 96000 <= v) out.push(label);
+      if (val + 96000 <= maxV) {
+        if (softActive && Math.abs(val - def) < 64000) continue;
+        items.push([val, label]);
+      }
     }
-    if (!out.length) return [];
-    const full = fmtTokenShort(v);
-    if (!out.some((x) => x.toLowerCase() === full.toLowerCase())) out.push(full);
-    return out.length >= 2 ? out : [];
+    if (softActive) {
+      const defLabel = fmtTokenShort(def);
+      if (!items.some(([, x]) => x.toLowerCase() === defLabel.toLowerCase())) {
+        items.push([def, defLabel]);
+      }
+    }
+    if (!items.length) return [];
+    const full = fmtTokenShort(maxV);
+    if (!items.some(([, x]) => x.toLowerCase() === full.toLowerCase())) {
+      items.push([maxV, full]);
+    }
+    items.sort((a, b) => a[0] - b[0]);
+    return items.length >= 2 ? items.map(([, label]) => label) : [];
+  }
+
+  function renderGlobalContextCap() {
+    const cap = activeGlobalCtxCap();
+    const mode = activeGlobalCtxMode();
+    const badge = $('global-ctx-badge');
+    const slider = $('global-ctx-slider');
+    const numInput = $('global-ctx-input');
+    const resetBtn = $('btn-global-ctx-reset');
+    const modeRow = $('global-ctx-mode-row');
+    const hint = $('global-ctx-mode-hint');
+
+    if (badge) {
+      badge.textContent = cap ? fmtTokenShort(cap) : t('globalCtx.unlimited');
+      badge.className = `badge mono ${cap ? 'badge-ok' : 'badge-neutral'}`;
+    }
+    if (slider) {
+      slider.value = String(nearestGlobalCtxNotchIndex(cap));
+    }
+    if (numInput && document.activeElement !== numInput) {
+      numInput.value = cap ? String(cap) : '';
+    }
+    if (resetBtn) {
+      resetBtn.disabled = !cap;
+    }
+    document.querySelectorAll('#global-ctx-notches .ctx-notch').forEach((btn) => {
+      const val = Number(btn.dataset.ctxVal) || 0;
+      const active = cap ? val === cap : val === 0;
+      btn.classList.toggle('is-active', active);
+    });
+    document.querySelectorAll('.ctx-mode-btn').forEach((btn) => {
+      const isActive = btn.dataset.ctxMode === mode;
+      btn.classList.toggle('is-remote', isActive);
+      btn.disabled = !cap;
+    });
+    if (modeRow) {
+      modeRow.classList.toggle('is-muted', !cap);
+    }
+    if (hint) {
+      if (!cap) {
+        hint.textContent = t('globalCtx.hintUnlimited');
+      } else {
+        const capText = fmtTokenShort(cap);
+        hint.textContent = t(mode === 'soft_default' ? 'globalCtx.hintSoft' : 'globalCtx.hintHard').replace('{cap}', capText);
+      }
+    }
   }
 
   function visibleExternalModels() {
@@ -1840,6 +1959,7 @@
   }
 
   function renderExternalModels() {
+    renderGlobalContextCap();
     const remotes = config?.remotes || [];
     const provSel = $('ext-provider-filter');
     if (provSel) {
@@ -1933,9 +2053,16 @@
       ].filter(Boolean).join('');
       const cw = Number(m.contextWindow) || 200000;
       const out = Number(m.maxOutputTokens) || 65536;
-      const usable = computeUsableContext(cw, out);
-      const presets = contextPresetLabels(cw);
+      const globalCap = activeGlobalCtxCap();
+      const globalMode = activeGlobalCtxMode();
+      const { defaultCw, maxPresetCw } = resolveEffectiveContextWindows(cw, globalCap, globalMode);
+      const isGloballyCapped = globalCap && defaultCw < cw;
+      const usable = computeUsableContext(defaultCw, out);
+      const presets = contextPresetLabels(defaultCw, maxPresetCw);
       const usableLabel = t('ext.usable').replace('{n}', fmtTokenShort(usable));
+      const capChip = isGloballyCapped
+        ? `<span class="rule-chip rule-chip-warn token-cap-chip">${esc(t(globalMode === 'soft_default' ? 'globalCtx.defaultChip' : 'globalCtx.cappedChip').replace('{n}', fmtTokenShort(defaultCw)))}</span>`
+        : '';
       const presetChip = presets.length
         ? `<span class="rule-chip token-preset-chip" title="${esc(t('ext.presetsTip'))}">${esc(presets.join(' · '))}</span>`
         : '';
@@ -1966,7 +2093,7 @@
               </div>
               <div class="token-meta mono">
                 <span>${esc(fmtTokenShort(cw))} → ${esc(usableLabel)}</span>
-                ${presetChip}${customChip}
+                ${capChip}${presetChip}${customChip}
               </div>
             </div>
           </td>
@@ -2237,6 +2364,8 @@
       hideMappedDuplicatesInPicker: cfg.hideMappedDuplicatesInPicker,
       mirrorRemoteCatalog: cfg.mirrorRemoteCatalog,
       groupThinkingLevels: cfg.groupThinkingLevels,
+      globalMaxContextWindow: cfg.globalMaxContextWindow ?? null,
+      globalContextCapMode: cfg.globalContextCapMode || 'hard_cap',
       remotes: cfg.remotes || [],
       models: cfg.models || [],
       rules: cfg.rules || [],
@@ -3640,6 +3769,67 @@
   });
 
   $('models-filter').addEventListener('input', renderExternalModels);
+
+  async function saveGlobalContextCap(capVal, modeVal) {
+    if (!config) return;
+    const next = structuredClone(config);
+    if (capVal === null || capVal === 0) {
+      delete next.globalMaxContextWindow;
+    } else {
+      next.globalMaxContextWindow = capVal;
+    }
+    if (modeVal) {
+      next.globalContextCapMode = modeVal;
+    }
+    previewGlobalCtxCap = undefined;
+    try {
+      await saveConfig(next, t('toast.tokensSaved'));
+    } catch (err) {
+      showToast(err.message);
+      renderExternalModels();
+    }
+  }
+
+  $('global-ctx-slider')?.addEventListener('input', (e) => {
+    const idx = Number(e.target.value);
+    const val = GLOBAL_CTX_NOTCHES[idx] ?? 0;
+    previewGlobalCtxCap = val > 0 ? val : null;
+    renderExternalModels();
+  });
+  $('global-ctx-slider')?.addEventListener('change', (e) => {
+    const idx = Number(e.target.value);
+    const val = GLOBAL_CTX_NOTCHES[idx] ?? 0;
+    saveGlobalContextCap(val > 0 ? val : null);
+  });
+  document.querySelectorAll('#global-ctx-notches .ctx-notch').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = Number(btn.dataset.ctxVal) || 0;
+      saveGlobalContextCap(val > 0 ? val : null);
+    });
+  });
+  $('global-ctx-input')?.addEventListener('change', (e) => {
+    const raw = e.target.value.trim();
+    if (!raw) {
+      saveGlobalContextCap(null);
+      return;
+    }
+    const parsed = Math.round(Number(raw));
+    if (!Number.isFinite(parsed) || parsed < MIN_CONTEXT_WINDOW || parsed > MAX_CONTEXT_WINDOW) {
+      showToast(t('globalCtx.invalid'));
+      renderGlobalContextCap();
+      return;
+    }
+    saveGlobalContextCap(parsed);
+  });
+  $('btn-global-ctx-reset')?.addEventListener('click', () => saveGlobalContextCap(null));
+  document.querySelectorAll('.ctx-mode-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.ctxMode;
+      if (!mode || !activeGlobalCtxCap()) return;
+      saveGlobalContextCap(activeGlobalCtxCap(), mode);
+    });
+  });
+
   $('chk-group-thinking').addEventListener('change', async (e) => {
     const next = structuredClone(config);
     next.groupThinkingLevels = e.target.checked;

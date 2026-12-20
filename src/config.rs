@@ -298,6 +298,18 @@ impl Default for ChatEffectsConfig {
     }
 }
 
+/// How [`BridgeConfig::global_max_context_window`] constrains per-model context windows in Antigravity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCapMode {
+    /// Cap both the default context window and the selectable Antigravity dropdown presets.
+    #[default]
+    HardCap,
+    /// Cap the default context window for new chats while keeping larger model presets
+    /// (e.g. `1M`) selectable on-demand in Antigravity's per-chat context dropdown.
+    SoftDefault,
+}
+
 /// Root configuration stored in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -319,6 +331,11 @@ pub struct BridgeConfig {
     pub auto_hook_antigravity: bool,
     /// Automatically download, verify, and silently install new releases in the background on installed Windows builds.
     pub auto_update: bool,
+    /// Optional global maximum context window cap in tokens (`None` = unlimited / use each model's limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_max_context_window: Option<u32>,
+    /// Whether `global_max_context_window` acts as a hard ceiling or a soft per-chat default.
+    pub global_context_cap_mode: ContextCapMode,
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_resources: Option<String>,
@@ -342,6 +359,8 @@ impl Default for BridgeConfig {
             group_thinking_levels: true,
             auto_hook_antigravity: true,
             auto_update: true,
+            global_max_context_window: None,
+            global_context_cap_mode: ContextCapMode::HardCap,
             antigravity_resources: None,
             wallpaper: WallpaperConfig::default(),
             chat_effects: ChatEffectsConfig::default(),
@@ -507,6 +526,14 @@ impl BridgeConfig {
                     rule.label, target_id
                 )));
             }
+        }
+
+        if let Some(cap) = self.global_max_context_window
+            && !(MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(&cap)
+        {
+            return Err(BridgeError::InvalidConfig(format!(
+                "globalMaxContextWindow must be between {MIN_CONTEXT_WINDOW} and {MAX_CONTEXT_WINDOW}"
+            )));
         }
 
         if !(1..=80).contains(&self.wallpaper.opacity) {
@@ -976,5 +1003,18 @@ mod tests {
         assert!(make_cfg(200_000, 0).validate().is_err());
         assert!(make_cfg(200_000, 255).validate().is_err());
         assert!(make_cfg(200_000, 1_000_001).validate().is_err());
+
+        let mut g_ok = make_cfg(1_000_000, 65_536);
+        g_ok.global_max_context_window = Some(512_000);
+        g_ok.global_context_cap_mode = ContextCapMode::SoftDefault;
+        assert!(g_ok.validate().is_ok());
+
+        let mut g_low = make_cfg(1_000_000, 65_536);
+        g_low.global_max_context_window = Some(4_095);
+        assert!(g_low.validate().is_err());
+
+        let mut g_high = make_cfg(1_000_000, 65_536);
+        g_high.global_max_context_window = Some(10_000_001);
+        assert!(g_high.validate().is_err());
     }
 }

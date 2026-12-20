@@ -345,6 +345,43 @@
         </div>
       </div>
 
+      <div class="card global-ctx-card">
+        <div class="global-ctx-head">
+          <div class="global-ctx-copy">
+            <div class="global-ctx-title-row">
+              <strong data-i18n="globalCtx.title">Global Context Window Limit</strong>
+              <span class="badge badge-neutral mono" id="global-ctx-badge">Auto</span>
+            </div>
+            <p class="muted" data-i18n="globalCtx.desc">Cap every model's context window without inflating smaller models. Reload Antigravity after changing.</p>
+          </div>
+          <div class="global-ctx-inputs">
+            <input type="number" id="global-ctx-input" class="mono" min="4096" max="10000000" step="1" data-i18n-placeholder="globalCtx.phAuto" placeholder="Auto" aria-label="Global max context window tokens" />
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-global-ctx-reset" data-i18n="globalCtx.unlimited">Unlimited</button>
+          </div>
+        </div>
+        <div class="global-ctx-slider-wrap">
+          <input type="range" id="global-ctx-slider" min="0" max="8" step="1" value="8" aria-label="Global max context window slider" />
+          <div class="global-ctx-notches" id="global-ctx-notches" role="group" aria-label="Context window presets">
+            <button type="button" class="ctx-notch mono" data-ctx-val="64000">64K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="128000">128K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="200000">200K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="256000">256K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="400000">400K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="512000">512K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="768000">768K</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="1000000">1M</button>
+            <button type="button" class="ctx-notch mono" data-ctx-val="0" data-i18n="globalCtx.autoShort">Auto</button>
+          </div>
+        </div>
+        <div class="global-ctx-footer" id="global-ctx-mode-row">
+          <div class="segmented" role="group" aria-label="Global context cap mode">
+            <button type="button" class="seg-btn ctx-mode-btn is-remote" data-ctx-mode="hard_cap" data-i18n="globalCtx.modeHard">Hard Cap</button>
+            <button type="button" class="seg-btn ctx-mode-btn" data-ctx-mode="soft_default" data-i18n="globalCtx.modeSoft">Soft Default</button>
+          </div>
+          <span class="muted global-ctx-hint" id="global-ctx-mode-hint"></span>
+        </div>
+      </div>
+
       <div class="toolbar-strip">
         <div class="inline-actions">
           <div class="segmented" role="group" aria-label="Filter model status">

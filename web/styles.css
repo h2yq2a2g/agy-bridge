@@ -1637,6 +1637,126 @@ select.nm-model {
   color: var(--accent);
 }
 
+.global-ctx-card {
+  padding: 14px 18px;
+  margin-bottom: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.global-ctx-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+}
+
+.global-ctx-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.global-ctx-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.global-ctx-title-row strong {
+  color: var(--ink-strong);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.global-ctx-copy .muted {
+  margin: 0;
+  font-size: 12px;
+}
+
+.global-ctx-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.global-ctx-inputs input[type="number"] {
+  width: 112px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.global-ctx-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.global-ctx-slider-wrap input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.global-ctx-notches {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ctx-notch {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs, 4px);
+  color: var(--ink-muted);
+  font-size: 11px;
+  padding: 3px 2px;
+  text-align: center;
+  cursor: pointer;
+  transition: color var(--m-out) var(--ease), background var(--m-out) var(--ease), border-color var(--m-out) var(--ease);
+}
+
+.ctx-notch:hover {
+  color: var(--ink-strong);
+  background: var(--surface-hover);
+}
+
+.ctx-notch.is-active {
+  color: var(--ink-strong);
+  background: var(--surface-alt);
+  border-color: var(--border-strong);
+  font-weight: 600;
+}
+
+.global-ctx-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.global-ctx-footer.is-muted {
+  opacity: 0.55;
+}
+
+.global-ctx-hint {
+  margin: 0;
+  font-size: 12px;
+  flex: 1 1 240px;
+}
+
+.token-cap-chip {
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+
 .notice-update {
   background: var(--surface);
   border: 1px solid var(--border-strong);

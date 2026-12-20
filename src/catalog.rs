@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::{BridgeConfig, CustomModelConfig, MasterMode, NativeRole, RouteTarget, RuleKind};
+use crate::config::{
+    BridgeConfig, ContextCapMode, CustomModelConfig, MasterMode, NativeRole, RouteTarget, RuleKind,
+};
 use crate::routing::rule_specificity;
 
 // Antigravity v2.39.0 defines MODEL_PLACEHOLDER_M0..M1650 (highest internal code ref: M737).
@@ -341,41 +343,88 @@ fn format_context_tier_label(tokens: u32) -> String {
     }
 }
 
-/// Build Antigravity `context-window-options` presets for large-context models (`>= 296K`),
+/// Resolve `(default_context_window, max_preset_context_window)` for a model under the optional
+/// global context window cap and cap mode.
+///
+/// Never inflates a model beyond its own `model_context_window`.
+#[must_use]
+pub fn resolve_effective_context_windows(
+    model_context_window: u32,
+    global_cap: Option<u32>,
+    cap_mode: ContextCapMode,
+) -> (u32, u32) {
+    let Some(cap) = global_cap.filter(|&c| c > 0) else {
+        return (model_context_window, model_context_window);
+    };
+    let capped = model_context_window.min(cap);
+    match cap_mode {
+        ContextCapMode::HardCap => (capped, capped),
+        ContextCapMode::SoftDefault => (capped, model_context_window),
+    }
+}
+
+/// Build Antigravity `context-window-options` presets for `(default_cw, max_preset_cw)`,
 /// returning `(name, tier_tokens, description, expensive)` tuples.
 ///
 /// Antigravity's `model_config.ContextWindowOptions` skips `"Default"` and keeps only non-empty
 /// options that have a matching `CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_<name>` key.
-fn build_context_window_presets(context_window: u32) -> Vec<(String, u32, String, bool)> {
+fn build_context_window_presets_for(
+    default_cw: u32,
+    max_preset_cw: u32,
+) -> Vec<(String, u32, String, bool)> {
     const STEP_DOWN_TIERS: &[(u32, &str, &str, bool)] = &[
         (200_000, "200K", "Up to 200K context window", false),
         (500_000, "500K", "Up to 500K context window", false),
         (1_000_000, "1M", "Up to 1M context window", true),
     ];
 
+    let soft_default_active = default_cw < max_preset_cw;
     let mut presets: Vec<(String, u32, String, bool)> = Vec::new();
     for &(tier_tokens, label, desc, expensive) in STEP_DOWN_TIERS {
-        if tier_tokens.saturating_add(96_000) <= context_window {
+        if tier_tokens.saturating_add(96_000) <= max_preset_cw {
+            if soft_default_active && tier_tokens.abs_diff(default_cw) < 64_000 {
+                continue;
+            }
             presets.push((label.to_owned(), tier_tokens, desc.to_owned(), expensive));
         }
     }
+
+    if soft_default_active {
+        let def_label = format_context_tier_label(default_cw);
+        if !presets
+            .iter()
+            .any(|(name, _, _, _)| name.eq_ignore_ascii_case(&def_label))
+        {
+            presets.push((
+                def_label.clone(),
+                default_cw,
+                format!("Default cap ({def_label} context window)"),
+                default_cw >= 1_000_000,
+            ));
+        }
+    }
+
     if presets.is_empty() {
         return presets;
     }
 
-    let full_label = format_context_tier_label(context_window);
+    let full_label = format_context_tier_label(max_preset_cw);
     if !presets
         .iter()
         .any(|(name, _, _, _)| name.eq_ignore_ascii_case(&full_label))
     {
         presets.push((
             full_label.clone(),
-            context_window,
+            max_preset_cw,
             format!("Up to {full_label} context window"),
-            context_window >= 1_000_000,
+            max_preset_cw >= 1_000_000,
         ));
     }
 
+    presets.sort_by_key(|(_, tokens, _, _)| *tokens);
+    if presets.len() < 2 {
+        presets.clear();
+    }
     presets
 }
 
@@ -406,15 +455,19 @@ fn build_checkpoint_config_json(usable_limit: u32, max_output_tokens: u32) -> St
 
 fn apply_context_window_override(
     obj: &mut Map<String, Value>,
-    context_window: u32,
+    model_context_window: u32,
     max_output_tokens: u32,
+    global_cap: Option<u32>,
+    cap_mode: ContextCapMode,
 ) {
-    let usable = compute_usable_context_limit(context_window, max_output_tokens);
-    let effective_max = effective_model_max_tokens(context_window, max_output_tokens);
+    let (default_cw, max_preset_cw) =
+        resolve_effective_context_windows(model_context_window, global_cap, cap_mode);
+    let usable = compute_usable_context_limit(default_cw, max_output_tokens);
+    let effective_max = effective_model_max_tokens(max_preset_cw, max_output_tokens);
     obj.insert("maxTokens".to_owned(), json!(effective_max));
     obj.insert("maxOutputTokens".to_owned(), json!(max_output_tokens));
 
-    let presets = build_context_window_presets(context_window);
+    let presets = build_context_window_presets_for(default_cw, max_preset_cw);
     let has_presets = !presets.is_empty();
 
     let exp_root = obj
@@ -507,6 +560,7 @@ fn resolve_target_token_limits(cfg: &BridgeConfig, model_id: &str) -> (u32, u32)
     (200_000, 65_536)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_synthetic_model_entry(
     slot: &str,
     display_name: &str,
@@ -515,6 +569,8 @@ fn build_synthetic_model_entry(
     max_output_tokens: u32,
     supports_images: bool,
     supports_thinking: bool,
+    global_cap: Option<u32>,
+    cap_mode: ContextCapMode,
 ) -> Value {
     let mut mime_types = Map::new();
     mime_types.insert("text/plain".to_owned(), Value::Bool(true));
@@ -539,7 +595,7 @@ fn build_synthetic_model_entry(
         "quotaInfo": { "remainingFraction": 1.0 }
     });
     if let Some(obj) = entry.as_object_mut() {
-        apply_context_window_override(obj, context_window, max_output_tokens);
+        apply_context_window_override(obj, context_window, max_output_tokens, global_cap, cap_mode);
     }
     entry
 }
@@ -1137,6 +1193,8 @@ pub fn merge_catalog_with_icons(
             model.max_output_tokens,
             model.supports_images,
             model.supports_thinking,
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
         );
         attach_provider_and_icon(&mut entry, provider, icon_details.as_ref());
         if let Some((_, meta)) = &parsed
@@ -1188,6 +1246,8 @@ pub fn merge_catalog_with_icons(
             orch_out,
             true,
             true,
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
         );
         attach_provider_and_icon(
             &mut entry,
@@ -1226,6 +1286,8 @@ pub fn merge_catalog_with_icons(
             worker_out,
             true,
             true,
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
         );
         attach_provider_and_icon(
             &mut entry,
@@ -1468,9 +1530,11 @@ fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &Brid
         if is_entry_disabled(entry) || key.trim().to_ascii_lowercase().starts_with("custom-") {
             continue;
         }
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
         if let crate::routing::RouteDecision::Remote { chain, .. } =
             crate::routing::resolve_route(cfg, key, false)
-            && let Some(obj) = entry.as_object_mut()
         {
             obj.insert("quotaInfo".to_owned(), json!({ "remainingFraction": 1.0 }));
             obj.remove("isExhausted");
@@ -1480,6 +1544,31 @@ fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &Brid
                     obj,
                     primary.model.context_window,
                     primary.model.max_output_tokens,
+                    cfg.global_max_context_window,
+                    cfg.global_context_cap_mode,
+                );
+            }
+        } else if let Some(cap) = cfg.global_max_context_window {
+            // When the user explicitly sets a global context ceiling, also constrain native
+            // Google Account models whose advertised context exceeds `cap`.
+            let native_cw = obj
+                .get("maxTokens")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            if native_cw > cap {
+                let native_out = obj
+                    .get("maxOutputTokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| 65_536u32.min(native_cw / 2).max(1_024));
+                apply_context_window_override(
+                    obj,
+                    native_cw,
+                    native_out,
+                    Some(cap),
+                    cfg.global_context_cap_mode,
                 );
             }
         }
@@ -3523,5 +3612,136 @@ mod tests {
         let (orch, _) = opted_in_role_ids(&cfg);
         assert!(orch.iter().any(|id| id == "custom-cpa-gpt-6-astra"));
         assert!(orch.iter().any(|id| id == "custom-cpa-gpt-6-astra-xhigh"));
+    }
+
+    #[test]
+    fn global_max_context_window_applies_hard_cap_and_soft_default_modes() {
+        let base_models = vec![
+            CustomModelConfig {
+                id: "cpa/big-1m".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "big-1m".to_owned(),
+                display_name: "Big 1M".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_000_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: Vec::new(),
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/small-128k".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "small-128k".to_owned(),
+                display_name: "Small 128K".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 128_000,
+                max_output_tokens: 16_384,
+                custom_token_limits: false,
+                thinking_levels: Vec::new(),
+                supports_images: false,
+                supports_thinking: false,
+            },
+        ];
+
+        let extract_cp_and_opts = |entry: &Value| -> (u32, Vec<String>) {
+            let exps = entry["modelExperiments"]["experiments"].as_object().expect("exps");
+            let cp: Value = serde_json::from_str(
+                exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                    .as_str()
+                    .expect("cp"),
+            )
+            .expect("cp json");
+            let limit = cp["maxTokenLimit"].as_u64().expect("limit") as u32;
+            let opts = exps
+                .get("context-window-options")
+                .and_then(|v| v["stringValue"].as_str())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v["options"].as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|o| o["name"].as_str().map(ToOwned::to_owned))
+                .collect();
+            (limit, opts)
+        };
+
+        // 1. HardCap at 512K: 1M custom + 1M Account native drop to 512K (presets: 200K, 512K);
+        //    128K custom and 200K Account native stay untouched.
+        let cfg_hard = BridgeConfig {
+            master_mode: MasterMode::Remote,
+            auto_map_native: true,
+            mirror_remote_catalog: false,
+            global_max_context_window: Some(512_000),
+            global_context_cap_mode: ContextCapMode::HardCap,
+            models: base_models.clone(),
+            ..BridgeConfig::default()
+        };
+        let mut upstream_hard = json!({
+            "models": {
+                "native-account-1m": {
+                    "model": "MODEL_PLACEHOLDER_M1",
+                    "displayName": "Native 1M",
+                    "maxTokens": 1_048_576,
+                    "maxOutputTokens": 65_536
+                },
+                "native-account-200k": {
+                    "model": "MODEL_PLACEHOLDER_M2",
+                    "displayName": "Native 200K",
+                    "maxTokens": 200_000,
+                    "maxOutputTokens": 32_768
+                }
+            },
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": ["native-account-1m", "native-account-200k"] }] }]
+        });
+        merge_catalog(&mut upstream_hard, &cfg_hard);
+
+        let (big_lim, big_opts) = extract_cp_and_opts(&upstream_hard["models"]["custom-cpa-big-1m"]);
+        assert_eq!(big_lim, 512_000 - 32_768);
+        assert_eq!(big_opts, vec!["200K", "512K"]);
+
+        let (small_lim, small_opts) =
+            extract_cp_and_opts(&upstream_hard["models"]["custom-cpa-small-128k"]);
+        assert_eq!(small_lim, 128_000 - 16_384);
+        assert!(small_opts.is_empty());
+
+        let (nat1m_lim, nat1m_opts) = extract_cp_and_opts(&upstream_hard["models"]["native-account-1m"]);
+        assert_eq!(nat1m_lim, 512_000 - 32_768);
+        assert_eq!(nat1m_opts, vec!["200K", "512K"]);
+
+        assert!(upstream_hard["models"]["native-account-200k"].get("modelExperiments").is_none());
+
+        // 2. SoftDefault at 512K: 1M starts at 512K default while keeping 1M preset selectable
+        //    (and deduplicating 500K vs 512K).
+        let cfg_soft = BridgeConfig {
+            master_mode: MasterMode::Remote,
+            auto_map_native: true,
+            mirror_remote_catalog: false,
+            global_max_context_window: Some(512_000),
+            global_context_cap_mode: ContextCapMode::SoftDefault,
+            models: base_models,
+            ..BridgeConfig::default()
+        };
+        let mut upstream_soft = json!({
+            "models": {},
+            "agentModelSorts": [{ "displayName": "Recommended", "groups": [{ "modelIds": [] }] }]
+        });
+        merge_catalog(&mut upstream_soft, &cfg_soft);
+
+        let big_soft = &upstream_soft["models"]["custom-cpa-big-1m"];
+        let (soft_lim, soft_opts) = extract_cp_and_opts(big_soft);
+        assert_eq!(soft_lim, 512_000 - 32_768);
+        assert_eq!(soft_opts, vec!["200K", "512K", "1M"]);
+        assert!(big_soft["maxTokens"].as_u64().expect("maxTokens") >= 1_000_000);
     }
 }
