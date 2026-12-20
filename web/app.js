@@ -92,6 +92,8 @@
       'col.status': 'Status',
       'col.speed': 'Speed',
       'adv.title': 'Custom Rules & Overrides',
+      'opt.autoUpdate': 'Auto-update agy-bridge silently in the background',
+      'opt.autoUpdateSub': 'Download, SHA-256 verify, wait until chats are idle, and silently upgrade installed Windows builds without clicking.',
       'opt.autoHook': 'Auto-hook Antigravity when launched directly',
       'opt.autoHookSub': 'Automatically restart and attach bridge + visual hooks if Antigravity starts without agy-bridge.',
       'opt.autoMap': 'Auto-match models with the same name to Remote',
@@ -296,13 +298,15 @@
       'update.checking': 'Checking...',
       'update.install': 'Update & Restart',
       'update.downloading': 'Downloading...',
+      'update.waiting_idle': 'Waiting for chats...',
       'update.installing': 'Installing...',
       'update.notes': 'Release Notes',
       'update.st.idle': 'Not checked yet',
       'update.st.checking': 'Checking GitHub Releases...',
       'update.st.up_to_date': 'Up to date',
       'update.st.available': 'Update available',
-      'update.st.downloading': 'Downloading installer...',
+      'update.st.downloading': 'Downloading & verifying...',
+      'update.st.waiting_idle': 'Ready — waiting for active chats to finish...',
       'update.st.installing': 'Installing & restarting...',
       'native.empty': 'Launch Antigravity once to detect available models automatically.',
       'native.noMatch': 'No models in this group match your search.',
@@ -413,6 +417,8 @@
       'col.status': 'Mã',
       'col.speed': 'Tốc độ',
       'adv.title': 'Quy tắc tùy chỉnh',
+      'opt.autoUpdate': 'Tự động cập nhật ngầm agy-bridge trong nền',
+      'opt.autoUpdateSub': 'Tự tải, kiểm tra SHA-256, đợi hết lượt chat đang stream rồi tự cài lại bản Windows đã cài đặt mà không cần bấm.',
       'opt.autoHook': 'Tự động hook khi Antigravity tự mở bên ngoài',
       'opt.autoHookSub': 'Tự khởi động lại và gắn bridge + hiệu ứng nền/mascot nếu Antigravity đang chạy mà chưa đi qua agy-bridge.',
       'opt.autoMap': 'Tự động khớp model trùng tên sang Remote',
@@ -617,13 +623,15 @@
       'update.checking': 'Đang kiểm tra...',
       'update.install': 'Cập nhật & Khởi động lại',
       'update.downloading': 'Đang tải...',
+      'update.waiting_idle': 'Đang đợi hết chat...',
       'update.installing': 'Đang cài đặt...',
       'update.notes': 'Ghi chú bản phát hành',
       'update.st.idle': 'Chưa kiểm tra',
       'update.st.checking': 'Đang kiểm tra GitHub...',
       'update.st.up_to_date': 'Đang ở bản mới nhất',
       'update.st.available': 'Có bản cập nhật mới',
-      'update.st.downloading': 'Đang tải bộ cài...',
+      'update.st.downloading': 'Đang tải & kiểm tra SHA-256...',
+      'update.st.waiting_idle': 'Đã tải xong — đợi hết lượt chat để tự cập nhật...',
       'update.st.installing': 'Đang cài đặt & khởi động lại...',
       'native.empty': 'Mở Antigravity một lần để tự nhận diện danh sách model.',
       'native.noMatch': 'Không có model nào trong nhóm này khớp tìm kiếm.',
@@ -2857,12 +2865,15 @@
     }
 
     const installBtn = $('btn-install-update');
-    const busy = st.state === 'downloading' || st.state === 'installing';
+    const busy = st.state === 'downloading' || st.state === 'waiting_idle' || st.state === 'installing';
+    const busyLabel = st.state === 'downloading'
+      ? t('update.downloading')
+      : st.state === 'waiting_idle'
+        ? t('update.waiting_idle')
+        : t('update.installing');
     installBtn.classList.toggle('hidden', !st.updateAvailable);
     installBtn.disabled = busy;
-    installBtn.textContent = busy
-      ? (st.state === 'downloading' ? t('update.downloading') : t('update.installing'))
-      : t('update.install');
+    installBtn.textContent = busy ? busyLabel : t('update.install');
 
     const notesRow = $('upd-notes-row');
     if (st.releaseNotes) {
@@ -2875,13 +2886,17 @@
     const banner = $('update-banner');
     if (st.updateAvailable && st.latestVersion) {
       banner.classList.remove('hidden');
-      $('update-banner-text').textContent = lang === 'vi'
-        ? `Đã có agy-bridge v${st.latestVersion} (hiện tại: v${st.currentVersion}).`
-        : `agy-bridge v${st.latestVersion} is available (current: v${st.currentVersion}).`;
+      $('update-banner-text').textContent = st.state === 'waiting_idle'
+        ? (lang === 'vi'
+          ? `Đã tải xong agy-bridge v${st.latestVersion} — sẽ tự cài ngay khi hết lượt chat.`
+          : `Downloaded agy-bridge v${st.latestVersion} — will install automatically once chats finish.`)
+        : (lang === 'vi'
+          ? `Đã có agy-bridge v${st.latestVersion} (hiện tại: v${st.currentVersion}).`
+          : `agy-bridge v${st.latestVersion} is available (current: v${st.currentVersion}).`);
       $('update-banner-link').href = st.releaseUrl || 'https://github.com/h2yq2a2g/agy-bridge/releases';
       const bannerBtn = $('btn-banner-update');
       bannerBtn.disabled = busy;
-      bannerBtn.textContent = busy ? t('update.downloading') : t('update.install');
+      bannerBtn.textContent = busy ? busyLabel : t('update.install');
     } else {
       banner.classList.add('hidden');
     }
@@ -3151,6 +3166,7 @@
 
   function renderSettings() {
     if (!config) return;
+    if ($('chk-auto-update')) $('chk-auto-update').checked = config.autoUpdate !== false;
     if ($('chk-auto-hook')) $('chk-auto-hook').checked = config.autoHookAntigravity !== false;
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
@@ -3433,6 +3449,12 @@
   $('chk-mismatch-bg')?.addEventListener('change', (e) => {
     showUnusedBgMismatches = e.target.checked;
     renderMismatchCard();
+  });
+
+  $('chk-auto-update')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.autoUpdate = e.target.checked;
+    try { await saveConfig(next); } catch (err) { showToast(err.message); }
   });
 
   $('chk-auto-hook')?.addEventListener('change', async (e) => {

@@ -563,6 +563,7 @@ async fn handle_generation(
         .or_else(|| extract_model_from_json(&parsed))
         .unwrap_or_else(|| "unknown".to_owned());
 
+    let gen_guard = state.begin_generation();
     let is_web_search = detect_web_search(&parsed);
     let (slot_model, slot_thinking_level, is_synthetic) =
         resolve_slot_and_synthetic(&state, &requested_model);
@@ -635,6 +636,7 @@ async fn handle_generation(
                 is_stream,
                 is_web_search,
                 started,
+                gen_guard,
             )
             .await
         }
@@ -661,6 +663,7 @@ async fn handle_generation(
                 is_web_search,
                 matched_rule,
                 started,
+                gen_guard,
             )
             .await
         }
@@ -819,6 +822,7 @@ async fn dispatch_remote_chain(
     is_web_search: bool,
     matched_rule: Option<String>,
     started: Instant,
+    gen_guard: crate::ActiveGenerationGuard,
 ) -> Response<Body> {
     let first_candidate = chain.first();
     let first_remote_id = first_candidate.map(|c| c.remote.id.as_str()).unwrap_or("");
@@ -1031,7 +1035,7 @@ async fn dispatch_remote_chain(
                     .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"));
             }
 
-            return stream_gemini_sse(resp, wrap_cloud_code, ttfb_timeout);
+            return stream_gemini_sse(resp, wrap_cloud_code, ttfb_timeout, gen_guard);
         }
     }
 
@@ -1056,10 +1060,11 @@ fn stream_gemini_sse(
     resp: reqwest::Response,
     wrap_cloud_code: bool,
     chunk_idle_timeout: Duration,
+    gen_guard: crate::ActiveGenerationGuard,
 ) -> Response<Body> {
     // Passthrough SSE needs no extra background task or channel: stream directly inline.
     if !wrap_cloud_code {
-        let stream = idle_timeout_stream(resp.bytes_stream(), chunk_idle_timeout);
+        let stream = idle_timeout_stream(resp.bytes_stream(), chunk_idle_timeout, Some(gen_guard));
         return Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream; charset=utf-8")
@@ -1072,6 +1077,7 @@ fn stream_gemini_sse(
     let mut byte_stream = resp.bytes_stream();
 
     tokio::spawn(async move {
+        let _gen_guard = gen_guard;
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut pending_data: Vec<String> = Vec::new();
         let mut pending_data_bytes: usize = 0;
@@ -1309,6 +1315,7 @@ async fn stream_account_passthrough(
     is_stream: bool,
     is_web_search: bool,
     started: Instant,
+    gen_guard: crate::ActiveGenerationGuard,
 ) -> Response<Body> {
     let idle_timeout = Duration::from_secs(cfg.server.upstream_timeout_sec.max(15));
     let (resp, origin) = match send_upstream(
@@ -1367,7 +1374,7 @@ async fn stream_account_passthrough(
         },
     );
 
-    let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout);
+    let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout, Some(gen_guard));
     let mut builder = Response::builder().status(status);
     copy_response_headers(builder.headers_mut(), &resp_headers, false);
     builder
@@ -1413,7 +1420,7 @@ async fn passthrough_upstreams(
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout);
+    let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout, None);
     let mut builder = Response::builder().status(status);
     copy_response_headers(builder.headers_mut(), &resp_headers, false);
     builder
@@ -1424,21 +1431,22 @@ async fn passthrough_upstreams(
 fn idle_timeout_stream<S>(
     inner: S,
     idle_timeout: Duration,
+    gen_guard: Option<crate::ActiveGenerationGuard>,
 ) -> impl futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static
 where
     S: futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
 {
     futures_util::stream::unfold(
-        (inner, idle_timeout, false),
-        |(mut s, timeout, done)| async move {
+        (inner, idle_timeout, false, gen_guard),
+        |(mut s, timeout, done, guard)| async move {
             if done {
                 return None;
             }
             match tokio::time::timeout(timeout, s.next()).await {
-                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, timeout, false))),
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (s, timeout, false, guard))),
                 Ok(Some(Err(err))) => Some((
                     Err(std::io::Error::other(err.without_url().to_string())),
-                    (s, timeout, true),
+                    (s, timeout, true, guard),
                 )),
                 Ok(None) => None,
                 Err(_) => Some((
@@ -1446,7 +1454,7 @@ where
                         std::io::ErrorKind::TimedOut,
                         "upstream response stream idle timeout",
                     )),
-                    (s, timeout, true),
+                    (s, timeout, true, guard),
                 )),
             }
         },

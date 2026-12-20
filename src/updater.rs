@@ -1,11 +1,13 @@
 //! Auto-updater backed by GitHub Releases (`h2yq2a2g/agy-bridge`).
 //!
-//! Checks the latest release tag against `CARGO_PKG_VERSION`, downloads the
-//! Windows Inno Setup installer from a verified GitHub host, and launches a
-//! silent in-place upgrade before signaling graceful server shutdown.
+//! Checks the latest release tag against `CARGO_PKG_VERSION` (with HTTP `ETag` / `If-None-Match`
+//! caching so `304 Not Modified` responses do not burn GitHub API rate limits), downloads the
+//! Windows Inno Setup installer from a verified GitHub host, verifies its SHA-256 digest against
+//! the release's `SHA256SUMS.txt`, waits for active model streams to go idle during automatic
+//! background upgrades, and launches a silent in-place upgrade before signaling graceful shutdown.
 
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,11 +15,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
+use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use url::Url;
 
+use crate::AppState;
+
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/h2yq2a2g/agy-bridge/releases/latest";
+
+/// Background polling cadence for new releases (`ETag` makes unchanged checks free on GitHub).
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Shorter retry when a new release tag just went live before CI finishes uploading the `.exe`.
+const PENDING_ASSET_RETRY_INTERVAL: Duration = Duration::from_secs(3 * 60);
+/// Consecutive quiet window with 0 active generation streams before silently restarting to upgrade.
+#[cfg(windows)]
+const IDLE_QUIET_WINDOW: Duration = Duration::from_secs(15);
+/// Maximum time a single background auto-update cycle waits for active streams to finish before
+/// deferring to the next cycle.
+#[cfg(windows)]
+const MAX_IDLE_WAIT: Duration = Duration::from_secs(15 * 60);
+/// Maximum automatic background install retries for the same release version before backing off.
+#[cfg(windows)]
+const MAX_AUTO_ATTEMPTS_PER_VERSION: u8 = 3;
 
 /// Lifecycle state of the auto-updater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -29,6 +50,7 @@ pub enum UpdateState {
     UpToDate,
     Available,
     Downloading,
+    WaitingIdle,
     Installing,
     Error,
 }
@@ -45,6 +67,9 @@ pub struct UpdateStatus {
     pub release_notes: Option<String>,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksums_url: Option<String>,
+    pub auto_update_eligible: bool,
     pub error: Option<String>,
     pub checked_at_ms: Option<u64>,
 }
@@ -60,6 +85,8 @@ impl Default for UpdateStatus {
             release_notes: None,
             asset_name: None,
             download_url: None,
+            checksums_url: None,
+            auto_update_eligible: is_installed_windows_build(),
             error: None,
             checked_at_ms: None,
         }
@@ -82,9 +109,18 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
+enum FetchReleaseResult {
+    NotModified,
+    Release {
+        release: GitHubRelease,
+        etag: Option<String>,
+    },
+}
+
 /// Shared auto-update state manager.
 pub struct Updater {
     status: RwLock<UpdateStatus>,
+    etag: RwLock<Option<String>>,
 }
 
 impl Default for Updater {
@@ -99,6 +135,7 @@ impl Updater {
     pub fn new() -> Self {
         Self {
             status: RwLock::new(UpdateStatus::default()),
+            etag: RwLock::new(None),
         }
     }
 
@@ -113,26 +150,44 @@ impl Updater {
 
     /// Query GitHub Releases for the latest version and update cached state.
     pub async fn check_now(&self, http: &reqwest::Client) -> UpdateStatus {
-        {
-            if let Ok(mut guard) = self.status.write() {
-                if matches!(guard.state, UpdateState::Downloading | UpdateState::Installing) {
-                    return guard.clone();
-                }
-                guard.state = UpdateState::Checking;
-                guard.error = None;
+        let prev_state = {
+            let Ok(mut guard) = self.status.write() else {
+                return UpdateStatus::default();
+            };
+            if is_busy_state(guard.state) {
+                return guard.clone();
             }
-        }
+            let prev = guard.state;
+            guard.state = UpdateState::Checking;
+            guard.error = None;
+            prev
+        };
 
-        let res = fetch_latest_release(http).await;
+        let cached_etag = self.etag.read().ok().and_then(|g| g.clone());
+        let res = fetch_latest_release(http, cached_etag.as_deref()).await;
         let now_ms = now_epoch_ms();
 
         if let Ok(mut guard) = self.status.write() {
             guard.checked_at_ms = Some(now_ms);
             match res {
-                Ok(release) => {
+                Ok(FetchReleaseResult::NotModified) => {
+                    guard.error = None;
+                    guard.state = if guard.update_available {
+                        UpdateState::Available
+                    } else if guard.latest_version.is_some() {
+                        UpdateState::UpToDate
+                    } else {
+                        prev_state
+                    };
+                }
+                Ok(FetchReleaseResult::Release { release, etag }) => {
+                    if let Ok(mut etag_guard) = self.etag.write() {
+                        *etag_guard = etag;
+                    }
                     let latest = release.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
                     let available = is_newer_version(&guard.current_version, &latest);
                     let asset = select_windows_installer(&release.assets);
+                    let checksums = select_checksums_asset(&release.assets);
                     guard.latest_version = Some(latest);
                     guard.update_available = available;
                     guard.release_url = Some(release.html_url);
@@ -142,6 +197,7 @@ impl Updater {
                         .filter(|b| !b.is_empty());
                     guard.asset_name = asset.map(|a| a.name.clone());
                     guard.download_url = asset.map(|a| a.browser_download_url.clone());
+                    guard.checksums_url = checksums.map(|a| a.browser_download_url.clone());
                     guard.error = None;
                     guard.state = if available {
                         UpdateState::Available
@@ -160,30 +216,53 @@ impl Updater {
         }
     }
 
-    /// Download the Windows installer from GitHub and run a silent upgrade, then trigger shutdown.
+    /// Download the Windows installer from GitHub, verify SHA-256 against `SHA256SUMS.txt` when
+    /// published, and run a silent upgrade immediately before triggering graceful shutdown.
     ///
-    /// Runs the download and installer launch inside a detached background task so browser tab
-    /// reloads or closed HTTP connections never abort the download or leave the updater stuck in
-    /// `UpdateState::Downloading`.
+    /// Runs inside a detached background task so browser tab reloads or closed HTTP connections
+    /// never abort the download or leave the updater stuck in `UpdateState::Downloading`.
     ///
     /// # Errors
     /// Returns a human-readable error string if no installer asset is available, the download URL
-    /// fails trust validation, or download/spawn fails.
+    /// fails trust validation, SHA-256 verification fails, or download/spawn fails.
     pub async fn install_latest(
         self: &Arc<Self>,
         http: &reqwest::Client,
         shutdown: Arc<Notify>,
     ) -> std::result::Result<UpdateStatus, String> {
+        self.install_latest_internal(http, shutdown, None, false)
+            .await
+    }
+
+    /// Automatic background silent upgrade for installed Windows builds:
+    /// downloads and strictly verifies SHA-256 in the background, waits for active generation
+    /// streams to become idle, then runs Inno Setup silently and shuts down for restart.
+    #[cfg(windows)]
+    async fn auto_install_when_idle(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+    ) -> std::result::Result<UpdateStatus, String> {
+        self.install_latest_internal(&state.http, state.shutdown_handle(), Some(Arc::clone(state)), true)
+            .await
+    }
+
+    async fn install_latest_internal(
+        self: &Arc<Self>,
+        http: &reqwest::Client,
+        shutdown: Arc<Notify>,
+        idle_state: Option<Arc<AppState>>,
+        require_checksum: bool,
+    ) -> std::result::Result<UpdateStatus, String> {
         #[cfg(not(windows))]
         {
-            let _ = (http, shutdown);
+            let _ = (http, shutdown, idle_state, require_checksum);
             return Err("in-place installer auto-update is supported on Windows; download from GitHub Releases".to_owned());
         }
 
         #[cfg(windows)]
         {
             let mut snap = self.snapshot();
-            if matches!(snap.state, UpdateState::Downloading | UpdateState::Installing) {
+            if is_busy_state(snap.state) {
                 return Err("update already in progress".to_owned());
             }
             if !snap.update_available || snap.download_url.is_none() {
@@ -198,10 +277,23 @@ impl Updater {
             if !is_trusted_github_download(&download_url) {
                 return Err("refused untrusted update download host".to_owned());
             }
+            let checksums_url = snap.checksums_url.clone();
+            if require_checksum {
+                let Some(ref url) = checksums_url else {
+                    return Err("release SHA256SUMS.txt not yet published; deferring silent auto-update".to_owned());
+                };
+                if !is_trusted_github_download(url) {
+                    return Err("refused untrusted SHA256SUMS download host".to_owned());
+                }
+            } else if let Some(ref url) = checksums_url
+                && !is_trusted_github_download(url)
+            {
+                return Err("refused untrusted SHA256SUMS download host".to_owned());
+            }
 
-            // Atomically claim the Downloading transition so concurrent clicks cannot race.
+            // Atomically claim the Downloading transition so concurrent clicks or background checks cannot race.
             if let Ok(mut guard) = self.status.write() {
-                if matches!(guard.state, UpdateState::Downloading | UpdateState::Installing) {
+                if is_busy_state(guard.state) {
                     return Err("update already in progress".to_owned());
                 }
                 guard.state = UpdateState::Downloading;
@@ -209,7 +301,7 @@ impl Updater {
             }
 
             let updater = Arc::clone(self);
-            let http = http.clone();
+            let asset_name = snap.asset_name.clone();
             let version_tag = snap
                 .latest_version
                 .clone()
@@ -227,10 +319,82 @@ impl Updater {
                 let installer_path = std::env::temp_dir().join(&installer_name);
                 let _ = cleanup_stale_installers_in(&std::env::temp_dir(), Some(&installer_name));
 
-                if let Err(err) = download_to_file(&http, &download_url, &installer_path).await {
+                let expected_sha256 = match checksums_url.as_deref() {
+                    Some(url) => {
+                        let target_name = asset_name.as_deref().unwrap_or(&installer_name);
+                        match fetch_expected_sha256(url, target_name).await {
+                            Ok(Some(hash)) => Some(hash),
+                            Ok(None) if require_checksum => {
+                                let err = format!("SHA256SUMS.txt does not contain an entry for {target_name}");
+                                updater.set_error(&err);
+                                reset_guard.disarm();
+                                return Err(err);
+                            }
+                            Ok(None) => None,
+                            Err(err) if require_checksum => {
+                                updater.set_error(&err);
+                                reset_guard.disarm();
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "could not fetch SHA256SUMS.txt for manual install");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
+                let computed_sha256 = match download_to_file(&download_url, &installer_path).await {
+                    Ok(hash) => hash,
+                    Err(err) => {
+                        updater.set_error(&err);
+                        reset_guard.disarm();
+                        return Err(err);
+                    }
+                };
+
+                if let Some(ref expected) = expected_sha256
+                    && !computed_sha256.eq_ignore_ascii_case(expected)
+                {
+                    let _ = tokio::fs::remove_file(&installer_path).await;
+                    let err = "installer SHA-256 checksum mismatch; aborted upgrade".to_owned();
                     updater.set_error(&err);
                     reset_guard.disarm();
                     return Err(err);
+                }
+
+                if let Some(ref app_state) = idle_state {
+                    if let Ok(mut guard) = updater.status.write() {
+                        guard.state = UpdateState::WaitingIdle;
+                        guard.error = None;
+                    }
+                    if !app_state.is_generation_idle(IDLE_QUIET_WINDOW) {
+                        tracing::info!(
+                            version = %version_tag,
+                            active = app_state.active_generation_count(),
+                            "update verified and staged; waiting for active chats to finish"
+                        );
+                    }
+                    if !app_state
+                        .wait_until_generation_idle(IDLE_QUIET_WINDOW, MAX_IDLE_WAIT)
+                        .await
+                    {
+                        if let Ok(mut guard) = updater.status.write() {
+                            guard.state = UpdateState::Available;
+                            guard.error = None;
+                        }
+                        reset_guard.disarm();
+                        return Err("deferred background update while chats remain active".to_owned());
+                    }
+                    if !app_state.config_snapshot().auto_update {
+                        if let Ok(mut guard) = updater.status.write() {
+                            guard.state = UpdateState::Available;
+                            guard.error = None;
+                        }
+                        reset_guard.disarm();
+                        return Err("auto-update was disabled before installation".to_owned());
+                    }
                 }
 
                 if let Ok(mut guard) = updater.status.write() {
@@ -238,7 +402,8 @@ impl Updater {
                     guard.error = None;
                 }
 
-                if let Err(err) = spawn_silent_installer(&installer_path) {
+                let install_dir = current_install_dir_if_inno();
+                if let Err(err) = spawn_silent_installer(&installer_path, install_dir.as_deref()) {
                     updater.set_error(&err);
                     reset_guard.disarm();
                     return Err(err);
@@ -248,6 +413,7 @@ impl Updater {
                 tracing::info!(
                     version = %version_tag,
                     installer = %installer_path.display(),
+                    sha256_verified = expected_sha256.is_some(),
                     "launched silent installer; shutting down agy-bridge for upgrade"
                 );
 
@@ -279,7 +445,60 @@ impl Updater {
     }
 }
 
-/// Ensures `UpdateState::Downloading` / `Installing` never stays stuck if the task is dropped or panics.
+const fn is_busy_state(state: UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Downloading | UpdateState::WaitingIdle | UpdateState::Installing
+    )
+}
+
+/// Return `true` only when running on Windows from an Inno Setup installation directory
+/// (detected by an `unins*.exe` uninstaller alongside the current executable).
+///
+/// Dev builds (`target\debug`, `target\release`) and portable unpacked `.exe` binaries return
+/// `false` so automatic background upgrades never clobber a developer workspace or install into
+/// a different directory.
+#[must_use]
+pub fn is_installed_windows_build() -> bool {
+    #[cfg(windows)]
+    {
+        current_install_dir_if_inno().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn current_install_dir_if_inno() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if dir_has_inno_uninstaller(dir) {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn dir_has_inno_uninstaller(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !entry.path().is_file() {
+            return false;
+        }
+        entry.file_name().to_str().is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("unins") && lower.ends_with(".exe")
+        })
+    })
+}
+
+/// Ensures `UpdateState::Downloading` / `WaitingIdle` / `Installing` never stays stuck if the
+/// task is dropped or panics.
 #[cfg(any(windows, test))]
 struct InstallResetGuard {
     updater: Arc<Updater>,
@@ -344,8 +563,12 @@ pub fn cleanup_stale_installers() -> usize {
     cleanup_stale_installers_in(&std::env::temp_dir(), None)
 }
 
-/// Spawn periodic non-blocking background update checks (startup + every 6 hours).
-pub fn spawn_background_checks(updater: Arc<Updater>, http: reqwest::Client) {
+/// Spawn periodic non-blocking background update checks (startup + every 30 minutes).
+///
+/// On installed Windows builds (`unins*.exe` present alongside `agy-bridge.exe`) with
+/// `config.auto_update == true`, new releases are automatically downloaded, SHA-256 verified,
+/// and silently installed once all active model streams are idle.
+pub fn spawn_background_checks(state: Arc<AppState>) {
     tokio::spawn(async move {
         let removed = tokio::task::spawn_blocking(cleanup_stale_installers)
             .await
@@ -353,52 +576,202 @@ pub fn spawn_background_checks(updater: Arc<Updater>, http: reqwest::Client) {
         if removed > 0 {
             tracing::info!(removed, "cleaned stale agy-bridge installers from temp dir");
         }
-        tokio::time::sleep(Duration::from_secs(8)).await;
+
+        let shutdown = state.shutdown_handle();
+        tokio::select! {
+            () = shutdown.notified() => return,
+            () = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+
+        #[cfg(windows)]
+        let mut failed_version: Option<(String, u8)> = None;
+
         loop {
-            let status = updater.check_now(&http).await;
+            let status = state.updater.check_now(&state.http).await;
+            let mut next_sleep = BACKGROUND_CHECK_INTERVAL;
+
             if status.update_available {
-                tracing::info!(
-                    current = %status.current_version,
-                    latest = status.latest_version.as_deref().unwrap_or("unknown"),
-                    "new agy-bridge release available"
-                );
+                let latest = status.latest_version.as_deref().unwrap_or("unknown");
+                let has_assets = status.download_url.is_some() && status.checksums_url.is_some();
+                if !has_assets {
+                    tracing::info!(
+                        current = %status.current_version,
+                        latest,
+                        "new agy-bridge release tag detected; waiting for installer assets"
+                    );
+                    next_sleep = PENDING_ASSET_RETRY_INTERVAL;
+                } else {
+                    tracing::info!(
+                        current = %status.current_version,
+                        latest,
+                        "new agy-bridge release available"
+                    );
+
+                    #[cfg(windows)]
+                    {
+                        let auto_enabled = state.config_snapshot().auto_update;
+                        let attempts = match &failed_version {
+                            Some((ver, count)) if ver == latest => *count,
+                            _ => 0,
+                        };
+                        if auto_enabled
+                            && status.auto_update_eligible
+                            && attempts < MAX_AUTO_ATTEMPTS_PER_VERSION
+                        {
+                            tracing::info!(
+                                current = %status.current_version,
+                                latest,
+                                attempt = attempts + 1,
+                                "starting automatic background update"
+                            );
+                            match state.updater.auto_install_when_idle(&state).await {
+                                Ok(_) => return,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        latest,
+                                        error = %err,
+                                        "automatic background update did not complete; will retry later"
+                                    );
+                                    if !err.contains("chats remain active") {
+                                        failed_version = Some((latest.to_owned(), attempts + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else if let Some(err) = status.error.as_deref() {
                 tracing::debug!(error = %err, "background update check skipped");
             }
-            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+
+            tokio::select! {
+                () = shutdown.notified() => return,
+                () = tokio::time::sleep(next_sleep) => {}
+            }
         }
     });
 }
 
-async fn fetch_latest_release(http: &reqwest::Client) -> std::result::Result<GitHubRelease, String> {
+async fn fetch_latest_release(
+    http: &reqwest::Client,
+    etag: Option<&str>,
+) -> std::result::Result<FetchReleaseResult, String> {
     let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
-    let resp = http
+    let mut req = http
         .get(LATEST_RELEASE_API)
         .header(reqwest::header::USER_AGENT, ua)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    if let Some(tag) = etag.filter(|s| !s.trim().is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("failed to contact GitHub Releases: {}", e.without_url()))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(FetchReleaseResult::NotModified);
+    }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err("no GitHub release published yet".to_owned());
     }
     if !status.is_success() {
         return Err(format!("GitHub API returned HTTP {}", status.as_u16()));
     }
-    resp.json::<GitHubRelease>()
+    let next_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let release = resp
+        .json::<GitHubRelease>()
         .await
-        .map_err(|e| format!("invalid GitHub release payload: {e}"))
+        .map_err(|e| format!("invalid GitHub release payload: {e}"))?;
+    Ok(FetchReleaseResult::Release {
+        release,
+        etag: next_etag,
+    })
 }
 
 #[cfg(windows)]
-async fn download_to_file(
-    _http: &reqwest::Client,
-    url: &str,
-    dest: &PathBuf,
-) -> std::result::Result<(), String> {
+async fn fetch_expected_sha256(
+    checksums_url: &str,
+    asset_name: &str,
+) -> std::result::Result<Option<String>, String> {
+    let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
+    let gh_client = build_github_download_client()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(20),
+        gh_client
+            .get(checksums_url)
+            .header(reqwest::header::USER_AGENT, ua)
+            .send(),
+    )
+    .await
+    .map_err(|_| "SHA256SUMS.txt download timed out".to_owned())?
+    .map_err(|e| format!("SHA256SUMS.txt download failed: {}", e.without_url()))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    if !is_trusted_github_download(resp.url().as_str()) {
+        return Err("SHA256SUMS.txt redirect pointed to untrusted host".to_owned());
+    }
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::proxy::read_bounded_bytes(resp, 256 * 1024),
+    )
+    .await
+    .map_err(|_| "SHA256SUMS.txt body read timed out".to_owned())??;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_owned())?;
+    Ok(parse_sha256sums_entry(&text, asset_name))
+}
+
+/// Extract the 64-hex-character SHA-256 digest matching `target_filename` from a `SHA256SUMS.txt`
+/// manifest (supports both `sha256sum` double-space/binary `*` and single-space formats).
+#[must_use]
+pub fn parse_sha256sums_entry(manifest: &str, target_filename: &str) -> Option<String> {
+    let wanted = target_filename.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean_name = raw_name
+            .trim_start_matches('*')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw_name);
+        if clean_name.eq_ignore_ascii_case(wanted) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+async fn download_to_file(url: &str, dest: &PathBuf) -> std::result::Result<String, String> {
     const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
     let ua = format!("agy-bridge/{}", env!("CARGO_PKG_VERSION"));
     let gh_client = build_github_download_client()?;
@@ -429,6 +802,7 @@ async fn download_to_file(
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
     let mut magic = Vec::with_capacity(2);
+    let mut hasher = Sha256::new();
     loop {
         let next_chunk = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
             .await
@@ -451,6 +825,7 @@ async fn download_to_file(
             let need = 2 - magic.len();
             magic.extend_from_slice(&chunk[..chunk.len().min(need)]);
         }
+        hasher.update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -477,23 +852,36 @@ async fn download_to_file(
             return Err(format!("failed finalizing installer file: {e}"));
         }
     }
-    Ok(())
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(windows)]
-fn spawn_silent_installer(installer_path: &PathBuf) -> std::result::Result<(), String> {
+fn spawn_silent_installer(
+    installer_path: &Path,
+    install_dir: Option<&Path>,
+) -> std::result::Result<(), String> {
+    use std::ffi::OsString;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let mut args: Vec<OsString> = vec![
+        OsString::from("/VERYSILENT"),
+        OsString::from("/SP-"),
+        OsString::from("/SUPPRESSMSGBOXES"),
+        OsString::from("/NORESTART"),
+        OsString::from("/CURRENTUSER"),
+        OsString::from("/CLOSEAPPLICATIONS"),
+        OsString::from("/FORCECLOSEAPPLICATIONS"),
+    ];
+    if let Some(dir) = install_dir {
+        let mut dir_arg = OsString::from("/DIR=");
+        dir_arg.push(dir.as_os_str());
+        args.push(dir_arg);
+    }
+
     Command::new(installer_path)
-        .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-            "/FORCECLOSEAPPLICATIONS",
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -515,6 +903,13 @@ fn select_windows_installer(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
                 .iter()
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
+}
+
+fn select_checksums_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower == "sha256sums.txt" || lower == "sha256sums"
+    })
 }
 
 /// Build a dedicated HTTP client for GitHub Release downloads that enforces
@@ -625,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_selection_prefers_setup_exe() {
+    fn installer_selection_prefers_setup_exe_and_finds_sha256sums() {
         let assets = vec![
             GitHubAsset {
                 name: "agy-bridge.exe".to_owned(),
@@ -635,11 +1030,47 @@ mod tests {
                 name: "agy-bridge-setup-v0.2.0.exe".to_owned(),
                 browser_download_url: "https://github.com/a/setup".to_owned(),
             },
+            GitHubAsset {
+                name: "SHA256SUMS.txt".to_owned(),
+                browser_download_url: "https://github.com/a/SHA256SUMS.txt".to_owned(),
+            },
         ];
         assert_eq!(
             select_windows_installer(&assets).map(|a| a.name.as_str()),
             Some("agy-bridge-setup-v0.2.0.exe")
         );
+        assert_eq!(
+            select_checksums_asset(&assets).map(|a| a.name.as_str()),
+            Some("SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_manifest_entries_case_insensitively() {
+        let hash_win = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+        let hash_lin = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let manifest = format!(
+            "# comment\n{hash_win}  agy-bridge-setup-v1.0.25.exe\n{hash_lin} *dist/agy-bridge-linux-x86_64\nbadhash  agy-bridge-setup-v1.0.25.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&manifest, "AGY-BRIDGE-SETUP-V1.0.25.EXE").as_deref(),
+            Some(hash_win)
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&manifest, "agy-bridge-linux-x86_64").as_deref(),
+            Some(hash_lin)
+        );
+        assert_eq!(parse_sha256sums_entry(&manifest, "missing.exe"), None);
+    }
+
+    #[test]
+    fn detects_inno_setup_installed_directory_only_when_uninstaller_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agy-bridge.exe"), b"bin").expect("write exe");
+        assert!(!dir_has_inno_uninstaller(dir.path()));
+
+        std::fs::write(dir.path().join("unins000.exe"), b"unins").expect("write unins");
+        assert!(dir_has_inno_uninstaller(dir.path()));
     }
 
     #[test]
@@ -679,5 +1110,33 @@ mod tests {
             guard.disarm();
         }
         assert_eq!(updater.snapshot().state, UpdateState::Installing);
+    }
+
+    #[tokio::test]
+    async fn generation_idle_tracker_blocks_while_stream_guard_is_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+
+        // Fresh server with no activity is immediately idle.
+        assert_eq!(state.active_generation_count(), 0);
+        assert!(state.is_generation_idle(Duration::from_millis(20)));
+
+        let guard = state.begin_generation();
+        assert_eq!(state.active_generation_count(), 1);
+        assert!(!state.is_generation_idle(Duration::from_millis(20)));
+
+        let waiter_state = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            waiter_state
+                .wait_until_generation_idle(Duration::from_millis(60), Duration::from_secs(2))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(guard);
+
+        assert!(waiter.await.expect("waiter join"));
+        assert_eq!(state.active_generation_count(), 0);
     }
 }

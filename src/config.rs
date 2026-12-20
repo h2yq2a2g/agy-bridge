@@ -322,6 +322,9 @@ pub struct BridgeConfig {
     /// Automatically re-launch an unhooked running Antigravity Desktop instance via agy-bridge.
     #[serde(default = "default_true")]
     pub auto_hook_antigravity: bool,
+    /// Automatically download, verify, and silently install new releases in the background on installed Windows builds.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_resources: Option<String>,
@@ -346,6 +349,7 @@ impl Default for BridgeConfig {
             mirror_remote_catalog: true,
             group_thinking_levels: true,
             auto_hook_antigravity: true,
+            auto_update: true,
             antigravity_resources: None,
             wallpaper: WallpaperConfig::default(),
             chat_effects: ChatEffectsConfig::default(),

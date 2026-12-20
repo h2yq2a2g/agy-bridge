@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&shutdown),
             )?);
 
-            updater::spawn_background_checks(Arc::clone(&state.updater), state.http.clone());
+            updater::spawn_background_checks(Arc::clone(&state));
             state.spawn_antigravity_monitor();
 
             if !no_tray {

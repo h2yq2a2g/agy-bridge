@@ -18,7 +18,7 @@ pub mod wallpaper;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -75,6 +75,31 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// RAII guard tracking an active generation request (including SSE response stream lifetime)
+/// so silent background auto-updates wait for idle windows and never interrupt active chats.
+pub struct ActiveGenerationGuard {
+    active: Arc<AtomicUsize>,
+    last_activity_ms: Arc<AtomicU64>,
+    idle_notify: Arc<Notify>,
+}
+
+impl Drop for ActiveGenerationGuard {
+    fn drop(&mut self) {
+        self.last_activity_ms
+            .store(current_epoch_ms(), Ordering::Release);
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
 pub struct AppState {
     store: ConfigStore,
@@ -103,6 +128,9 @@ pub struct AppState {
     wallpaper_notify: Arc<Notify>,
     require_auth: bool,
     shutdown: Arc<Notify>,
+    active_generations: Arc<AtomicUsize>,
+    last_generation_activity_ms: Arc<AtomicU64>,
+    generation_idle_notify: Arc<Notify>,
     pub http: reqwest::Client,
     pub traffic: TrafficLog,
     pub logs: Arc<RuntimeLog>,
@@ -185,6 +213,9 @@ impl AppState {
             wallpaper_notify: Arc::new(Notify::new()),
             require_auth,
             shutdown,
+            active_generations: Arc::new(AtomicUsize::new(0)),
+            last_generation_activity_ms: Arc::new(AtomicU64::new(0)),
+            generation_idle_notify: Arc::new(Notify::new()),
             http,
             traffic: TrafficLog::with_native_cache(native_cache),
             logs,
@@ -196,6 +227,80 @@ impl AppState {
     #[must_use]
     pub fn shutdown_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.shutdown)
+    }
+
+    /// Acquire an RAII guard for an in-flight model generation (including streaming SSE body).
+    #[must_use]
+    pub fn begin_generation(&self) -> ActiveGenerationGuard {
+        self.active_generations.fetch_add(1, Ordering::AcqRel);
+        self.last_generation_activity_ms
+            .store(current_epoch_ms(), Ordering::Release);
+        ActiveGenerationGuard {
+            active: Arc::clone(&self.active_generations),
+            last_activity_ms: Arc::clone(&self.last_generation_activity_ms),
+            idle_notify: Arc::clone(&self.generation_idle_notify),
+        }
+    }
+
+    /// Number of currently active model generation requests / open SSE streams.
+    #[must_use]
+    pub fn active_generation_count(&self) -> usize {
+        self.active_generations.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when zero generations are active and at least `quiet_window` has elapsed
+    /// since the last generation activity.
+    #[must_use]
+    pub fn is_generation_idle(&self, quiet_window: Duration) -> bool {
+        if self.active_generations.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let last = self.last_generation_activity_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return true;
+        }
+        let quiet_ms = u64::try_from(quiet_window.as_millis()).unwrap_or(u64::MAX);
+        current_epoch_ms().saturating_sub(last) >= quiet_ms
+    }
+
+    /// Wait until no generation streams are active for `quiet_window` consecutively, returning
+    /// `false` if `max_wait` expires or `shutdown` fires first.
+    pub async fn wait_until_generation_idle(
+        &self,
+        quiet_window: Duration,
+        max_wait: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.is_generation_idle(quiet_window) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining_total = deadline.saturating_duration_since(now);
+            if self.active_generations.load(Ordering::Acquire) > 0 {
+                let notified = self.generation_idle_notify.notified();
+                tokio::select! {
+                    biased;
+                    () = self.shutdown.notified() => return false,
+                    () = notified => {}
+                    () = tokio::time::sleep(remaining_total) => return false,
+                }
+            } else {
+                let last = self.last_generation_activity_ms.load(Ordering::Acquire);
+                let quiet_ms = u64::try_from(quiet_window.as_millis()).unwrap_or(0);
+                let elapsed_ms = current_epoch_ms().saturating_sub(last);
+                let need = Duration::from_millis(quiet_ms.saturating_sub(elapsed_ms).max(50));
+                let sleep_for = need.min(remaining_total);
+                tokio::select! {
+                    biased;
+                    () = self.shutdown.notified() => return false,
+                    () = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+        }
     }
 
     /// Wait until the HTTP listener has bound to its local socket.

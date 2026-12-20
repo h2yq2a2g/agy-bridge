@@ -14,8 +14,9 @@ use crate::AppState;
 /// Clicking **Quit** triggers `shutdown`.
 #[cfg(feature = "tray")]
 pub fn spawn_tray(state: Arc<AppState>, shutdown: Arc<Notify>) {
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
-        if let Err(err) = run_tray_loop(state, shutdown) {
+        if let Err(err) = run_tray_loop(state, shutdown, rt_handle) {
             tracing::warn!(error = %err, "system tray unavailable; running headless");
         }
     });
@@ -25,7 +26,11 @@ pub fn spawn_tray(state: Arc<AppState>, shutdown: Arc<Notify>) {
 pub fn spawn_tray(_state: std::sync::Arc<crate::AppState>, _shutdown: std::sync::Arc<tokio::sync::Notify>) {}
 
 #[cfg(feature = "tray")]
-fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<()> {
+fn run_tray_loop(
+    state: Arc<AppState>,
+    shutdown: Arc<Notify>,
+    rt_handle: Option<tokio::runtime::Handle>,
+) -> anyhow::Result<()> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
@@ -61,9 +66,32 @@ fn run_tray_loop(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Result<
 
     #[cfg(windows)]
     {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+            DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT,
         };
+
+        #[expect(
+            unsafe_code,
+            reason = "GetCurrentThreadId returns the Win32 thread ID so shutdown can wake the blocking GetMessageW loop"
+        )]
+        // SAFETY: GetCurrentThreadId has no preconditions and always returns the calling thread's ID.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        if let Some(handle) = rt_handle {
+            let shutdown_rx = Arc::clone(&shutdown);
+            handle.spawn(async move {
+                shutdown_rx.notified().await;
+                #[expect(
+                    unsafe_code,
+                    reason = "PostThreadMessageW(WM_QUIT) exits GetMessageW cleanly so the TrayIcon drops without leaving a ghost taskbar icon"
+                )]
+                // SAFETY: Posting WM_QUIT to our own tray thread ID is safe; failure after thread exit is benign.
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+                }
+            });
+        }
+
         #[expect(
             unsafe_code,
             reason = "Win32 tray icon requires pumping thread messages via GetMessageW"
