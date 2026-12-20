@@ -250,6 +250,220 @@ fn has_enabled_role(cfg: &BridgeConfig, role: NativeRole) -> bool {
     })
 }
 
+const CHECKPOINTER_EXPERIMENT_KEY: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER";
+const CHECKPOINTER_VARIANT_PREFIX: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER/";
+const CONTEXT_WINDOW_OPTIONS_KEY: &str = "context-window-options";
+const CHECKPOINT_VARIANT_KEY: &str = "checkpoint-variant";
+
+/// Compute the safe usable context window (`CheckpointConfig.maxTokenLimit`) by subtracting an
+/// output headroom reserve so Antigravity triggers compaction before hitting the upstream limit.
+///
+/// Reserve is `min(max_output_tokens, 32_768, context_window / 4)`, floored so usable context is
+/// at least `min(context_window, 4_096)`.
+#[must_use]
+pub fn compute_usable_context_limit(context_window: u32, max_output_tokens: u32) -> u32 {
+    let cw = context_window.max(1);
+    let reserve = max_output_tokens.min(32_768).min(cw / 4);
+    cw.saturating_sub(reserve).max(cw.min(4_096))
+}
+
+fn effective_model_max_tokens(context_window: u32, max_output_tokens: u32) -> u32 {
+    let usable = compute_usable_context_limit(context_window, max_output_tokens);
+    context_window.max(usable.saturating_add(max_output_tokens))
+}
+
+fn format_context_tier_label(tokens: u32) -> String {
+    if tokens >= 1_000_000 {
+        if tokens.is_multiple_of(1_048_576) {
+            return format!("{}M", tokens / 1_048_576);
+        }
+        if tokens.is_multiple_of(1_000_000) {
+            return format!("{}M", tokens / 1_000_000);
+        }
+        let tenths = (u64::from(tokens) + 50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    } else {
+        format!("{}K", (u64::from(tokens) + 500) / 1_000)
+    }
+}
+
+/// Build Antigravity `context-window-options` presets for large-context models (`> 256K`),
+/// returning `(name, tier_tokens, description, expensive)` tuples.
+///
+/// Antigravity's `model_config.ContextWindowOptions` skips `"Default"` and keeps only non-empty
+/// options that have a matching `CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_<name>` key.
+fn build_context_window_presets(context_window: u32) -> Vec<(String, u32, String, bool)> {
+    const STEP_DOWN_TIERS: &[(u32, &str, &str, bool)] = &[
+        (200_000, "200K", "Up to 200K context window", false),
+        (500_000, "500K", "Up to 500K context window", false),
+        (1_000_000, "1M", "Up to 1M context window", true),
+    ];
+
+    if context_window <= 256_000 {
+        return Vec::new();
+    }
+
+    let mut presets: Vec<(String, u32, String, bool)> = Vec::new();
+    for &(tier_tokens, label, desc, expensive) in STEP_DOWN_TIERS {
+        if tier_tokens.saturating_add(96_000) <= context_window {
+            presets.push((label.to_owned(), tier_tokens, desc.to_owned(), expensive));
+        }
+    }
+    if presets.is_empty() {
+        return presets;
+    }
+
+    let full_label = format_context_tier_label(context_window);
+    if !presets
+        .iter()
+        .any(|(name, _, _, _)| name.eq_ignore_ascii_case(&full_label))
+    {
+        presets.push((
+            full_label.clone(),
+            context_window,
+            format!("Up to {full_label} context window"),
+            context_window >= 1_000_000,
+        ));
+    }
+
+    if presets.len() < 2 {
+        presets.clear();
+    }
+    presets
+}
+
+fn build_checkpoint_config_json(usable_limit: u32, max_output_tokens: u32) -> String {
+    let summary_max_out = max_output_tokens.clamp(1, 16_384);
+    let token_threshold = 50_000u32
+        .min(usable_limit / 2)
+        .max(usable_limit.min(1_000));
+    let max_user_requests: u32 = if usable_limit > 256_000 { 80 } else { 20 };
+    json!({
+        "strategy": "CHECKPOINT_STRATEGY_SAME_MODEL",
+        "enabled": true,
+        "maxTokenLimit": usable_limit,
+        "tokenThreshold": token_threshold,
+        "maxOverheadRatio": 0.15,
+        "maxOutputTokens": summary_max_out,
+        "maxUserRequests": max_user_requests,
+        "includeConversationLog": false,
+        "includeRunningTaskSnapshots": true,
+        "includeSubagentSnapshots": true,
+        "includeArtifactSnapshots": true,
+        "useLastPlannerModel": true,
+        "isSync": true,
+        "useModelReportedTokenCount": true
+    })
+    .to_string()
+}
+
+fn apply_context_window_override(
+    obj: &mut Map<String, Value>,
+    context_window: u32,
+    max_output_tokens: u32,
+) {
+    let usable = compute_usable_context_limit(context_window, max_output_tokens);
+    let effective_max = effective_model_max_tokens(context_window, max_output_tokens);
+    obj.insert("maxTokens".to_owned(), json!(effective_max));
+    obj.insert("maxOutputTokens".to_owned(), json!(max_output_tokens));
+
+    let presets = build_context_window_presets(context_window);
+    let has_presets = !presets.is_empty();
+
+    let exp_root = obj
+        .entry("modelExperiments")
+        .or_insert_with(|| json!({ "experiments": {} }));
+    if !exp_root.is_object() {
+        *exp_root = json!({ "experiments": {} });
+    }
+    if let Some(exp_root_obj) = exp_root.as_object_mut() {
+        let exp_map = exp_root_obj
+            .entry("experiments")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !exp_map.is_object() {
+            *exp_map = Value::Object(Map::new());
+        }
+        if let Some(experiments) = exp_map.as_object_mut() {
+            experiments.retain(|k, _| {
+                k != CONTEXT_WINDOW_OPTIONS_KEY
+                    && k != CHECKPOINT_VARIANT_KEY
+                    && !k.starts_with(CHECKPOINTER_VARIANT_PREFIX)
+            });
+            experiments.insert(
+                CHECKPOINTER_EXPERIMENT_KEY.to_owned(),
+                json!({ "stringValue": build_checkpoint_config_json(usable, max_output_tokens) }),
+            );
+            if has_presets {
+                let mut opts = Vec::with_capacity(presets.len());
+                for (name, tier_tokens, desc, expensive) in &presets {
+                    let tier_usable = compute_usable_context_limit(*tier_tokens, max_output_tokens);
+                    experiments.insert(
+                        format!("{CHECKPOINTER_VARIANT_PREFIX}context-window_{name}"),
+                        json!({ "stringValue": build_checkpoint_config_json(tier_usable, max_output_tokens) }),
+                    );
+                    let mut opt = json!({
+                        "name": name,
+                        "description": desc,
+                    });
+                    if *expensive
+                        && let Some(opt_obj) = opt.as_object_mut()
+                    {
+                        opt_obj.insert("expensive".to_owned(), Value::Bool(true));
+                    }
+                    opts.push(opt);
+                }
+                if let Ok(opts_json) = serde_json::to_string(&json!({ "options": opts })) {
+                    experiments.insert(
+                        CONTEXT_WINDOW_OPTIONS_KEY.to_owned(),
+                        json!({ "stringValue": opts_json }),
+                    );
+                }
+            }
+        }
+    }
+
+    // Ignore global/shared `checkpoint-variant` so Antigravity always resolves our checkpointer
+    // config, and suppress inherited Google `context-window-options` when presets are absent.
+    let ignore_val = obj
+        .entry("ignoreExperimentNames")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !ignore_val.is_array() {
+        *ignore_val = Value::Array(Vec::new());
+    }
+    if let Some(ignore_arr) = ignore_val.as_array_mut() {
+        ignore_arr.retain(|v| {
+            v.as_str().is_none_or(|s| {
+                s != CHECKPOINTER_EXPERIMENT_KEY
+                    && !(has_presets && s == CONTEXT_WINDOW_OPTIONS_KEY)
+                    && !s.starts_with(CHECKPOINTER_VARIANT_PREFIX)
+            })
+        });
+        let push_if_missing = |arr: &mut Vec<Value>, name: &str| {
+            if !arr.iter().any(|v| v.as_str() == Some(name)) {
+                arr.push(Value::String(name.to_owned()));
+            }
+        };
+        push_if_missing(ignore_arr, CHECKPOINT_VARIANT_KEY);
+        if !has_presets {
+            push_if_missing(ignore_arr, CONTEXT_WINDOW_OPTIONS_KEY);
+        }
+    }
+}
+
+fn resolve_target_token_limits(cfg: &BridgeConfig, model_id: &str) -> (u32, u32) {
+    if let crate::routing::RouteDecision::Remote { chain, .. } =
+        crate::routing::resolve_route(cfg, model_id, false)
+        && let Some(primary) = chain.first()
+    {
+        return (primary.model.context_window, primary.model.max_output_tokens);
+    }
+    (200_000, 65_536)
+}
+
 fn build_synthetic_model_entry(
     slot: &str,
     display_name: &str,
@@ -267,7 +481,7 @@ fn build_synthetic_model_entry(
         }
     }
 
-    json!({
+    let mut entry = json!({
         "model": slot,
         "displayName": display_name,
         "recommended": recommended,
@@ -282,7 +496,11 @@ fn build_synthetic_model_entry(
         "modelProvider": "MODEL_PROVIDER_GOOGLE",
         "tokenizerType": "LLAMA_WITH_SPECIAL",
         "quotaInfo": { "remainingFraction": 1.0 }
-    })
+    });
+    if let Some(obj) = entry.as_object_mut() {
+        apply_context_window_override(obj, context_window, max_output_tokens);
+    }
+    entry
 }
 
 fn attach_provider_and_icon(entry: &mut Value, model_provider: &str, icon_details: Option<&Value>) {
@@ -832,8 +1050,16 @@ pub fn merge_catalog_with_icons(
             .map(ToOwned::to_owned)
             .or_else(|| next_free_placeholder(&mut used_slots))
     {
-        let mut entry =
-            build_synthetic_model_entry(&slot, "Orchestrator (Carbon)", true, 200_000, 65_536, true, true);
+        let (orch_cw, orch_out) = resolve_target_token_limits(cfg, "gemini-pro-orchestrator");
+        let mut entry = build_synthetic_model_entry(
+            &slot,
+            "Orchestrator (Carbon)",
+            true,
+            orch_cw,
+            orch_out,
+            true,
+            true,
+        );
         attach_provider_and_icon(
             &mut entry,
             "MODEL_PROVIDER_GOOGLE",
@@ -862,12 +1088,13 @@ pub fn merge_catalog_with_icons(
             .map(ToOwned::to_owned)
             .or_else(|| next_free_placeholder(&mut used_slots))
     {
+        let (worker_cw, worker_out) = resolve_target_token_limits(cfg, "gemini-flash-worker-agy");
         let mut entry = build_synthetic_model_entry(
             &slot,
             "Gemini 4 Hydrogen (Orchestrator)",
             false,
-            200_000,
-            65_536,
+            worker_cw,
+            worker_out,
             true,
             true,
         );
@@ -1111,14 +1338,20 @@ fn normalize_remote_routed_quota(models_obj: &mut Map<String, Value>, cfg: &Brid
         if is_entry_disabled(entry) {
             continue;
         }
-        if matches!(
-            crate::routing::resolve_route(cfg, key, false),
-            crate::routing::RouteDecision::Remote { .. }
-        ) && let Some(obj) = entry.as_object_mut()
+        if let crate::routing::RouteDecision::Remote { chain, .. } =
+            crate::routing::resolve_route(cfg, key, false)
+            && let Some(obj) = entry.as_object_mut()
         {
             obj.insert("quotaInfo".to_owned(), json!({ "remainingFraction": 1.0 }));
             obj.remove("isExhausted");
             obj.remove("disabledReason");
+            if let Some(primary) = chain.first() {
+                apply_context_window_override(
+                    obj,
+                    primary.model.context_window,
+                    primary.model.max_output_tokens,
+                );
+            }
         }
     }
 }
@@ -1641,6 +1874,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1657,6 +1891,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1718,6 +1953,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -1779,6 +2015,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -1810,6 +2047,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -1852,6 +2090,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -1940,6 +2179,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -1956,6 +2196,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -2056,6 +2297,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 1_048_576,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             })
@@ -2110,6 +2352,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 1_048_576,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         })
@@ -2173,6 +2416,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2191,6 +2435,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2250,6 +2495,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -2328,6 +2574,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -2381,6 +2628,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             });
@@ -2428,6 +2676,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2476,6 +2725,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2492,6 +2742,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2508,6 +2759,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2524,6 +2776,7 @@ mod tests {
                 fallback_models: vec![],
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                custom_token_limits: false,
                 supports_images: true,
                 supports_thinking: true,
             },
@@ -2656,5 +2909,302 @@ mod tests {
         // Disabling mirror_remote_catalog preserves Google-only chat models again.
         cfg.mirror_remote_catalog = false;
         assert!(!is_hidden_by_remote_mirror(&cfg, "claude-opus-5-5-high"));
+    }
+
+    #[test]
+    fn compute_usable_context_limit_option_b_scales_safely() {
+        // 200K / 64K -> reserve 32_768 -> 167_232
+        assert_eq!(compute_usable_context_limit(200_000, 65_536), 167_232);
+        // 1M / 64K -> reserve 32_768 -> 967_232
+        assert_eq!(compute_usable_context_limit(1_000_000, 65_536), 967_232);
+        // 1MiB / 64K -> reserve 32_768 -> 1_015_808
+        assert_eq!(compute_usable_context_limit(1_048_576, 65_536), 1_015_808);
+        // 2MiB / 64K -> reserve 32_768 -> 2_064_384
+        assert_eq!(compute_usable_context_limit(2_097_152, 65_536), 2_064_384);
+        // 128K / 16K -> reserve 16_384 -> 111_616
+        assert_eq!(compute_usable_context_limit(128_000, 16_384), 111_616);
+        // Small 32KiB / 8KiB -> reserve capped at min(8192, 32768, 8192) -> 24_576
+        assert_eq!(compute_usable_context_limit(32_768, 8_192), 24_576);
+        // Tiny 8KiB / 4KiB -> reserve capped at cw/4 = 2048 -> 6_144
+        assert_eq!(compute_usable_context_limit(8_192, 4_096), 6_144);
+    }
+
+    #[test]
+    fn synthetic_remote_models_inject_checkpointer_experiments_and_large_context_presets() {
+        let mut cfg = sample_cfg();
+        cfg.models = vec![
+            CustomModelConfig {
+                id: "cpa/claude-1m".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "claude-1m".to_owned(),
+                display_name: "Claude 1M".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_000_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/std-200k".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "std-200k".to_owned(),
+                display_name: "Standard 200K".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/small-32k".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "small-32k".to_owned(),
+                display_name: "Small 32K".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 32_768,
+                max_output_tokens: 8_192,
+                custom_token_limits: false,
+                supports_images: false,
+                supports_thinking: false,
+            },
+        ];
+
+        let mut upstream = json!({ "models": {} });
+        merge_catalog(&mut upstream, &cfg);
+
+        // 1M model breaks Antigravity's 256K default cap and exposes 200K / 500K / 1M presets.
+        let m1m = &upstream["models"]["custom-cpa-claude-1m"];
+        let exp1m = m1m["modelExperiments"]["experiments"]
+            .as_object()
+            .expect("experiments map");
+        let base_cfg: Value = serde_json::from_str(
+            exp1m["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                .as_str()
+                .expect("base checkpointer str"),
+        )
+        .expect("base checkpointer json");
+        assert_eq!(base_cfg["strategy"], "CHECKPOINT_STRATEGY_SAME_MODEL");
+        assert_eq!(base_cfg["enabled"], true);
+        assert_eq!(base_cfg["maxTokenLimit"], 967_232);
+        assert_eq!(base_cfg["maxOutputTokens"], 16_384);
+        assert_eq!(base_cfg["useModelReportedTokenCount"], true);
+        // maxTokens leaves full headroom for plannerMaxOutputTokens so clamping never shrinks maxTokenLimit.
+        assert!(
+            m1m["maxTokens"].as_u64().expect("maxTokens")
+                >= base_cfg["maxTokenLimit"].as_u64().expect("limit") + 65_536
+        );
+
+        let opts_raw = exp1m["context-window-options"]["stringValue"]
+            .as_str()
+            .expect("context-window-options");
+        let opts_doc: Value = serde_json::from_str(opts_raw).expect("opts json");
+        let opts = opts_doc["options"].as_array().expect("options array");
+        let names: Vec<&str> = opts
+            .iter()
+            .filter_map(|o| o.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, vec!["200K", "500K", "1M"]);
+        assert_eq!(opts[2]["expensive"], true);
+        for name in &names {
+            assert_ne!(*name, "Default");
+            let key = format!("CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_{name}");
+            let v_raw = exp1m[&key]["stringValue"]
+                .as_str()
+                .expect("variant checkpointer");
+            let v_doc: Value = serde_json::from_str(v_raw).expect("variant json");
+            assert!(v_doc["maxTokenLimit"].as_u64().expect("variant limit") > 0);
+        }
+        let ignores_1m = m1m["ignoreExperimentNames"].as_array().expect("ignores");
+        assert!(ignores_1m.contains(&json!("checkpoint-variant")));
+        assert!(!ignores_1m.contains(&json!("context-window-options")));
+
+        // 200K model uses Option B (167_232) and omits context-window-options.
+        let m200 = &upstream["models"]["custom-cpa-std-200k"];
+        let exp200 = m200["modelExperiments"]["experiments"]
+            .as_object()
+            .expect("200k exp");
+        let base200: Value = serde_json::from_str(
+            exp200["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                .as_str()
+                .expect("200k str"),
+        )
+        .expect("200k json");
+        assert_eq!(base200["maxTokenLimit"], 167_232);
+        assert!(!exp200.contains_key("context-window-options"));
+        let ignores_200 = m200["ignoreExperimentNames"].as_array().expect("ignores");
+        assert!(ignores_200.contains(&json!("checkpoint-variant")));
+        assert!(ignores_200.contains(&json!("context-window-options")));
+
+        // Small 32K model clamps summary maxOutputTokens <= model.maxOutputTokens and tokenThreshold <= usable/2.
+        let m32 = &upstream["models"]["custom-cpa-small-32k"];
+        let base32: Value = serde_json::from_str(
+            m32["modelExperiments"]["experiments"]["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                .as_str()
+                .expect("32k str"),
+        )
+        .expect("32k json");
+        assert_eq!(base32["maxTokenLimit"], 24_576);
+        assert_eq!(base32["maxOutputTokens"], 8_192);
+        assert!(base32["tokenThreshold"].as_u64().expect("threshold") <= 12_288);
+    }
+
+    #[test]
+    fn native_models_routed_to_remote_override_context_window_while_account_models_stay_untouched() {
+        use crate::config::InterceptRule;
+
+        let mut cfg = sample_cfg();
+        cfg.mirror_remote_catalog = false;
+        cfg.models = vec![
+            CustomModelConfig {
+                id: "cpa/gemini-4-neon-high".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-neon-high".to_owned(),
+                display_name: "Gemini 4 Neon (High)".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 128_000,
+                max_output_tokens: 16_384,
+                custom_token_limits: true,
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/big-remote".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "big-remote".to_owned(),
+                display_name: "Big 1M Remote".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                supports_images: true,
+                supports_thinking: true,
+            },
+        ];
+        cfg.rules = vec![
+            InterceptRule {
+                id: "r-opus".to_owned(),
+                label: "Opus -> Big 1M".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "claude-opus-5-5-high".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: Some("cpa/big-remote".to_owned()),
+            },
+            InterceptRule {
+                id: "r-acct".to_owned(),
+                label: "Argon -> Account".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "gemini-4-argon-high".to_owned(),
+                target: RouteTarget::Account,
+                target_model_id: None,
+            },
+        ];
+
+        let mut upstream = json!({
+            "models": {
+                "gemini-4-neon-high": {
+                    "model": "MODEL_PLACEHOLDER_M1",
+                    "displayName": "Gemini 4 Neon (High)",
+                    "maxTokens": 1_048_576,
+                    "maxOutputTokens": 65_536,
+                    "modelExperimentIds": ["shared-non-checkpoint-flag"],
+                    "modelExperiments": {
+                        "experiments": {
+                            "unrelated-flag": { "boolValue": true },
+                            "checkpoint-variant": { "stringValue": "google-v2" },
+                            "context-window-options": { "stringValue": "{\"options\":[{\"name\":\"1M\"}]}" },
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_1M": { "stringValue": "{}" }
+                        }
+                    }
+                },
+                "claude-opus-5-5-high": {
+                    "model": "MODEL_PLACEHOLDER_M2",
+                    "displayName": "Claude Opus 5.5 (High)",
+                    "maxTokens": 200_000,
+                    "maxOutputTokens": 65_536,
+                    "ignoreExperimentNames": ["context-window-options", "CASCADE_USE_EXPERIMENT_CHECKPOINTER"]
+                },
+                "gemini-4-argon-high": {
+                    "model": "MODEL_PLACEHOLDER_M3",
+                    "displayName": "Gemini 4 Argon (High)",
+                    "maxTokens": 1_048_576,
+                    "maxOutputTokens": 65_536
+                }
+            }
+        });
+
+        merge_catalog(&mut upstream, &cfg);
+
+        // 1. Native 1M model auto-mapped to 128K remote gets capped to 111_616 usable & strips stale 1M options,
+        //    while preserving unrelated experiments and modelExperimentIds.
+        let neon = &upstream["models"]["gemini-4-neon-high"];
+        assert_eq!(neon["maxOutputTokens"], 16_384);
+        assert_eq!(neon["modelExperimentIds"], json!(["shared-non-checkpoint-flag"]));
+        let neon_exps = neon["modelExperiments"]["experiments"].as_object().expect("neon exps");
+        assert_eq!(neon_exps["unrelated-flag"], json!({ "boolValue": true }));
+        assert!(!neon_exps.contains_key("context-window-options"));
+        assert!(!neon_exps.contains_key("checkpoint-variant"));
+        assert!(!neon_exps.contains_key("CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_1M"));
+        let neon_cp: Value = serde_json::from_str(
+            neon_exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                .as_str()
+                .expect("neon cp"),
+        )
+        .expect("neon cp json");
+        assert_eq!(neon_cp["maxTokenLimit"], 111_616);
+        let neon_ign = neon["ignoreExperimentNames"].as_array().expect("neon ignore");
+        assert!(neon_ign.contains(&json!("checkpoint-variant")));
+        assert!(neon_ign.contains(&json!("context-window-options")));
+
+        // 2. Native 200K model rule-mapped to 1MiB remote unlocks full 1_015_808 usable + presets
+        //    and removes Google's ignore entries for checkpointer/context-window-options.
+        let opus = &upstream["models"]["claude-opus-5-5-high"];
+        let opus_exps = opus["modelExperiments"]["experiments"].as_object().expect("opus exps");
+        let opus_cp: Value = serde_json::from_str(
+            opus_exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+                .as_str()
+                .expect("opus cp"),
+        )
+        .expect("opus cp json");
+        assert_eq!(opus_cp["maxTokenLimit"], 1_015_808);
+        assert!(opus_exps.contains_key("context-window-options"));
+        let opus_ign = opus["ignoreExperimentNames"].as_array().expect("opus ignore");
+        assert!(!opus_ign.contains(&json!("context-window-options")));
+        assert!(!opus_ign.contains(&json!("CASCADE_USE_EXPERIMENT_CHECKPOINTER")));
+        assert!(opus_ign.contains(&json!("checkpoint-variant")));
+
+        // 3. Native model routed to Account stays completely untouched.
+        let argon = &upstream["models"]["gemini-4-argon-high"];
+        assert_eq!(argon["maxTokens"], 1_048_576);
+        assert!(argon.get("modelExperiments").is_none());
+        assert!(argon.get("ignoreExperimentNames").is_none());
     }
 }

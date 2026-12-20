@@ -25,7 +25,8 @@ use crate::catalog::{
 };
 use crate::wallpaper;
 use crate::config::{
-    BridgeConfig, ConfigStore, CustomModelConfig, MasterMode, ModelDisableReason, RemoteConfig,
+    BridgeConfig, ConfigStore, CustomModelConfig, MAX_CONTEXT_WINDOW, MAX_MAX_OUTPUT_TOKENS,
+    MIN_CONTEXT_WINDOW, MIN_MAX_OUTPUT_TOKENS, MasterMode, ModelDisableReason, RemoteConfig,
     RouteTarget,
 };
 use crate::proxy::is_loopback_host;
@@ -297,6 +298,12 @@ fn reconcile_model_disable_reasons(incoming: &mut BridgeConfig, existing: &Bridg
         .map(|m| (m.id.as_str(), m))
         .collect();
     for model in &mut incoming.models {
+        if let Some(prev) = prev_by_id.get(model.id.as_str())
+            && (model.context_window != prev.context_window
+                || model.max_output_tokens != prev.max_output_tokens)
+        {
+            model.custom_token_limits = true;
+        }
         if model.enabled {
             model.disabled_reason = None;
             continue;
@@ -361,17 +368,19 @@ fn merge_discovered_models(
                     m.disabled_reason = None;
                     changed = true;
                 }
-                if let Some(cw) = item.context_window
-                    && m.context_window != cw
-                {
-                    m.context_window = cw;
-                    changed = true;
-                }
-                if let Some(max_out) = item.max_output_tokens
-                    && m.max_output_tokens != max_out
-                {
-                    m.max_output_tokens = max_out;
-                    changed = true;
+                if !m.custom_token_limits {
+                    if let Some(cw) = item.context_window
+                        && m.context_window != cw
+                    {
+                        m.context_window = cw;
+                        changed = true;
+                    }
+                    if let Some(max_out) = item.max_output_tokens
+                        && m.max_output_tokens != max_out
+                    {
+                        m.max_output_tokens = max_out;
+                        changed = true;
+                    }
                 }
                 if let Some(imgs) = item.supports_images
                     && m.supports_images != imgs
@@ -398,6 +407,10 @@ fn merge_discovered_models(
             unique_id = format!("{base_id}-{suffix}");
             suffix += 1;
         }
+        let context_window = item.context_window.unwrap_or(200_000);
+        let max_output_tokens = item
+            .max_output_tokens
+            .unwrap_or_else(|| 65_536u32.min(context_window / 2).max(1_024));
         next.models.push(CustomModelConfig {
             id: unique_id,
             remote_id: remote_id.to_owned(),
@@ -409,8 +422,9 @@ fn merge_discovered_models(
             effort_group: None,
             native_roles: Vec::new(),
             fallback_models: Vec::new(),
-            context_window: item.context_window.unwrap_or(200_000),
-            max_output_tokens: item.max_output_tokens.unwrap_or(65_536),
+            context_window,
+            max_output_tokens,
+            custom_token_limits: false,
             supports_images: item.supports_images.unwrap_or(true),
             supports_thinking: item.supports_thinking.unwrap_or(true),
         });
@@ -1300,8 +1314,77 @@ fn parse_discovered_thinking(item: &Value) -> Option<bool> {
     match item.get("thinking") {
         Some(Value::Bool(flag)) => Some(*flag),
         Some(Value::Object(map)) => Some(!map.is_empty()),
-        _ => item.get("supportsThinking").and_then(Value::as_bool),
+        _ => item
+            .get("supportsThinking")
+            .or_else(|| item.get("supports_thinking"))
+            .and_then(Value::as_bool),
     }
+}
+
+fn parse_discovered_images(item: &Value) -> Option<bool> {
+    for ptr in ["/supportedInputModalities", "/architecture/input_modalities"] {
+        if let Some(mods) = item.pointer(ptr).and_then(Value::as_array) {
+            return Some(
+                mods.iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| s.eq_ignore_ascii_case("image")),
+            );
+        }
+    }
+    item.get("supportsImages")
+        .or_else(|| item.get("supports_images"))
+        .and_then(Value::as_bool)
+}
+
+fn parse_token_limit(item: &Value, pointers: &[&str], min: u32, max: u32) -> Option<u32> {
+    for ptr in pointers {
+        let Some(val) = item.pointer(ptr) else {
+            continue;
+        };
+        let raw = val
+            .as_u64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+        if let Some(n) = raw.and_then(|v| u32::try_from(v).ok())
+            && (min..=max).contains(&n)
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_discovered_context_window(item: &Value) -> Option<u32> {
+    const CONTEXT_PTRS: &[&str] = &[
+        "/inputTokenLimit",
+        "/input_token_limit",
+        "/contextWindow",
+        "/context_window",
+        "/contextLength",
+        "/context_length",
+        "/maxContextLength",
+        "/max_context_length",
+        "/max_model_len",
+        "/maxInputTokens",
+        "/max_input_tokens",
+        "/top_provider/context_length",
+        "/limits/context",
+        "/meta/context_length",
+    ];
+    parse_token_limit(item, CONTEXT_PTRS, MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
+}
+
+fn parse_discovered_max_output(item: &Value) -> Option<u32> {
+    const OUTPUT_PTRS: &[&str] = &[
+        "/outputTokenLimit",
+        "/output_token_limit",
+        "/maxOutputTokens",
+        "/max_output_tokens",
+        "/maxCompletionTokens",
+        "/max_completion_tokens",
+        "/top_provider/max_completion_tokens",
+        "/limits/output",
+    ];
+    parse_token_limit(item, OUTPUT_PTRS, MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS)
 }
 
 fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
@@ -1317,24 +1400,9 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_owned();
-                let context_window = item
-                    .get("inputTokenLimit")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0);
-                let max_output_tokens = item
-                    .get("outputTokenLimit")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0);
-                let supports_images = item
-                    .get("supportedInputModalities")
-                    .and_then(Value::as_array)
-                    .map(|mods| {
-                        mods.iter()
-                            .filter_map(Value::as_str)
-                            .any(|s| s.eq_ignore_ascii_case("image"))
-                    });
+                let context_window = parse_discovered_context_window(item);
+                let max_output_tokens = parse_discovered_max_output(item);
+                let supports_images = parse_discovered_images(item);
                 let supports_thinking = parse_discovered_thinking(item);
                 out.push(DiscoveredModel {
                     id,
@@ -1349,13 +1417,22 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
     } else if let Some(arr) = body.get("data").and_then(Value::as_array) {
         for item in arr {
             if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let display_name = item
+                    .get("displayName")
+                    .or_else(|| item.get("display_name"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_owned();
                 out.push(DiscoveredModel {
                     id: id.to_owned(),
-                    display_name: id.to_owned(),
-                    context_window: None,
-                    max_output_tokens: None,
-                    supports_images: None,
-                    supports_thinking: None,
+                    display_name,
+                    context_window: parse_discovered_context_window(item),
+                    max_output_tokens: parse_discovered_max_output(item),
+                    supports_images: parse_discovered_images(item),
+                    supports_thinking: parse_discovered_thinking(item),
                 });
             }
         }
@@ -1441,6 +1518,7 @@ mod tests {
                     fallback_models: vec!["cpa/other".to_owned()],
                     context_window: 100_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1457,6 +1535,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1473,6 +1552,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1489,6 +1569,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1617,6 +1698,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1633,6 +1715,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1649,6 +1732,7 @@ mod tests {
                     fallback_models: vec![],
                     context_window: 200_000,
                     max_output_tokens: 65_536,
+                    custom_token_limits: false,
                     supports_images: true,
                     supports_thinking: true,
                 },
@@ -1774,5 +1858,113 @@ mod tests {
         let argon = parsed.iter().find(|m| m.id == "gemini-4-argon-high").expect("argon");
         assert_eq!(argon.supports_images, Some(true));
         assert_eq!(argon.supports_thinking, Some(true));
+    }
+
+    #[test]
+    fn parse_discovered_models_extracts_openai_and_extended_token_limits() {
+        let body = json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-opus-4-6",
+                    "name": "Claude Opus 4.6",
+                    "context_length": 1_000_000,
+                    "top_provider": {
+                        "context_length": 1_000_000,
+                        "max_completion_tokens": 128_000
+                    },
+                    "architecture": {
+                        "input_modalities": ["text", "image"]
+                    }
+                },
+                {
+                    "id": "vllm-qwen-coder",
+                    "max_model_len": 262_144,
+                    "max_output_tokens": 32_768
+                },
+                {
+                    "id": "proxy-custom",
+                    "context_window": "500000",
+                    "limits": { "output": 16_384 },
+                    "supports_thinking": true
+                },
+                {
+                    "id": "bogus-zero",
+                    "context_window": 0,
+                    "max_output_tokens": 10
+                }
+            ]
+        });
+
+        let parsed = parse_discovered_models(&body);
+        assert_eq!(parsed.len(), 4);
+
+        let opus = parsed
+            .iter()
+            .find(|m| m.id == "anthropic/claude-opus-4-6")
+            .expect("opus");
+        assert_eq!(opus.display_name, "Claude Opus 4.6");
+        assert_eq!(opus.context_window, Some(1_000_000));
+        assert_eq!(opus.max_output_tokens, Some(128_000));
+        assert_eq!(opus.supports_images, Some(true));
+
+        let qwen = parsed.iter().find(|m| m.id == "vllm-qwen-coder").expect("qwen");
+        assert_eq!(qwen.context_window, Some(262_144));
+        assert_eq!(qwen.max_output_tokens, Some(32_768));
+
+        let custom = parsed.iter().find(|m| m.id == "proxy-custom").expect("custom");
+        assert_eq!(custom.context_window, Some(500_000));
+        assert_eq!(custom.max_output_tokens, Some(16_384));
+        assert_eq!(custom.supports_thinking, Some(true));
+
+        let bogus = parsed.iter().find(|m| m.id == "bogus-zero").expect("bogus");
+        assert_eq!(bogus.context_window, None);
+        assert_eq!(bogus.max_output_tokens, None);
+    }
+
+    #[test]
+    fn custom_token_limits_survive_sync_and_reconcile_tracks_manual_edits() {
+        let mut existing = BridgeConfig {
+            models: vec![CustomModelConfig {
+                id: "cpa/m1".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "m1".to_owned(),
+                display_name: "M1".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            ..BridgeConfig::default()
+        };
+
+        // User edits context_window via PUT /api/config -> reconcile marks custom_token_limits=true.
+        let mut incoming = existing.clone();
+        incoming.models[0].context_window = 500_000;
+        incoming.models[0].max_output_tokens = 32_768;
+        reconcile_model_disable_reasons(&mut incoming, &existing);
+        assert!(incoming.models[0].custom_token_limits);
+
+        // Subsequent remote sync with different limits must NOT overwrite user's custom limits.
+        let stats = merge_discovered_models(&mut incoming, "cpa", &[discovered("m1", Some(200_000))], true);
+        assert_eq!(stats.updated, 0);
+        assert_eq!(incoming.models[0].context_window, 500_000);
+        assert_eq!(incoming.models[0].max_output_tokens, 32_768);
+
+        // Clearing custom_token_limits allows sync to update limits again.
+        existing = incoming.clone();
+        incoming.models[0].custom_token_limits = false;
+        reconcile_model_disable_reasons(&mut incoming, &existing);
+        assert!(!incoming.models[0].custom_token_limits);
+        let stats2 = merge_discovered_models(&mut incoming, "cpa", &[discovered("m1", Some(1_000_000))], true);
+        assert_eq!(stats2.updated, 1);
+        assert_eq!(incoming.models[0].context_window, 1_000_000);
+        assert_eq!(incoming.models[0].max_output_tokens, 65_536);
     }
 }

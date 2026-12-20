@@ -84,6 +84,7 @@
       'col.rule': 'Rule',
       'col.match': 'Matches',
       'col.inMenu': 'In Menu',
+      'col.tokens': 'Context / Output',
       'col.fallback': 'Backup Model',
       'col.time': 'Time',
       'col.requested': 'Requested',
@@ -140,8 +141,16 @@
       'ext.f.modelId': 'Model ID',
       'ext.f.display': 'Display Name',
       'ext.f.fallback': 'Backup Model (optional)',
+      'ext.f.contextWindow': 'Context Window (tokens)',
+      'ext.f.maxOutput': 'Max Output (tokens)',
       'ext.addBtn': 'Add Model',
       'ext.show': 'Show',
+      'ext.ctxTip': 'Total model context window (4,096 – 10,000,000 tokens)',
+      'ext.outTip': 'Max output tokens per reply (256 – 1,000,000 tokens)',
+      'ext.usable': '~{n} usable',
+      'ext.custom': 'custom',
+      'ext.presetsTip': 'Antigravity context-window dropdown presets',
+      'ext.tokenResetTip': 'Unlock so Sync Models can auto-update token limits',
       'ext.empty': 'No synced models yet. Click Sync Models on a provider above.',
       'ext.noMatch': 'No models match your search.',
       'ext.autoDisabled': 'offline on remote',
@@ -309,6 +318,9 @@
       'toast.wslMirroredOk': 'WSL2 shared networking enabled. Relaunch Antigravity if WSL was open.',
       'toast.wslMirroredManual': 'Saved WSL2 setting. Run "wsl --shutdown" in terminal to apply.',
       'toast.wslMirroredAlready': 'WSL2 shared networking is already enabled.',
+      'toast.tokensSaved': 'Saved token limits — reload Antigravity to apply',
+      'toast.tokensInvalid': 'Context must be 4,096–10,000,000 and Max Output 256–1,000,000',
+      'toast.tokensReset': 'Unlocked token limits for auto-sync',
     },
     vi: {
       skip: 'Chuyển tới nội dung chính',
@@ -392,6 +404,7 @@
       'col.rule': 'Quy tắc',
       'col.match': 'Áp dụng cho',
       'col.inMenu': 'Hiện menu',
+      'col.tokens': 'Context / Output',
       'col.fallback': 'Model dự phòng',
       'col.time': 'Giờ',
       'col.requested': 'Model gọi',
@@ -448,8 +461,16 @@
       'ext.f.modelId': 'Mã model',
       'ext.f.display': 'Tên hiển thị',
       'ext.f.fallback': 'Model dự phòng (tùy chọn)',
+      'ext.f.contextWindow': 'Context Window (token)',
+      'ext.f.maxOutput': 'Max Output (token)',
       'ext.addBtn': 'Thêm model',
       'ext.show': 'Hiện',
+      'ext.ctxTip': 'Tổng context window của model (4.096 – 10.000.000 token)',
+      'ext.outTip': 'Số token output tối đa mỗi lượt (256 – 1.000.000 token)',
+      'ext.usable': '~{n} khả dụng',
+      'ext.custom': 'tùy chỉnh',
+      'ext.presetsTip': 'Các mức Context Window sẽ hiện sẵn trong dropdown của Antigravity',
+      'ext.tokenResetTip': 'Mở khóa để Đồng bộ Model tự cập nhật lại giới hạn token',
       'ext.empty': 'Chưa có model nào. Bấm Đồng bộ Model ở nguồn phía trên.',
       'ext.noMatch': 'Không tìm thấy model phù hợp.',
       'ext.autoDisabled': 'tạm vắng trên nguồn',
@@ -617,6 +638,9 @@
       'toast.wslMirroredOk': 'Đã bật chia sẻ mạng WSL2. Mở lại Antigravity nếu đang chạy WSL.',
       'toast.wslMirroredManual': 'Đã lưu cài đặt WSL2. Hãy chạy "wsl --shutdown" trong terminal để áp dụng.',
       'toast.wslMirroredAlready': 'Chia sẻ mạng WSL2 đã được bật sẵn.',
+      'toast.tokensSaved': 'Đã lưu giới hạn token — mở lại hoặc reload Antigravity để áp dụng',
+      'toast.tokensInvalid': 'Context phải từ 4.096–10.000.000 và Max Output từ 256–1.000.000',
+      'toast.tokensReset': 'Đã mở khóa giới hạn token (sẽ tự cập nhật khi Đồng bộ Model)',
     },
   };
 
@@ -756,7 +780,7 @@
     if (el.id) return { byId: el.id };
     const modelRow = el.closest('tr[data-model-id]');
     if (modelRow) {
-      const cls = ['m-enabled', 'm-picker', 'm-fb'].find((c) => el.classList.contains(c));
+      const cls = ['m-enabled', 'm-ctx', 'm-out', 'm-picker', 'm-fb'].find((c) => el.classList.contains(c));
       if (cls) return { selector: `#models-tbody tr[data-model-id="${CSS.escape(modelRow.dataset.modelId)}"] .${cls}` };
     }
     const nativeRow = el.closest('tr[data-native-id]');
@@ -1749,6 +1773,48 @@
     $('nm-remote').innerHTML = remotes.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('');
   }
 
+  const MIN_CONTEXT_WINDOW = 4096;
+  const MAX_CONTEXT_WINDOW = 10000000;
+  const MIN_MAX_OUTPUT_TOKENS = 256;
+  const MAX_MAX_OUTPUT_TOKENS = 1000000;
+
+  function computeUsableContext(cw, maxOut) {
+    const c = Math.max(1, Number(cw) || 200000);
+    const o = Math.max(0, Number(maxOut) || 65536);
+    const reserve = Math.min(o, 32768, Math.floor(c / 4));
+    return Math.max(c - reserve, Math.min(c, 4096));
+  }
+
+  function fmtTokenShort(n) {
+    const v = Number(n) || 0;
+    if (v >= 1000000) {
+      if (v % 1048576 === 0) return `${v / 1048576}M`;
+      if (v % 1000000 === 0) return `${v / 1000000}M`;
+      const tenths = Math.round(v / 100000);
+      return tenths % 10 === 0 ? `${tenths / 10}M` : `${(tenths / 10).toFixed(1)}M`;
+    }
+    if (v >= 1000) return `${Math.round(v / 1000)}K`;
+    return String(v);
+  }
+
+  function contextPresetLabels(cw) {
+    const v = Number(cw) || 0;
+    if (v <= 256000) return [];
+    const tiers = [
+      [200000, '200K'],
+      [500000, '500K'],
+      [1000000, '1M'],
+    ];
+    const out = [];
+    for (const [val, label] of tiers) {
+      if (val + 96000 <= v) out.push(label);
+    }
+    if (!out.length) return [];
+    const full = fmtTokenShort(v);
+    if (!out.some((x) => x.toLowerCase() === full.toLowerCase())) out.push(full);
+    return out.length >= 2 ? out : [];
+  }
+
   function visibleExternalModels() {
     const q = ($('models-filter')?.value || '').trim().toLowerCase();
     return (config?.models || []).filter((m) => {
@@ -1790,7 +1856,7 @@
     }
     $('btn-delete-all-models')?.classList.toggle('hidden', !allModels.length);
 
-    const colSpan = 5;
+    const colSpan = 6;
     if (!allModels.length) {
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.empty'))}</td></tr>`;
       $('nm-fallback').innerHTML = modelOptionsHtml('');
@@ -1830,6 +1896,20 @@
         roles.includes('orchestrator') ? '<span class="rule-chip">Orchestrator</span>' : '',
         roles.includes('executor') ? '<span class="rule-chip">Worker</span>' : '',
       ].filter(Boolean).join('');
+      const cw = Number(m.contextWindow) || 200000;
+      const out = Number(m.maxOutputTokens) || 65536;
+      const usable = computeUsableContext(cw, out);
+      const presets = contextPresetLabels(cw);
+      const usableLabel = t('ext.usable').replace('{n}', fmtTokenShort(usable));
+      const presetChip = presets.length
+        ? `<span class="rule-chip token-preset-chip" title="${esc(t('ext.presetsTip'))}">${esc(presets.join(' · '))}</span>`
+        : '';
+      const customChip = m.customTokenLimits
+        ? `<span class="rule-chip">${esc(t('ext.custom'))}</span>`
+        : '';
+      const resetBtn = m.customTokenLimits
+        ? `<button type="button" class="chip-reset m-tok-reset" title="${esc(t('ext.tokenResetTip'))}" aria-label="${esc(t('ext.tokenResetTip'))}">↺</button>`
+        : '';
       return `
         <tr data-model-id="${esc(m.id)}">
           <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''} aria-label="Enable ${esc(m.displayName)}" /></td>
@@ -1840,6 +1920,20 @@
               ${!m.enabled && m.disabledReason === 'sync' ? `<span class="badge badge-warn" style="margin-left:6px" title="${esc(t('ext.autoDisabledTip'))}">${esc(t('ext.autoDisabled'))}</span>` : ''}
             </div>
             <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}</div>
+          </td>
+          <td>
+            <div class="token-limits-cell">
+              <div class="token-inputs">
+                <input type="number" class="m-ctx mono" min="${MIN_CONTEXT_WINDOW}" max="${MAX_CONTEXT_WINDOW}" step="1000" list="context-window-presets" value="${cw}" title="${esc(t('ext.ctxTip'))}" aria-label="Context window for ${esc(m.displayName)}" />
+                <span class="token-sep">/</span>
+                <input type="number" class="m-out mono" min="${MIN_MAX_OUTPUT_TOKENS}" max="${MAX_MAX_OUTPUT_TOKENS}" step="1024" list="max-output-presets" value="${out}" title="${esc(t('ext.outTip'))}" aria-label="Max output tokens for ${esc(m.displayName)}" />
+                ${resetBtn}
+              </div>
+              <div class="token-meta mono">
+                <span>${esc(fmtTokenShort(cw))} → ${esc(usableLabel)}</span>
+                ${presetChip}${customChip}
+              </div>
+            </div>
           </td>
           <td>
             <label class="check-inline">
@@ -1870,6 +1964,41 @@
           }
         }
         try { await saveConfig(next); } catch (err) { showToast(err.message); }
+      });
+
+      const ctxInput = row.querySelector('.m-ctx');
+      const outInput = row.querySelector('.m-out');
+      const commitTokenLimits = async () => {
+        const current = config.models.find((m) => m.id === id);
+        if (!current) return;
+        const cwVal = Math.round(Number(ctxInput.value));
+        const outVal = Math.round(Number(outInput.value));
+        if (
+          !Number.isFinite(cwVal) || cwVal < MIN_CONTEXT_WINDOW || cwVal > MAX_CONTEXT_WINDOW
+          || !Number.isFinite(outVal) || outVal < MIN_MAX_OUTPUT_TOKENS || outVal > MAX_MAX_OUTPUT_TOKENS
+        ) {
+          ctxInput.value = String(current.contextWindow || 200000);
+          outInput.value = String(current.maxOutputTokens || 65536);
+          showToast(t('toast.tokensInvalid'));
+          return;
+        }
+        if (cwVal === current.contextWindow && outVal === current.maxOutputTokens) return;
+        const next = structuredClone(config);
+        const model = next.models.find((m) => m.id === id);
+        if (model) {
+          model.contextWindow = cwVal;
+          model.maxOutputTokens = outVal;
+          model.customTokenLimits = true;
+        }
+        try { await saveConfig(next, t('toast.tokensSaved')); } catch (err) { showToast(err.message); }
+      };
+      ctxInput.addEventListener('change', commitTokenLimits);
+      outInput.addEventListener('change', commitTokenLimits);
+      row.querySelector('.m-tok-reset')?.addEventListener('click', async () => {
+        const next = structuredClone(config);
+        const model = next.models.find((m) => m.id === id);
+        if (model) model.customTokenLimits = false;
+        try { await saveConfig(next, t('toast.tokensReset')); } catch (err) { showToast(err.message); }
       });
 
       row.querySelector('.m-picker').addEventListener('change', async (e) => {
@@ -3432,6 +3561,15 @@
   $('btn-cancel-model').addEventListener('click', () => $('new-model-form').classList.add('hidden'));
   $('new-model-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const cwVal = Math.round(Number($('nm-context')?.value));
+    const outVal = Math.round(Number($('nm-max-output')?.value));
+    if (
+      !Number.isFinite(cwVal) || cwVal < MIN_CONTEXT_WINDOW || cwVal > MAX_CONTEXT_WINDOW
+      || !Number.isFinite(outVal) || outVal < MIN_MAX_OUTPUT_TOKENS || outVal > MAX_MAX_OUTPUT_TOKENS
+    ) {
+      showToast(t('toast.tokensInvalid'));
+      return;
+    }
     const next = structuredClone(config);
     const remoteId = $('nm-remote').value;
     const upstream = $('nm-upstream').value.trim();
@@ -3445,13 +3583,14 @@
       showInPicker: true,
       nativeRoles: [],
       fallbackModels: fb ? [fb] : [],
-      contextWindow: 200000,
-      maxOutputTokens: 65536,
+      contextWindow: cwVal,
+      maxOutputTokens: outVal,
+      customTokenLimits: true,
       supportsImages: true,
       supportsThinking: true,
     });
     try {
-      await saveConfig(next);
+      await saveConfig(next, t('toast.tokensSaved'));
       $('new-model-form').reset();
       $('new-model-form').classList.add('hidden');
     } catch (err) { showToast(err.message); }

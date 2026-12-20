@@ -360,6 +360,27 @@
         </div>
       </div>
 
+      <datalist id="context-window-presets">
+        <option value="32768"></option>
+        <option value="65536"></option>
+        <option value="128000"></option>
+        <option value="200000"></option>
+        <option value="262144"></option>
+        <option value="400000"></option>
+        <option value="500000"></option>
+        <option value="1000000"></option>
+        <option value="1048576"></option>
+        <option value="2000000"></option>
+      </datalist>
+      <datalist id="max-output-presets">
+        <option value="4096"></option>
+        <option value="8192"></option>
+        <option value="16384"></option>
+        <option value="32768"></option>
+        <option value="65536"></option>
+        <option value="128000"></option>
+      </datalist>
+
       <form id="new-model-form" class="card form-card hidden" style="margin-bottom:16px">
         <div class="form-grid">
           <label class="field">
@@ -378,6 +399,14 @@
             <span data-i18n="ext.f.fallback">Backup Model (optional)</span>
             <select id="nm-fallback"></select>
           </label>
+          <label class="field">
+            <span data-i18n="ext.f.contextWindow">Context Window (tokens)</span>
+            <input type="number" id="nm-context" class="mono" min="4096" max="10000000" step="1000" value="200000" list="context-window-presets" required />
+          </label>
+          <label class="field">
+            <span data-i18n="ext.f.maxOutput">Max Output (tokens)</span>
+            <input type="number" id="nm-max-output" class="mono" min="256" max="1000000" step="1024" value="65536" list="max-output-presets" required />
+          </label>
         </div>
         <div class="form-actions">
           <button type="button" class="btn btn-ghost" id="btn-cancel-model" data-i18n="action.cancel">Cancel</button>
@@ -391,8 +420,9 @@
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
               <th data-i18n="col.model">Model</th>
-              <th style="width:110px" data-i18n="col.inMenu">In Menu</th>
-              <th style="width:220px" data-i18n="col.fallback">Backup Model</th>
+              <th style="width:238px" data-i18n="col.tokens">Context / Output</th>
+              <th style="width:96px" data-i18n="col.inMenu">In Menu</th>
+              <th style="width:200px" data-i18n="col.fallback">Backup Model</th>
               <th style="width:48px"></th>
             </tr>
           </thead>

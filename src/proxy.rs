@@ -2852,6 +2852,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });
@@ -2868,6 +2869,7 @@ mod tests {
             fallback_models: vec![],
             context_window: 200_000,
             max_output_tokens: 65_536,
+            custom_token_limits: false,
             supports_images: true,
             supports_thinking: true,
         });

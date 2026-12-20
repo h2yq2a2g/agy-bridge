@@ -104,6 +104,15 @@ pub enum ModelDisableReason {
     User,
 }
 
+/// Minimum accepted per-model context window size in tokens.
+pub const MIN_CONTEXT_WINDOW: u32 = 4_096;
+/// Maximum accepted per-model context window size in tokens.
+pub const MAX_CONTEXT_WINDOW: u32 = 10_000_000;
+/// Minimum accepted per-model max output token limit.
+pub const MIN_MAX_OUTPUT_TOKENS: u32 = 256;
+/// Maximum accepted per-model max output token limit.
+pub const MAX_MAX_OUTPUT_TOKENS: u32 = 1_000_000;
+
 /// A custom model exposed in Antigravity's native picker and/or used as an intercept target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +146,9 @@ pub struct CustomModelConfig {
     pub context_window: u32,
     #[serde(default = "default_max_output")]
     pub max_output_tokens: u32,
+    /// When `true`, `context_window` and `max_output_tokens` were manually customized and are not overwritten by sync.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_token_limits: bool,
     #[serde(default = "default_true")]
     pub supports_images: bool,
     #[serde(default = "default_true")]
@@ -431,6 +443,18 @@ impl BridgeConfig {
                     model.id, model.remote_id
                 )));
             }
+            if !(MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(&model.context_window) {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "model '{}' contextWindow must be between {MIN_CONTEXT_WINDOW} and {MAX_CONTEXT_WINDOW}",
+                    model.id
+                )));
+            }
+            if !(MIN_MAX_OUTPUT_TOKENS..=MAX_MAX_OUTPUT_TOKENS).contains(&model.max_output_tokens) {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "model '{}' maxOutputTokens must be between {MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}",
+                    model.id
+                )));
+            }
         }
 
         for rule in &self.rules {
@@ -704,6 +728,11 @@ const fn default_true() -> bool {
     true
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 const fn default_context_window() -> u32 {
     200_000
 }
@@ -873,5 +902,40 @@ mod tests {
             .custom_headers
             .insert("X-Bad".to_owned(), "val\r\nEvil: 1".to_owned());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn validate_checks_model_token_limit_bounds() {
+        let make_cfg = |cw: u32, max_out: u32| BridgeConfig {
+            models: vec![CustomModelConfig {
+                id: "cpa/test".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "test".to_owned(),
+                display_name: "Test".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: cw,
+                max_output_tokens: max_out,
+                custom_token_limits: true,
+                supports_images: true,
+                supports_thinking: true,
+            }],
+            ..BridgeConfig::default()
+        };
+
+        assert!(make_cfg(4_096, 256).validate().is_ok());
+        assert!(make_cfg(2_097_152, 128_000).validate().is_ok());
+        assert!(make_cfg(10_000_000, 1_000_000).validate().is_ok());
+
+        assert!(make_cfg(0, 65_536).validate().is_err());
+        assert!(make_cfg(4_095, 65_536).validate().is_err());
+        assert!(make_cfg(10_000_001, 65_536).validate().is_err());
+        assert!(make_cfg(200_000, 0).validate().is_err());
+        assert!(make_cfg(200_000, 255).validate().is_err());
+        assert!(make_cfg(200_000, 1_000_001).validate().is_err());
     }
 }

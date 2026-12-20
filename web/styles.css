@@ -1586,6 +1586,60 @@ select.nm-model {
   white-space: nowrap;
 }
 
+.token-limits-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.token-inputs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.token-inputs input[type="number"] {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 12px;
+  line-height: 1.3;
+  -moz-appearance: textfield;
+}
+
+.token-inputs input[type="number"]::-webkit-outer-spin-button,
+.token-inputs input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.token-inputs .m-ctx {
+  width: 98px;
+}
+
+.token-inputs .m-out {
+  width: 78px;
+}
+
+.token-sep {
+  color: var(--ink-muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.token-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.token-preset-chip {
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+
 .notice-update {
   background: var(--surface);
   border: 1px solid var(--border-strong);
