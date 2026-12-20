@@ -20,7 +20,7 @@ use crate::catalog::{
     merge_catalog_with_icons, merge_orchestrator_roles,
 };
 use crate::config::{AuthStyle, BridgeConfig, ModelDisableReason, RemoteConfig};
-use crate::routing::{RemoteCandidate, RouteDecision, resolve_route};
+use crate::routing::{RemoteCandidate, RouteDecision, resolve_route, resolve_virtual_thinking_level};
 
 const AICODE_ORIGIN: &str = "https://aicode.googleapis.com";
 const GEMINI_PUBLIC_ORIGIN: &str = "https://generativelanguage.googleapis.com";
@@ -643,7 +643,10 @@ async fn handle_generation(
             } else {
                 sanitize_gemini_body(parsed, false)
             };
-            if let Some(level) = slot_thinking_level.as_deref()
+            let effective_thinking_level = slot_thinking_level
+                .as_deref()
+                .or_else(|| resolve_virtual_thinking_level(&cfg, route_model));
+            if let Some(level) = effective_thinking_level
                 && chain.first().is_none_or(|c| c.model.supports_thinking)
             {
                 apply_thinking_level_override(&mut gemini_payload, level);

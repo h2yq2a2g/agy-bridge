@@ -29,22 +29,25 @@ pub enum RouteDecision {
 pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: bool) -> RouteDecision {
     let normalized = strip_models_prefix(requested_model);
 
-    // 1. Direct match against a configured custom model (by ID or catalog slug, including virtual
-    //    thinking-level slugs). If the requested ID matches a configured custom model that is
-    //    currently disabled or whose remote is offline, return Account immediately so synthetic
-    //    requests fail closed with 503 instead of leaking into wildcard/WebSearch rules.
-    if let Some(model) = match_direct_custom_model(cfg, normalized) {
-        let chain = build_fallback_chain(cfg, model);
-        if !chain.is_empty() {
-            return RouteDecision::Remote {
-                chain,
-                matched_rule: None,
-            };
+    // 1. Direct match against a configured custom model (exact ID/slug first, then virtual
+    //    thinking-level slugs only when no exact model exists). If a matched custom model is
+    //    disabled or its remote is offline, return Account immediately so synthetic requests
+    //    fail closed with 503 instead of hijacking another model or leaking into wildcard rules.
+    match resolve_direct_custom_model(cfg, normalized) {
+        DirectCustomModelMatch::Enabled(model) => {
+            let chain = build_fallback_chain(cfg, model);
+            if !chain.is_empty() {
+                return RouteDecision::Remote {
+                    chain,
+                    matched_rule: None,
+                };
+            }
+            return RouteDecision::Account { matched_rule: None };
         }
-        return RouteDecision::Account { matched_rule: None };
-    }
-    if matches_any_configured_custom_model(cfg, normalized) {
-        return RouteDecision::Account { matched_rule: None };
+        DirectCustomModelMatch::Disabled => {
+            return RouteDecision::Account { matched_rule: None };
+        }
+        DirectCustomModelMatch::None => {}
     }
 
     // 2. Master Account switch bypasses all native intercept rules instantly.
@@ -408,7 +411,23 @@ fn pick_auto_remote_fallback<'a>(
     .or_else(|| find_text_candidate(&candidates, |_| true))
 }
 
-fn matches_custom_model_identifier(m: &CustomModelConfig, normalized: &str, may_be_slug: bool) -> bool {
+enum DirectCustomModelMatch<'a> {
+    Enabled(&'a CustomModelConfig),
+    Disabled,
+    None,
+}
+
+fn is_custom_slug(normalized: &str) -> bool {
+    normalized
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("custom-"))
+}
+
+fn matches_exact_custom_model_identifier(
+    m: &CustomModelConfig,
+    normalized: &str,
+    may_be_slug: bool,
+) -> bool {
     let id_clean = strip_models_prefix(&m.id);
     if id_clean.eq_ignore_ascii_case(normalized) {
         return true;
@@ -420,37 +439,111 @@ fn matches_custom_model_identifier(m: &CustomModelConfig, normalized: &str, may_
     if slug.eq_ignore_ascii_case(normalized) {
         return true;
     }
-    // Also match virtual thinking-level slugs (`custom-<group>-<level>`) synthesized from metadata.
-    if m.thinking_levels.len() >= 2
-        && let Some((req_prefix, meta)) = crate::catalog::parse_slug_effort(normalized)
-        && m.thinking_levels
-            .iter()
-            .any(|lvl| lvl.eq_ignore_ascii_case(meta.suffix))
+    // Explicit effort variants with a custom `effort_group` are published in the catalog as
+    // `{group_key}-{suffix}` (see `catalog.rs`), so match that published slug as an exact match.
+    if m.effort_group
+        .as_deref()
+        .is_some_and(|g| !g.trim().is_empty())
+        && let Some((prefix, meta)) = crate::catalog::parse_slug_effort(&slug)
     {
-        let group_key = crate::catalog::resolved_effort_group_slug(m, &slug);
-        if group_key.eq_ignore_ascii_case(req_prefix) {
+        let group_key = crate::catalog::resolved_effort_group_slug(m, prefix);
+        let published = format!("{group_key}-{}", meta.suffix);
+        if published.eq_ignore_ascii_case(normalized) {
             return true;
         }
     }
     false
 }
 
-fn match_direct_custom_model<'a>(cfg: &'a BridgeConfig, normalized: &str) -> Option<&'a CustomModelConfig> {
-    let may_be_slug = normalized
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("custom-"));
-    cfg.models
+fn match_virtual_thinking_level_slug(m: &CustomModelConfig, normalized: &str) -> Option<&'static str> {
+    if m.thinking_levels.len() < 2 {
+        return None;
+    }
+    let slug = catalog_slug(m);
+    if crate::catalog::parse_slug_effort(&slug).is_some() {
+        return None;
+    }
+    let (req_prefix, meta) = crate::catalog::parse_slug_effort(normalized)?;
+    if !m
+        .thinking_levels
         .iter()
-        .find(|m| m.enabled && matches_custom_model_identifier(m, normalized, may_be_slug))
+        .any(|lvl| lvl.eq_ignore_ascii_case(meta.suffix))
+    {
+        return None;
+    }
+    let group_key = crate::catalog::resolved_effort_group_slug(m, &slug);
+    group_key
+        .eq_ignore_ascii_case(req_prefix)
+        .then_some(meta.suffix)
 }
 
-fn matches_any_configured_custom_model(cfg: &BridgeConfig, normalized: &str) -> bool {
-    let may_be_slug = normalized
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("custom-"));
+fn resolve_direct_custom_model<'a>(
+    cfg: &'a BridgeConfig,
+    normalized: &str,
+) -> DirectCustomModelMatch<'a> {
+    let may_be_slug = is_custom_slug(normalized);
+
+    // Pass 1: exact ID or catalog slug across ALL configured models so a base model with
+    // `thinking_levels` (e.g. `cpa/gemini-4-neon`) NEVER shadows an explicit effort variant
+    // (e.g. `cpa/gemini-4-neon-xhigh`) listed later in `cfg.models`.
+    if let Some(model) = cfg
+        .models
+        .iter()
+        .find(|m| m.enabled && matches_exact_custom_model_identifier(m, normalized, may_be_slug))
+    {
+        return DirectCustomModelMatch::Enabled(model);
+    }
+    if cfg
+        .models
+        .iter()
+        .any(|m| matches_exact_custom_model_identifier(m, normalized, may_be_slug))
+    {
+        return DirectCustomModelMatch::Disabled;
+    }
+
+    // Pass 2: virtual thinking-level slugs (`custom-<group>-<level>`) synthesized from metadata.
+    if may_be_slug {
+        if let Some(model) = cfg
+            .models
+            .iter()
+            .find(|m| m.enabled && match_virtual_thinking_level_slug(m, normalized).is_some())
+        {
+            return DirectCustomModelMatch::Enabled(model);
+        }
+        if cfg
+            .models
+            .iter()
+            .any(|m| match_virtual_thinking_level_slug(m, normalized).is_some())
+        {
+            return DirectCustomModelMatch::Disabled;
+        }
+    }
+
+    DirectCustomModelMatch::None
+}
+
+/// If `requested_model` resolves via a synthesized virtual thinking-level slug (rather than an
+/// explicit configured model), return the canonical thinking-level suffix (e.g. `"high"`).
+#[must_use]
+pub fn resolve_virtual_thinking_level(
+    cfg: &BridgeConfig,
+    requested_model: &str,
+) -> Option<&'static str> {
+    let normalized = strip_models_prefix(requested_model);
+    if !is_custom_slug(normalized) {
+        return None;
+    }
+    if cfg
+        .models
+        .iter()
+        .any(|m| matches_exact_custom_model_identifier(m, normalized, true))
+    {
+        return None;
+    }
     cfg.models
         .iter()
-        .any(|m| matches_custom_model_identifier(m, normalized, may_be_slug))
+        .filter(|m| m.enabled)
+        .find_map(|m| match_virtual_thinking_level_slug(m, normalized))
 }
 
 /// Build an ordered deduplicated chain `[primary, ...fallbacks]` of enabled model + remote pairs.
@@ -1244,5 +1337,143 @@ mod tests {
                 panic!("image request must not fall back to text model {}", chain[0].model.id);
             }
         }
+    }
+
+    #[test]
+    fn exact_effort_model_beats_earlier_base_model_virtual_thinking_levels() {
+        let mut cfg = test_cfg();
+        cfg.models = vec![
+            // Base model listed FIRST in alphabetical order with thinking_levels populated.
+            CustomModelConfig {
+                id: "cpa/gemini-4-neon".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-neon".to_owned(),
+                display_name: "Gemini Neon".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: false,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_048_576,
+                max_output_tokens: 262_144,
+                custom_token_limits: false,
+                thinking_levels: vec![
+                    "low".to_owned(),
+                    "medium".to_owned(),
+                    "high".to_owned(),
+                    "xhigh".to_owned(),
+                ],
+                supports_images: true,
+                supports_thinking: true,
+            },
+            // Explicit effort variant listed AFTER the base model.
+            CustomModelConfig {
+                id: "cpa/gemini-4-neon-xhigh".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-4-neon-xhigh".to_owned(),
+                display_name: "Gemini 4 Neon".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: Vec::new(),
+                supports_images: true,
+                supports_thinking: true,
+            },
+            // Pure virtual thinking-level model with NO explicit -high/-low variants.
+            CustomModelConfig {
+                id: "cpa/gemini-3.8-flash".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-3.8-flash".to_owned(),
+                display_name: "Gemini 3.8 Flash".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+                supports_images: true,
+                supports_thinking: true,
+            },
+            // Explicit effort variant with a custom effort_group.
+            CustomModelConfig {
+                id: "cpa/alt-neon-high".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "alt-neon-high".to_owned(),
+                display_name: "Alt Neon (High)".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: Some("neon-pro".to_owned()),
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: Vec::new(),
+                supports_images: true,
+                supports_thinking: true,
+            },
+        ];
+
+        // 1. Explicit `-xhigh` slug MUST resolve to `cpa/gemini-4-neon-xhigh`, NOT `cpa/gemini-4-neon`.
+        match resolve_route(&cfg, "custom-cpa-gemini-4-neon-xhigh", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-4-neon-xhigh");
+                assert_eq!(chain[0].model.upstream_model, "gemini-4-neon-xhigh");
+            }
+            RouteDecision::Account { .. } => panic!("expected explicit xhigh model"),
+        }
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-4-neon-xhigh"), None);
+
+        // 2. Base slug still resolves directly to the base model without virtual override.
+        match resolve_route(&cfg, "custom-cpa-gemini-4-neon", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-4-neon");
+            }
+            RouteDecision::Account { .. } => panic!("expected base neon model"),
+        }
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-4-neon"), None);
+
+        // 3. Pure virtual slug resolves to base model AND returns the virtual thinking level.
+        match resolve_route(&cfg, "custom-cpa-gemini-3-8-flash-high", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-3.8-flash");
+                assert_eq!(chain[0].model.upstream_model, "gemini-3.8-flash");
+            }
+            RouteDecision::Account { .. } => panic!("expected virtual flash-high match"),
+        }
+        assert_eq!(
+            resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-3-8-flash-high"),
+            Some("high")
+        );
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-3-8-flash-max"), None);
+
+        // 4. Custom `effort_group` published slug matches its explicit effort variant directly.
+        match resolve_route(&cfg, "custom-neon-pro-high", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/alt-neon-high");
+            }
+            RouteDecision::Account { .. } => panic!("expected custom effort_group exact match"),
+        }
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-neon-pro-high"), None);
+
+        // 5. Disabled explicit `-xhigh` variant fails closed instead of hijacking to base `cpa/gemini-4-neon`.
+        cfg.models[1].enabled = false;
+        assert!(matches!(
+            resolve_route(&cfg, "custom-cpa-gemini-4-neon-xhigh", false),
+            RouteDecision::Account { matched_rule: None }
+        ));
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-4-neon-xhigh"), None);
     }
 }
