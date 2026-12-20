@@ -613,19 +613,20 @@ fn attach_provider_and_icon(entry: &mut Value, model_provider: &str, icon_detail
 /// Return `true` for internal/background helper models that should not clutter the main chat picker.
 #[must_use]
 pub fn is_background_model(model_id: &str) -> bool {
-    let id = model_id
+    let raw = model_id
         .trim()
         .trim_start_matches("models/")
         .to_ascii_lowercase();
-    id.contains("flash-lite")
-        || id.contains("-tiered")
-        || id.starts_with("tab_")
-        || id.ends_with("-sonar")
-        || id.contains("embedding")
-        || id == "gemini-2.5-flash"
-        || id == "gemini-2.5-flash-thinking"
-        || id == "gemini-3-flash"
-        || id == "gemini-flash-worker-agy"
+    let leaf = raw.rsplit('/').next().unwrap_or(&raw);
+    leaf.contains("flash-lite")
+        || leaf.contains("-tiered")
+        || leaf.starts_with("tab_")
+        || leaf.ends_with("-sonar")
+        || leaf.contains("embedding")
+        || leaf == "gemini-2.5-flash"
+        || leaf == "gemini-2.5-flash-thinking"
+        || leaf == "gemini-3-flash"
+        || leaf == "gemini-flash-worker-agy"
 }
 
 /// Extract native model entries `(id, display_name, is_in_picker_sorts)` from an upstream catalog response.
@@ -1027,8 +1028,18 @@ pub fn merge_catalog_with_icons(
         }
     }
 
+    // Scan ALL enabled models (not just `picker_models`) so explicit effort variants deduplicated
+    // into native entries by `hide_mapped_duplicates_in_picker` still suppress conflicting virtual
+    // thinking-level slots on a bare base model (matching `opted_in_role_ids` & `routing.rs`).
     let mut explicit_effort_groups: HashSet<String> = HashSet::new();
-    for model in &picker_models {
+    for model in &cfg.models {
+        if !model.enabled
+            || !enabled_remotes.contains(model.remote_id.as_str())
+            || is_disabled_model_id(&model.id)
+            || is_disabled_model_id(&model.upstream_model)
+        {
+            continue;
+        }
         let norm = crate::routing::strip_models_prefix(&model.upstream_model).to_ascii_lowercase();
         if is_native_orchestrator_id(&norm) || is_native_worker_id(&norm) {
             continue;
@@ -3743,5 +3754,124 @@ mod tests {
         assert_eq!(soft_lim, 512_000 - 32_768);
         assert_eq!(soft_opts, vec!["200K", "512K", "1M"]);
         assert!(big_soft["maxTokens"].as_u64().expect("maxTokens") >= 1_000_000);
+    }
+
+    #[test]
+    fn deduplicated_explicit_effort_models_suppress_conflicting_virtual_thinking_slots() {
+        let cfg = BridgeConfig {
+            master_mode: MasterMode::Remote,
+            auto_map_native: true,
+            hide_mapped_duplicates_in_picker: true,
+            mirror_remote_catalog: false,
+            group_thinking_levels: true,
+            models: vec![
+                CustomModelConfig {
+                    id: "cpa/gemini-4-neon".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-4-neon".to_owned(),
+                    display_name: "Gemini 4 Neon".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    custom_token_limits: false,
+                    thinking_levels: vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                        "xhigh".to_owned(),
+                    ],
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/gemini-4-neon-high".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-4-neon-high".to_owned(),
+                    display_name: "Gemini 4 Neon (High)".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    custom_token_limits: false,
+                    thinking_levels: Vec::new(),
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+                CustomModelConfig {
+                    id: "cpa/gemini-4-neon-xhigh".to_owned(),
+                    remote_id: "cpa".to_owned(),
+                    upstream_model: "gemini-4-neon-xhigh".to_owned(),
+                    display_name: "Gemini 4 Neon (Extra High)".to_owned(),
+                    enabled: true,
+                    disabled_reason: None,
+                    show_in_picker: true,
+                    effort_group: None,
+                    native_roles: vec![],
+                    fallback_models: vec![],
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    custom_token_limits: false,
+                    thinking_levels: Vec::new(),
+                    supports_images: true,
+                    supports_thinking: true,
+                },
+            ],
+            ..BridgeConfig::default()
+        };
+
+        let mut upstream = json!({
+            "models": {
+                "gemini-4-neon-high": {
+                    "model": "MODEL_PLACEHOLDER_M10",
+                    "displayName": "Gemini 4 Neon (High)",
+                    "maxTokens": 1_048_576,
+                    "maxOutputTokens": 65_536
+                },
+                "gemini-4-neon-xhigh": {
+                    "model": "MODEL_PLACEHOLDER_M11",
+                    "displayName": "Gemini 4 Neon (Extra High)",
+                    "maxTokens": 1_048_576,
+                    "maxOutputTokens": 65_536
+                }
+            },
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [{ "modelIds": ["gemini-4-neon-high", "gemini-4-neon-xhigh"] }]
+            }],
+            "groupedModels": {
+                "gemini-4-neon": {
+                    "displayName": "Gemini 4 Neon",
+                    "defaultThinkingSuffix": "high",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+                    ]
+                }
+            }
+        });
+
+        let slots = merge_catalog(&mut upstream, &cfg);
+        let models = upstream["models"].as_object().expect("models");
+
+        // Bare base model stays a single entry (`custom-cpa-gemini-4-neon`) and MUST NOT
+        // synthesize conflicting virtual `-high`/`-xhigh` slots or duplicate `groupedModels`.
+        assert!(models.contains_key("custom-cpa-gemini-4-neon"));
+        assert!(!models.contains_key("custom-cpa-gemini-4-neon-high"));
+        assert!(!models.contains_key("custom-cpa-gemini-4-neon-xhigh"));
+        assert!(
+            !slots.values().any(|target| target.contains("::")),
+            "unexpected virtual thinking slot target: {slots:?}"
+        );
+        let grouped = upstream["groupedModels"].as_object().expect("groupedModels");
+        assert!(!grouped.contains_key("custom-cpa-gemini-4-neon"));
     }
 }

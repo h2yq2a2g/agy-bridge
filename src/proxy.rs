@@ -575,7 +575,11 @@ async fn handle_generation(
     let route_model = slot_model.as_deref().unwrap_or(&requested_model);
     let is_bg_request = is_background_model(&requested_model) || is_background_model(route_model);
     let session = {
-        let meta = extract_session_meta(&parsed, headers);
+        let meta = extract_session_meta_with_state(
+            &parsed,
+            headers,
+            if is_bg_request { None } else { Some(&state) },
+        );
         if is_bg_request {
             meta.without_session_affinity()
         } else {
@@ -745,9 +749,17 @@ async fn handle_count_tokens(
     };
 
     drop(body);
-    let is_bg_request = is_background_model(&requested_model) || is_background_model(route_model);
+    let is_bg_request = is_background_model(&requested_model)
+        || is_background_model(route_model)
+        || chain
+            .first()
+            .is_some_and(|c| is_background_model(&c.model.upstream_model));
     let session = {
-        let meta = extract_session_meta(&parsed, headers);
+        let meta = extract_session_meta_with_state(
+            &parsed,
+            headers,
+            if is_bg_request { None } else { Some(&state) },
+        );
         if is_bg_request {
             meta.without_session_affinity()
         } else {
@@ -764,7 +776,7 @@ async fn handle_count_tokens(
     let first_remote_id = chain.first().map(|c| c.remote.id.as_str()).unwrap_or("");
     if !first_remote_id.is_empty()
         && !is_bg_request
-        && state.record_and_check_route_boundary(&boundary_keys, &format!("remote:{first_remote_id}"))
+        && state.would_cross_route_boundary(&boundary_keys, &format!("remote:{first_remote_id}"))
     {
         scrub_cross_boundary_artifacts(&mut gemini_payload);
     }
@@ -862,6 +874,11 @@ async fn dispatch_remote_chain(
     let first_remote_id = first_candidate.map(|c| c.remote.id.as_str()).unwrap_or("");
     let primary_is_bg = is_background_model(requested_model)
         || first_candidate.is_some_and(|c| is_background_model(&c.model.upstream_model));
+    let session = if primary_is_bg {
+        session.without_session_affinity()
+    } else {
+        session
+    };
     let initial_origin = format!("remote:{first_remote_id}");
     let boundary_keys = session.boundary_keys();
     let initial_crossed = !first_remote_id.is_empty()
@@ -901,8 +918,8 @@ async fn dispatch_remote_chain(
             warn!(remote = %candidate.remote.id, "refused remote self-loop");
             continue;
         }
-        let is_bg_candidate = is_background_model(requested_model)
-            || is_background_model(&candidate.model.upstream_model);
+        let is_bg_candidate =
+            primary_is_bg || is_background_model(&candidate.model.upstream_model);
         let switched_remote = idx > 0 && candidate.remote.id != first_remote_id;
         if switched_remote && !is_bg_candidate {
             let _ = state.record_and_check_route_boundary(
@@ -1865,7 +1882,42 @@ fn sanitize_header_value(raw: &str) -> Option<String> {
     }
 }
 
+fn hash_antigravity_cascade_session_id(cascade_id: &str) -> String {
+    (fnv1a_64(&[cascade_id.as_bytes()]) as i64).to_string()
+}
+
+fn is_verified_antigravity_fnv_alias(cascade_id: &str, candidate_session_id: &str) -> bool {
+    if cascade_id.is_empty()
+        || candidate_session_id.is_empty()
+        || cascade_id == candidate_session_id
+    {
+        return false;
+    }
+    if hash_antigravity_cascade_session_id(cascade_id) == candidate_session_id {
+        return true;
+    }
+    if cascade_id.contains(':') {
+        let sanitized = cascade_id.replace(':', "-");
+        return hash_antigravity_cascade_session_id(&sanitized) == candidate_session_id;
+    }
+    false
+}
+
+fn looks_like_signed_i64(raw: &str) -> bool {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
 fn extract_session_meta(parsed: &Value, headers: &HeaderMap) -> SessionMeta {
+    extract_session_meta_with_state(parsed, headers, None)
+}
+
+fn extract_session_meta_with_state(
+    parsed: &Value,
+    headers: &HeaderMap,
+    state: Option<&AppState>,
+) -> SessionMeta {
     let lookup_str = |key: &str| -> Option<String> {
         parsed
             .get(key)
@@ -1905,23 +1957,69 @@ fn extract_session_meta(parsed: &Value, headers: &HeaderMap) -> SessionMeta {
             .and_then(sanitize_header_value)
     };
 
+    let cascade_id = lookup_label("cascade_id");
+    let root_cascade_id = lookup_label("root_cascade_id");
+    let parent_cascade_id = lookup_label("parent_cascade_id");
+    let body_session_id = lookup_str("sessionId")
+        .or_else(|| lookup_str("session_id"))
+        .or_else(|| lookup_str("sessionID"));
+
+    if let (Some(st), Some(casc), Some(sid)) =
+        (state, cascade_id.as_deref(), body_session_id.as_deref())
+        && is_verified_antigravity_fnv_alias(casc, sid)
+    {
+        st.record_cascade_fnv_alias(sid, casc);
+    }
+
     // Never use per-turn `userPromptId` as `conversation_id` — it mutates every turn and
     // breaks CPA session affinity across multi-turn conversations.
     let conversation_id = lookup_str("conversationId")
         .or_else(|| lookup_str("conversation_id"))
-        .or_else(|| lookup_label("root_cascade_id"))
+        .or_else(|| lookup_str("conversationID"))
+        .or_else(|| root_cascade_id.clone())
         .or_else(|| header_id("x-conversation-id"));
-    let session_id = lookup_str("sessionId")
-        .or_else(|| lookup_str("session_id"))
-        .or_else(|| lookup_label("cascade_id"))
+
+    let explicit_header_session = header_id("x-http-session-id")
         .or_else(|| header_id("x-session-id"))
-        .or_else(|| header_id("x-antigravity-session-id"))
+        .or_else(|| header_id("x-session-affinity"))
+        .or_else(|| header_id("x-antigravity-session-id"));
+
+    let resolved_body_session = body_session_id.map(|sid| {
+        if let Some(root) = root_cascade_id.as_deref()
+            && is_verified_antigravity_fnv_alias(root, &sid)
+        {
+            return root.to_owned();
+        }
+        if let Some(st) = state
+            && looks_like_signed_i64(&sid)
+            && let Some(canonical) = st.resolve_cascade_fnv_alias(&sid)
+        {
+            return canonical;
+        }
+        sid
+    });
+
+    // Prefer explicit session headers, then canonical Antigravity `labels.cascade_id` BEFORE
+    // numeric FNV-1a64 `sessionId` (matching CLIProxyAPI), so root turns never self-parent
+    // against `root_cascade_id` and subagent `parent_cascade_id` matches the parent's UUID.
+    let root_as_parent = root_cascade_id
+        .as_deref()
+        .filter(|root| {
+            cascade_id.as_deref() != Some(*root)
+                && resolved_body_session.as_deref() != Some(*root)
+        })
+        .map(ToOwned::to_owned);
+    let session_id = explicit_header_session
+        .or(cascade_id)
+        .or(resolved_body_session)
         .or_else(|| conversation_id.clone());
-    let parent_session_id = lookup_str("parentSessionId")
+    let parent_session_id = header_id("x-parent-session-id")
+        .or_else(|| header_id("x-parent-id"))
+        .or_else(|| lookup_str("parentSessionId"))
         .or_else(|| lookup_str("parent_session_id"))
-        .or_else(|| lookup_label("parent_cascade_id"))
-        .or_else(|| lookup_label("root_cascade_id"))
-        .or_else(|| header_id("x-parent-session-id"))
+        .or_else(|| lookup_str("parentSessionID"))
+        .or(parent_cascade_id)
+        .or(root_as_parent)
         .filter(|parent| session_id.as_deref() != Some(parent.as_str()));
     let request_type = parsed
         .get("requestType")
@@ -3100,5 +3198,119 @@ mod tests {
         assert!(!state.record_and_check_route_boundary(&["conv-1"], "account"));
         assert!(state.record_and_check_route_boundary(&["conv-1"], "remote:cpa"));
         assert!(state.record_and_check_route_boundary(&["conv-1"], "remote:cpa"));
+
+        // 5. Read-only `would_cross_route_boundary` (used by countTokens) detects cross-origin
+        //    without mutating or poisoning a pure single-origin session.
+        assert!(!state.record_and_check_route_boundary(&["conv-pure"], "account"));
+        assert!(state.would_cross_route_boundary(&["conv-pure"], "remote:cpa"));
+        assert!(!state.record_and_check_route_boundary(&["conv-pure"], "account"));
+        assert!(!state.would_cross_route_boundary(&["conv-unseen"], "remote:cpa"));
+        assert!(!state.record_and_check_route_boundary(&["conv-unseen"], "account"));
+    }
+
+    #[test]
+    fn antigravity_dual_id_session_affinity_prefers_cascade_uuid_and_resolves_fnv_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+
+        let root_uuid = "8c72a1d0-1111-4222-8333-444444444444";
+        let root_fnv = hash_antigravity_cascade_session_id(root_uuid);
+        let child_uuid = "9d83b2e1-5555-4666-8777-888888888888";
+        let child_fnv = hash_antigravity_cascade_session_id(child_uuid);
+
+        // 1. Root turn carrying BOTH FNV `sessionId` AND `labels.{cascade_id, root_cascade_id}`
+        //    must pick the UUID `cascade_id` and NEVER self-parent against `root_cascade_id`.
+        let root_meta = extract_session_meta_with_state(
+            &json!({
+                "request": {
+                    "sessionId": root_fnv,
+                    "labels": {
+                        "cascade_id": root_uuid,
+                        "root_cascade_id": root_uuid
+                    }
+                }
+            }),
+            &HeaderMap::new(),
+            Some(&state),
+        );
+        assert_eq!(root_meta.session_id.as_deref(), Some(root_uuid));
+        assert_eq!(root_meta.parent_session_id, None);
+        assert_eq!(root_meta.conversation_id.as_deref(), Some(root_uuid));
+
+        // 2. Subagent turn carrying BOTH FNV `sessionId` and `labels.{cascade_id, root_cascade_id}`
+        //    matches parent's exact `session_id` UUID space.
+        let child_meta = extract_session_meta_with_state(
+            &json!({
+                "request": {
+                    "sessionId": child_fnv,
+                    "labels": {
+                        "cascade_id": child_uuid,
+                        "root_cascade_id": root_uuid
+                    }
+                }
+            }),
+            &HeaderMap::new(),
+            Some(&state),
+        );
+        assert_eq!(child_meta.session_id.as_deref(), Some(child_uuid));
+        assert_eq!(child_meta.parent_session_id.as_deref(), Some(root_uuid));
+        assert_eq!(child_meta.conversation_id.as_deref(), Some(root_uuid));
+
+        // 3. Follow-up turn carrying ONLY the numeric FNV `sessionId` (no `labels`) resolves via
+        //    the verified reverse alias cache back to the canonical `root_uuid`.
+        let fnv_only_meta = extract_session_meta_with_state(
+            &json!({ "request": { "sessionId": root_fnv } }),
+            &HeaderMap::new(),
+            Some(&state),
+        );
+        assert_eq!(fnv_only_meta.session_id.as_deref(), Some(root_uuid));
+        assert_eq!(fnv_only_meta.parent_session_id, None);
+
+        // 4. Turn carrying FNV `sessionId` + `root_cascade_id` without `cascade_id` resolves directly.
+        let no_cache_root = extract_session_meta(
+            &json!({
+                "request": {
+                    "sessionId": root_fnv,
+                    "labels": { "root_cascade_id": root_uuid }
+                }
+            }),
+            &HeaderMap::new(),
+        );
+        assert_eq!(no_cache_root.session_id.as_deref(), Some(root_uuid));
+        assert_eq!(no_cache_root.parent_session_id, None);
+
+        // 5. Explicit `X-Http-Session-Id` / `X-Session-Id` header overrides body without falsely
+        //    setting `parent_session_id` to `root_cascade_id` on a root cascade.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-http-session-id", HeaderValue::from_static("agy-override-1"));
+        let hdr_root = extract_session_meta(
+            &json!({
+                "request": {
+                    "labels": {
+                        "cascade_id": root_uuid,
+                        "root_cascade_id": root_uuid
+                    }
+                }
+            }),
+            &hdrs,
+        );
+        assert_eq!(hdr_root.session_id.as_deref(), Some("agy-override-1"));
+        assert_eq!(hdr_root.parent_session_id, None);
+
+        // 6. Prefixed custom background model IDs (`cpa/gemini-3-flash`, `cpa/tab_*`, etc.) are
+        //    recognized as background models and omit session affinity headers even on fallback.
+        for bg_id in [
+            "cpa/gemini-3-flash",
+            "cpa/gemini-2.5-flash",
+            "cpa/tab_jump_preview",
+            "cpa/gemini-flash-worker-agy",
+        ] {
+            assert!(is_background_model(bg_id), "expected background for '{bg_id}'");
+            let eff = root_meta.for_remote_candidate(bg_id, "gemini-4-neon-xhigh", true, "cpa-b");
+            assert!(eff.session_id.is_none());
+            assert!(eff.parent_session_id.is_none());
+            assert!(eff.conversation_id.is_none());
+        }
     }
 }

@@ -118,6 +118,7 @@ pub struct AppState {
     cached_native_catalog: RwLock<Option<(u64, Vec<u8>)>>,
     cached_load_code_assist: RwLock<Option<(u64, Vec<u8>)>>,
     session_route_origins: RwLock<HashMap<String, SessionOriginRecord>>,
+    cascade_fnv_aliases: RwLock<HashMap<String, (String, Instant)>>,
     sync_cooldown: RwLock<SyncCooldownState>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
@@ -206,6 +207,7 @@ impl AppState {
             cached_native_catalog: RwLock::new(None),
             cached_load_code_assist: RwLock::new(None),
             session_route_origins: RwLock::new(HashMap::new()),
+            cascade_fnv_aliases: RwLock::new(HashMap::new()),
             sync_cooldown: RwLock::new(SyncCooldownState::default()),
             auto_sync_in_flight: AtomicBool::new(false),
             login_codes: RwLock::new(HashMap::new()),
@@ -1037,6 +1039,86 @@ impl AppState {
         let guard = self.cached_load_code_assist.read().ok()?;
         let (stored_key, bytes) = guard.as_ref()?;
         (*stored_key == auth_key).then(|| bytes.clone())
+    }
+
+    /// Read-only check returning `true` when any key in `session_keys` already belongs to a
+    /// different or mixed route origin, without mutating `session_route_origins`.
+    /// Used by read-only `countTokens` requests so token probes scrub cross-boundary artifacts
+    /// without poisoning a live session's recorded origin.
+    #[must_use]
+    pub fn would_cross_route_boundary(&self, session_keys: &[&str], target_origin: &str) -> bool {
+        let Ok(guard) = self.session_route_origins.read() else {
+            return false;
+        };
+        let now = Instant::now();
+        session_keys
+            .iter()
+            .copied()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|key| {
+                guard.get(key).is_some_and(|rec| {
+                    now.saturating_duration_since(rec.last_seen) < SESSION_ROUTE_ORIGIN_TTL
+                        && (rec.crossed || rec.origin != target_origin)
+                })
+            })
+    }
+
+    /// Record a verified Antigravity dual-ID alias (`fnv1a64(cascade_id) -> cascade_id`) so
+    /// subsequent requests carrying only the numeric FNV `sessionId` (without `labels.cascade_id`)
+    /// still resolve to the exact same canonical `cascade_id` for CPA session affinity.
+    pub fn record_cascade_fnv_alias(&self, fnv_session_id: &str, cascade_id: &str) {
+        let fnv = fnv_session_id.trim();
+        let casc = cascade_id.trim();
+        if fnv.is_empty() || casc.is_empty() || fnv == casc {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(guard) = self.cascade_fnv_aliases.read()
+            && guard.get(fnv).is_some_and(|(existing, ts)| {
+                existing == casc
+                    && now.saturating_duration_since(*ts) < SESSION_ROUTE_REFRESH_INTERVAL
+            })
+        {
+            return;
+        }
+        let Ok(mut guard) = self.cascade_fnv_aliases.write() else {
+            return;
+        };
+        if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
+            guard.retain(|_, (_, ts)| {
+                now.saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL
+            });
+            if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
+                let drop_count = MAX_SESSION_ROUTE_ORIGINS / 4;
+                let mut entries: Vec<(String, Instant)> = guard
+                    .iter()
+                    .map(|(k, (_, ts))| (k.clone(), *ts))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(drop_count) {
+                    guard.remove(&k);
+                }
+            }
+        }
+        guard.insert(fnv.to_owned(), (casc.to_owned(), now));
+    }
+
+    /// Resolve a previously verified Antigravity numeric FNV-1a64 `sessionId` back to its
+    /// canonical `cascade_id` UUID.
+    #[must_use]
+    pub fn resolve_cascade_fnv_alias(&self, fnv_session_id: &str) -> Option<String> {
+        let fnv = fnv_session_id.trim();
+        if fnv.is_empty() {
+            return None;
+        }
+        let guard = self.cascade_fnv_aliases.read().ok()?;
+        let (casc, ts) = guard.get(fnv)?;
+        if Instant::now().saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL {
+            Some(casc.clone())
+        } else {
+            None
+        }
     }
 
     /// Track the route origin (`"account"` or `"remote:<id>"`) for each session/conversation ID
