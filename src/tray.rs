@@ -9,27 +9,35 @@ use tokio::sync::Notify;
 #[cfg(feature = "tray")]
 use crate::AppState;
 
-/// Spawn the OS system tray loop on a dedicated thread.
+/// Spawn the OS system tray loop on a dedicated thread and return its join handle so the
+/// caller can wait for clean tray icon teardown before exiting.
 ///
-/// Clicking **Quit** triggers `shutdown`.
+/// Clicking **Quit** removes the tray icon and triggers `shutdown`.
 #[cfg(feature = "tray")]
-pub fn spawn_tray(state: Arc<AppState>, shutdown: Arc<Notify>) {
+#[must_use]
+pub fn spawn_tray(state: Arc<AppState>, shutdown: Arc<Notify>) -> Option<std::thread::JoinHandle<()>> {
     let rt_handle = tokio::runtime::Handle::try_current().ok();
-    std::thread::spawn(move || {
+    Some(std::thread::spawn(move || {
         if let Err(err) = run_tray_loop(state, shutdown, rt_handle) {
             tracing::warn!(error = %err, "system tray unavailable; running headless");
         }
-    });
+    }))
 }
 
 #[cfg(not(feature = "tray"))]
-pub fn spawn_tray(_state: std::sync::Arc<crate::AppState>, _shutdown: std::sync::Arc<tokio::sync::Notify>) {}
+#[must_use]
+pub fn spawn_tray(
+    _state: std::sync::Arc<crate::AppState>,
+    _shutdown: std::sync::Arc<tokio::sync::Notify>,
+) -> Option<std::thread::JoinHandle<()>> {
+    None
+}
 
 #[cfg(feature = "tray")]
 fn run_tray_loop(
     state: Arc<AppState>,
     shutdown: Arc<Notify>,
-    rt_handle: Option<tokio::runtime::Handle>,
+    _rt_handle: Option<tokio::runtime::Handle>,
 ) -> anyhow::Result<()> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
@@ -50,7 +58,7 @@ fn run_tray_loop(
     menu.append(&item_quit)?;
 
     let icon = Icon::from_rgba(build_icon_rgba(), 32, 32)?;
-    let _tray = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("agy-bridge — Antigravity Gemini Bridge")
         .with_icon(icon)
@@ -63,6 +71,7 @@ fn run_tray_loop(
     let quit_id = item_quit.id().clone();
 
     let rx = MenuEvent::receiver();
+    let mut quit_requested = false;
 
     #[cfg(windows)]
     {
@@ -77,10 +86,10 @@ fn run_tray_loop(
         )]
         // SAFETY: GetCurrentThreadId has no preconditions and always returns the calling thread's ID.
         let thread_id = unsafe { GetCurrentThreadId() };
-        if let Some(handle) = rt_handle {
-            let shutdown_rx = Arc::clone(&shutdown);
+        if let Some(handle) = _rt_handle {
+            let shutdown_state = Arc::clone(&state);
             handle.spawn(async move {
-                shutdown_rx.notified().await;
+                shutdown_state.wait_shutdown().await;
                 #[expect(
                     unsafe_code,
                     reason = "PostThreadMessageW(WM_QUIT) exits GetMessageW cleanly so the TrayIcon drops without leaving a ghost taskbar icon"
@@ -92,43 +101,48 @@ fn run_tray_loop(
             });
         }
 
-        #[expect(
-            unsafe_code,
-            reason = "Win32 tray icon requires pumping thread messages via GetMessageW"
-        )]
-        // SAFETY: MSG is a plain Win32 C struct where all-zero is a valid initial state before GetMessageW populates it.
-        let mut msg: MSG = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-        loop {
+        if !state.is_shutting_down() {
             #[expect(
                 unsafe_code,
-                reason = "Blocking GetMessageW avoids idle CPU wakeups while servicing Win32 tray events"
+                reason = "Win32 tray icon requires pumping thread messages via GetMessageW"
             )]
-            // SAFETY: Blocking Win32 message pump on the thread that created the TrayIcon.
-            let got = unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) };
-            if got <= 0 {
-                break;
-            }
-            #[expect(
-                unsafe_code,
-                reason = "TranslateMessage and DispatchMessageW deliver Win32 menu commands to tray-icon"
-            )]
-            // SAFETY: `msg` was initialized by `GetMessageW` above.
-            unsafe {
-                TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
-            while let Ok(event) = rx.try_recv() {
-                if handle_menu_event(
-                    &event.id,
-                    &open_id,
-                    &launch_id,
-                    &toggle_id,
-                    &update_id,
-                    &quit_id,
-                    &state,
-                    &shutdown,
-                ) {
-                    return Ok(());
+            // SAFETY: MSG is a plain Win32 C struct where all-zero is a valid initial state before GetMessageW populates it.
+            let mut msg: MSG = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+            loop {
+                #[expect(
+                    unsafe_code,
+                    reason = "Blocking GetMessageW avoids idle CPU wakeups while servicing Win32 tray events"
+                )]
+                // SAFETY: Blocking Win32 message pump on the thread that created the TrayIcon.
+                let got = unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) };
+                if got <= 0 {
+                    break;
+                }
+                #[expect(
+                    unsafe_code,
+                    reason = "TranslateMessage and DispatchMessageW deliver Win32 menu commands to tray-icon"
+                )]
+                // SAFETY: `msg` was initialized by `GetMessageW` above.
+                unsafe {
+                    TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+                while let Ok(event) = rx.try_recv() {
+                    if handle_menu_event(
+                        &event.id,
+                        &open_id,
+                        &launch_id,
+                        &toggle_id,
+                        &update_id,
+                        &quit_id,
+                        &state,
+                    ) {
+                        quit_requested = true;
+                        break;
+                    }
+                }
+                if quit_requested || state.is_shutting_down() {
+                    break;
                 }
             }
         }
@@ -136,20 +150,40 @@ fn run_tray_loop(
 
     #[cfg(not(windows))]
     {
-        while let Ok(event) = rx.recv() {
-            if handle_menu_event(
-                &event.id,
-                &open_id,
-                &launch_id,
-                &toggle_id,
-                &update_id,
-                &quit_id,
-                &state,
-                &shutdown,
-            ) {
+        loop {
+            if state.is_shutting_down() {
                 break;
             }
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(event) => {
+                    if handle_menu_event(
+                        &event.id,
+                        &open_id,
+                        &launch_id,
+                        &toggle_id,
+                        &update_id,
+                        &quit_id,
+                        &state,
+                    ) {
+                        quit_requested = true;
+                        break;
+                    }
+                }
+                Err(crossbeam_or_timeout) => {
+                    if format!("{crossbeam_or_timeout:?}").contains("Disconnected") {
+                        break;
+                    }
+                }
+            }
         }
+    }
+
+    // Explicitly remove the OS tray icon BEFORE notifying shutdown so the main process cannot
+    // exit and leave behind a ghost icon.
+    drop(tray);
+    if quit_requested {
+        state.request_shutdown();
+        shutdown.notify_waiters();
     }
 
     Ok(())
@@ -165,7 +199,6 @@ fn handle_menu_event(
     update_id: &tray_icon::menu::MenuId,
     quit_id: &tray_icon::menu::MenuId,
     state: &Arc<AppState>,
-    shutdown: &Arc<Notify>,
 ) -> bool {
     if clicked == open_id {
         let url = state.issue_auth_url();
@@ -191,7 +224,6 @@ fn handle_menu_event(
         let url = format!("{}#settings", state.issue_auth_url());
         let _ = open::that(url);
     } else if clicked == quit_id {
-        shutdown.notify_waiters();
         return true;
     }
     false

@@ -200,7 +200,7 @@ fn detect_status_inner(
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
-    launch_with_proxy_options(explicit_resources, proxy_url, None, None)
+    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None).map(|r| r.executable)
 }
 
 /// Persist the latest bridge launch PID & CDP port so restarts can seamlessly re-attach.
@@ -422,19 +422,6 @@ pub fn inspect_process_cdp_port(pid: u32) -> Option<u16> {
         let _ = pid;
         None
     }
-}
-
-/// Launch Antigravity Desktop silently with proxy env vars, optional logs, and optional loopback CDP port.
-///
-/// # Errors
-/// Returns [`BridgeError::Antigravity`] if launching Antigravity fails.
-pub fn launch_with_proxy_options(
-    explicit_resources: Option<&str>,
-    proxy_url: &str,
-    logs: Option<Arc<RuntimeLog>>,
-    cdp_port: Option<u16>,
-) -> Result<String> {
-    launch_with_proxy_detailed(explicit_resources, proxy_url, logs, cdp_port).map(|r| r.executable)
 }
 
 /// Launch Antigravity Desktop silently and return both executable path and child PID.
@@ -997,7 +984,8 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
 
         let mut wsl_shutdown_ran = false;
         let wsl_exe = default_wsl_exe_path();
-        if shutdown_wsl
+        if !already_enabled
+            && shutdown_wsl
             && wsl_exe.is_file()
             && let Ok(mut child) = Command::new(&wsl_exe)
                 .arg("--shutdown")

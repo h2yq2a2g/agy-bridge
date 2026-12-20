@@ -58,6 +58,7 @@ pub struct TrafficStats {
 #[derive(Default)]
 struct Inner {
     next_id: u64,
+    last_request_ms: Option<u64>,
     events: VecDeque<TrafficEvent>,
     stats: TrafficStats,
     native_models: BTreeMap<String, ObservedNativeModel>,
@@ -142,6 +143,7 @@ impl TrafficLog {
         };
         guard.next_id += 1;
         let id = guard.next_id;
+        guard.last_request_ms = Some(now_ms);
         guard.stats.total_requests += 1;
         if target_kind == "remote" {
             guard.stats.remote_requests += 1;
@@ -305,14 +307,10 @@ impl TrafficLog {
     }
 
     /// Timestamp (`ms` since UNIX epoch) of the most recently recorded proxy request, if any.
+    /// Preserved across [`Self::clear`] so clearing Activity never disrupts live hook detection.
     #[must_use]
     pub fn last_request_ms(&self) -> Option<u64> {
-        self.inner
-            .lock()
-            .ok()?
-            .events
-            .front()
-            .map(|e| e.timestamp_ms)
+        self.inner.lock().ok()?.last_request_ms
     }
 }
 

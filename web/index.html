@@ -28,7 +28,7 @@
           <button type="button" class="seg-btn lang-btn is-remote" data-lang="en">EN</button>
           <button type="button" class="seg-btn lang-btn" data-lang="vi">VI</button>
         </div>
-        <div class="segmented" role="group" aria-label="Default routing mode" id="master-mode-group">
+        <div class="segmented" role="group" aria-label="Default routing mode">
           <button type="button" class="seg-btn" id="mode-remote" data-mode="remote" data-i18n="mode.remote">Remote</button>
           <button type="button" class="seg-btn" id="mode-account" data-mode="account" data-i18n="mode.account">Account</button>
         </div>
@@ -64,7 +64,7 @@
 
     <div id="proxy-bypass-banner" class="notice notice-danger hidden" role="alert">
       <div class="notice-row">
-        <span id="proxy-bypass-text" data-i18n="banner.proxyBypass">Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).</span>
+        <span data-i18n="banner.proxyBypass">Antigravity appears to be calling Google directly and bypassing agy-bridge (e.g. after an auto-update).</span>
         <button type="button" class="btn btn-primary btn-sm" id="btn-relaunch-bypass" data-i18n="action.relaunch">Relaunch Antigravity</button>
       </div>
     </div>
@@ -165,7 +165,7 @@
         </div>
       </div>
 
-      <div id="routing-quickbar" class="toolbar-strip">
+      <div class="toolbar-strip">
         <div class="inline-actions">
           <button type="button" class="btn btn-primary btn-sm" id="btn-auto-all-remote" data-i18n="routing.autoAllRemote">100% Remote (Auto)</button>
           <span class="badge badge-neutral hidden" id="routing-coverage-badge"></span>
@@ -223,7 +223,7 @@
       </div>
 
       <!-- Progressive Disclosure: Custom Rules -->
-      <details class="disclosure spacer-top" id="advanced-routing-details">
+      <details class="disclosure spacer-top">
         <summary class="disclosure-summary">
           <div class="disclosure-title">
             <span data-i18n="adv.title">Custom Rules &amp; Overrides</span>
@@ -345,7 +345,7 @@
         </div>
       </div>
 
-      <div id="ext-quick-bar" class="toolbar-strip">
+      <div class="toolbar-strip">
         <div class="inline-actions">
           <div class="segmented" role="group" aria-label="Filter model status">
             <button type="button" class="seg-btn ext-state-btn is-remote" data-state="all" data-i18n="ext.filterAll">All</button>
@@ -401,11 +401,11 @@
           </label>
           <label class="field">
             <span data-i18n="ext.f.contextWindow">Context Window (tokens)</span>
-            <input type="number" id="nm-context" class="mono" min="4096" max="10000000" step="1000" value="200000" list="context-window-presets" required />
+            <input type="number" id="nm-context" class="mono" min="4096" max="10000000" step="1" value="200000" list="context-window-presets" required />
           </label>
           <label class="field">
             <span data-i18n="ext.f.maxOutput">Max Output (tokens)</span>
-            <input type="number" id="nm-max-output" class="mono" min="256" max="1000000" step="1024" value="65536" list="max-output-presets" required />
+            <input type="number" id="nm-max-output" class="mono" min="256" max="1000000" step="1" value="65536" list="max-output-presets" required />
           </label>
         </div>
         <div class="form-actions">
@@ -415,7 +415,7 @@
       </form>
 
       <div class="card table-wrap">
-        <table class="data-table" id="models-table">
+        <table class="data-table">
           <thead>
             <tr>
               <th style="width:44px"><input type="checkbox" id="chk-toggle-all-models" title="Toggle all visible models" aria-label="Toggle all visible models" /></th>
@@ -494,7 +494,7 @@
         </div>
       </div>
 
-      <div class="card kv-card" id="agy-status-card">
+      <div class="card kv-card">
         <div class="kv-row"><span>Antigravity</span><span class="mono" id="st-agy-summary">—</span></div>
         <div class="kv-row"><span data-i18n="set.hookStatus">Hook Status</span><span class="mono" id="st-hook-status">—</span></div>
         <div class="kv-row"><span data-i18n="set.proxyConn">Bridge Connection</span><span class="mono" id="st-proxy-conn">—</span></div>
@@ -602,7 +602,7 @@
 
       <div class="card wallpaper-card">
         <div class="wp-top">
-          <div class="wp-preview" id="wp-preview">
+          <div class="wp-preview">
             <img id="wp-preview-img" class="hidden" alt="" />
             <video id="wp-preview-video" class="hidden" autoplay loop muted playsinline></video>
             <span id="wp-preview-empty" class="muted" data-i18n="wp.noImage">No media</span>
@@ -641,7 +641,7 @@
 
       <div class="card wallpaper-card">
         <div class="wp-top">
-          <div class="wp-preview mascot-preview" id="mascot-preview">
+          <div class="wp-preview mascot-preview">
             <img id="mascot-preview-img" class="hidden" alt="" />
             <video id="mascot-preview-video" class="hidden" autoplay loop muted playsinline></video>
             <span id="mascot-preview-empty" class="muted" data-i18n="fx.noMascot">No mascot</span>
@@ -720,7 +720,7 @@
         </div>
       </div>
 
-      <details class="disclosure spacer-top" id="advanced-settings-details">
+      <details class="disclosure spacer-top">
         <summary class="disclosure-summary">
           <div class="disclosure-title">
             <span data-i18n="set.advTitle">Advanced &amp; Bridge Settings</span>

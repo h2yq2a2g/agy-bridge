@@ -79,6 +79,7 @@ impl Drop for InFlightGuard<'_> {
 /// so silent background auto-updates wait for idle windows and never interrupt active chats.
 pub struct ActiveGenerationGuard {
     active: Arc<AtomicUsize>,
+    process_start: Instant,
     last_activity_ms: Arc<AtomicU64>,
     idle_notify: Arc<Notify>,
 }
@@ -86,37 +87,44 @@ pub struct ActiveGenerationGuard {
 impl Drop for ActiveGenerationGuard {
     fn drop(&mut self) {
         self.last_activity_ms
-            .store(current_epoch_ms(), Ordering::Release);
+            .store(monotonic_elapsed_ms(self.process_start), Ordering::Release);
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.idle_notify.notify_waiters();
         }
     }
 }
 
-fn current_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+fn monotonic_elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+#[derive(Debug, Clone)]
+struct SessionOriginRecord {
+    origin: String,
+    crossed: bool,
+    last_seen: Instant,
 }
 
 /// Shared application state accessed by proxy handlers, control-plane API, and tray menu.
 pub struct AppState {
     store: ConfigStore,
-    config_write_lock: std::sync::Mutex<()>,
+    config_write_lock: Mutex<()>,
     config: RwLock<Arc<BridgeConfig>>,
     prefer_cloud_code_prod: AtomicBool,
     slots: RwLock<SlotIndex>,
     catalog_icons: RwLock<LearnedIcons>,
     cached_native_catalog: RwLock<Option<(u64, Vec<u8>)>>,
     cached_load_code_assist: RwLock<Option<(u64, Vec<u8>)>>,
-    session_route_origins: RwLock<HashMap<String, (String, Instant)>>,
+    session_route_origins: RwLock<HashMap<String, SessionOriginRecord>>,
     sync_cooldown: RwLock<SyncCooldownState>,
     auto_sync_in_flight: AtomicBool,
     login_codes: RwLock<HashMap<String, Instant>>,
     sessions: RwLock<HashMap<String, Instant>>,
     bound_host: RwLock<String>,
     bound_port: AtomicU16,
+    server_ready_flag: AtomicBool,
     server_ready: Arc<Notify>,
     launch_in_flight: AtomicBool,
     live_monitor: RwLock<LiveMonitorSnapshot>,
@@ -127,7 +135,9 @@ pub struct AppState {
     wallpaper_media_token: String,
     wallpaper_notify: Arc<Notify>,
     require_auth: bool,
+    shutdown_flag: AtomicBool,
     shutdown: Arc<Notify>,
+    process_start: Instant,
     active_generations: Arc<AtomicUsize>,
     last_generation_activity_ms: Arc<AtomicU64>,
     generation_idle_notify: Arc<Notify>,
@@ -184,7 +194,7 @@ impl AppState {
         let saved_icons: LearnedIcons = load_json_file(store.data_dir(), CATALOG_ICONS_FILE);
         Ok(Self {
             store,
-            config_write_lock: std::sync::Mutex::new(()),
+            config_write_lock: Mutex::new(()),
             config: RwLock::new(Arc::new(cfg)),
             prefer_cloud_code_prod: AtomicBool::new(false),
             slots: RwLock::new(SlotIndex {
@@ -202,6 +212,7 @@ impl AppState {
             sessions: RwLock::new(HashMap::new()),
             bound_host: RwLock::new(bound_host),
             bound_port: AtomicU16::new(port),
+            server_ready_flag: AtomicBool::new(false),
             server_ready: Arc::new(Notify::new()),
             launch_in_flight: AtomicBool::new(false),
             live_monitor: RwLock::new(LiveMonitorSnapshot::default()),
@@ -212,7 +223,9 @@ impl AppState {
             wallpaper_media_token: random_hex(16),
             wallpaper_notify: Arc::new(Notify::new()),
             require_auth,
+            shutdown_flag: AtomicBool::new(false),
             shutdown,
+            process_start: Instant::now(),
             active_generations: Arc::new(AtomicUsize::new(0)),
             last_generation_activity_ms: Arc::new(AtomicU64::new(0)),
             generation_idle_notify: Arc::new(Notify::new()),
@@ -229,14 +242,38 @@ impl AppState {
         Arc::clone(&self.shutdown)
     }
 
+    /// Signal graceful shutdown to the HTTP server, background tasks, and OS tray thread.
+    pub fn request_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+
+    /// Return `true` once graceful shutdown has been requested.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    /// Wait until graceful shutdown is signaled without missing prior notifications.
+    pub async fn wait_shutdown(&self) {
+        let notified = self.shutdown.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
     /// Acquire an RAII guard for an in-flight model generation (including streaming SSE body).
     #[must_use]
     pub fn begin_generation(&self) -> ActiveGenerationGuard {
         self.active_generations.fetch_add(1, Ordering::AcqRel);
         self.last_generation_activity_ms
-            .store(current_epoch_ms(), Ordering::Release);
+            .store(monotonic_elapsed_ms(self.process_start), Ordering::Release);
         ActiveGenerationGuard {
             active: Arc::clone(&self.active_generations),
+            process_start: self.process_start,
             last_activity_ms: Arc::clone(&self.last_generation_activity_ms),
             idle_notify: Arc::clone(&self.generation_idle_notify),
         }
@@ -249,7 +286,7 @@ impl AppState {
     }
 
     /// Return `true` when zero generations are active and at least `quiet_window` has elapsed
-    /// since the last generation activity.
+    /// since the last generation activity (using a monotonic process clock).
     #[must_use]
     pub fn is_generation_idle(&self, quiet_window: Duration) -> bool {
         if self.active_generations.load(Ordering::Acquire) > 0 {
@@ -260,11 +297,11 @@ impl AppState {
             return true;
         }
         let quiet_ms = u64::try_from(quiet_window.as_millis()).unwrap_or(u64::MAX);
-        current_epoch_ms().saturating_sub(last) >= quiet_ms
+        monotonic_elapsed_ms(self.process_start).saturating_sub(last) >= quiet_ms
     }
 
     /// Wait until no generation streams are active for `quiet_window` consecutively, returning
-    /// `false` if `max_wait` expires or `shutdown` fires first.
+    /// `false` if `max_wait` expires or shutdown fires first.
     pub async fn wait_until_generation_idle(
         &self,
         quiet_window: Duration,
@@ -272,6 +309,9 @@ impl AppState {
     ) -> bool {
         let deadline = Instant::now() + max_wait;
         loop {
+            if self.is_shutting_down() {
+                return false;
+            }
             if self.is_generation_idle(quiet_window) {
                 return true;
             }
@@ -281,31 +321,43 @@ impl AppState {
             }
             let remaining_total = deadline.saturating_duration_since(now);
             if self.active_generations.load(Ordering::Acquire) > 0 {
+                // Register waiter BEFORE re-checking active_generations to prevent lost wakeups.
                 let notified = self.generation_idle_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_generations.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
                 tokio::select! {
                     biased;
-                    () = self.shutdown.notified() => return false,
+                    () = self.wait_shutdown() => return false,
                     () = notified => {}
                     () = tokio::time::sleep(remaining_total) => return false,
                 }
             } else {
                 let last = self.last_generation_activity_ms.load(Ordering::Acquire);
-                let quiet_ms = u64::try_from(quiet_window.as_millis()).unwrap_or(0);
-                let elapsed_ms = current_epoch_ms().saturating_sub(last);
+                let quiet_ms = u64::try_from(quiet_window.as_millis()).unwrap_or(u64::MAX);
+                let elapsed_ms = monotonic_elapsed_ms(self.process_start).saturating_sub(last);
                 let need = Duration::from_millis(quiet_ms.saturating_sub(elapsed_ms).max(50));
                 let sleep_for = need.min(remaining_total);
                 tokio::select! {
                     biased;
-                    () = self.shutdown.notified() => return false,
+                    () = self.wait_shutdown() => return false,
                     () = tokio::time::sleep(sleep_for) => {}
                 }
             }
         }
     }
 
-    /// Wait until the HTTP listener has bound to its local socket.
+    /// Wait until the HTTP listener has bound to its local socket without losing early readiness.
     pub async fn wait_ready(&self) {
-        self.server_ready.notified().await;
+        let notified = self.server_ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.server_ready_flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
     }
 
     /// O(1) lock-free-style snapshot of the current in-memory configuration.
@@ -882,13 +934,22 @@ impl AppState {
     }
 
     /// Record the raw placeholder slot IDs observed from upstream Google Cloud Code catalogs.
+    /// Clears any reclaimed native slots from `ever_assigned_slots` so Google-owned slots are
+    /// never falsely 503-blocked as synthetic after an account switch or offline fallback.
     pub fn set_native_upstream_slots(&self, slots: HashSet<String>) {
         if let Ok(mut guard) = self.slots.write() {
+            for native in &slots {
+                if !guard.catalog_slots.contains_key(native) {
+                    guard.ever_assigned_slots.remove(native);
+                }
+            }
             guard.native_upstream_slots = slots;
         }
     }
 
-    /// Resolve a placeholder slot and its synthetic/native classification under a single read lock.
+    /// Resolve a placeholder slot into `(raw_slot_target, ever_assigned, is_native_upstream)`
+    /// under a single read lock. `raw_slot_target` may carry an encoded thinking level
+    /// (`model_id::level`); callers should decode via [`crate::catalog::decode_slot_target`].
     #[must_use]
     pub fn resolve_slot_info(&self, requested: &str) -> (Option<String>, bool, bool) {
         let key = crate::routing::strip_models_prefix(requested).to_ascii_lowercase();
@@ -902,11 +963,13 @@ impl AppState {
         )
     }
 
-    /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its `CustomModelConfig::id`.
+    /// Resolve a placeholder slot (e.g. `MODEL_PLACEHOLDER_M334`) back to its base `CustomModelConfig::id`.
+    #[cfg(test)]
     #[must_use]
     pub fn resolve_catalog_slot(&self, requested: &str) -> Option<String> {
         let key = crate::routing::strip_models_prefix(requested).to_ascii_lowercase();
-        self.slots.read().ok()?.catalog_slots.get(&key).cloned()
+        let raw = self.slots.read().ok()?.catalog_slots.get(&key).cloned()?;
+        Some(crate::catalog::decode_slot_target(&raw).0.to_owned())
     }
 
     /// Snapshot persisted `iconDetails` tables learned from Google Cloud Code catalogs.
@@ -976,9 +1039,11 @@ impl AppState {
         (*stored_key == auth_key).then(|| bytes.clone())
     }
 
-    /// Track the last route origin (`"account"` or `"remote:<id>"`) for each session/conversation ID
-    /// and return `true` when this turn crosses a trust boundary (e.g., `account <-> remote` or
-    /// `remote:a -> remote:b`) so cross-account `thoughtSignature` and `fileUri` artifacts are scrubbed.
+    /// Track the route origin (`"account"` or `"remote:<id>"`) for each session/conversation ID
+    /// and return `true` whenever this conversation has crossed (or is crossing) a trust boundary
+    /// (`account <-> remote` or `remote:a -> remote:b`). Once a session becomes mixed-origin,
+    /// subsequent turns continue scrubbing historical cross-account `thoughtSignature` and
+    /// `googleapis.com` `fileUri` artifacts because Antigravity replays full conversation history.
     pub fn record_and_check_route_boundary(&self, session_keys: &[&str], target_origin: &str) -> bool {
         let clean_keys: Vec<&str> = session_keys
             .iter()
@@ -990,16 +1055,18 @@ impl AppState {
             return false;
         }
         let now = Instant::now();
-        // Shared read-lock fast path: steady-state turns on the same origin avoid write contention
+        // Shared read-lock fast path: steady-state single-origin turns avoid write contention
         // and heap allocations completely under 50+ concurrent streams.
         if let Ok(guard) = self.session_route_origins.read() {
-            let all_fresh_same = clean_keys.iter().all(|key| {
-                guard.get(*key).is_some_and(|(prev_origin, ts)| {
-                    prev_origin == target_origin
-                        && now.saturating_duration_since(*ts) < SESSION_ROUTE_REFRESH_INTERVAL
+            let all_fresh_pure_same = clean_keys.iter().all(|key| {
+                guard.get(*key).is_some_and(|rec| {
+                    !rec.crossed
+                        && rec.origin == target_origin
+                        && now.saturating_duration_since(rec.last_seen)
+                            < SESSION_ROUTE_REFRESH_INTERVAL
                 })
             });
-            if all_fresh_same {
+            if all_fresh_pure_same {
                 return false;
             }
         }
@@ -1007,11 +1074,15 @@ impl AppState {
             return false;
         };
         if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
-            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL);
+            guard.retain(|_, rec| {
+                now.saturating_duration_since(rec.last_seen) < SESSION_ROUTE_ORIGIN_TTL
+            });
             if guard.len() >= MAX_SESSION_ROUTE_ORIGINS {
                 let drop_count = MAX_SESSION_ROUTE_ORIGINS / 4;
-                let mut entries: Vec<(String, Instant)> =
-                    guard.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+                let mut entries: Vec<(String, Instant)> = guard
+                    .iter()
+                    .map(|(k, rec)| (k.clone(), rec.last_seen))
+                    .collect();
                 entries.sort_by_key(|(_, ts)| *ts);
                 for (k, _) in entries.into_iter().take(drop_count) {
                     guard.remove(&k);
@@ -1020,22 +1091,35 @@ impl AppState {
         }
         let mut crossed = false;
         for key in &clean_keys {
-            if let Some((prev_origin, ts)) = guard.get(*key)
-                && now.saturating_duration_since(*ts) < SESSION_ROUTE_ORIGIN_TTL
-                && prev_origin != target_origin
+            if let Some(rec) = guard.get(*key)
+                && now.saturating_duration_since(rec.last_seen) < SESSION_ROUTE_ORIGIN_TTL
+                && (rec.crossed || rec.origin != target_origin)
             {
                 crossed = true;
             }
         }
         for key in clean_keys {
-            if let Some((prev_origin, ts)) = guard.get_mut(key) {
-                if prev_origin != target_origin {
-                    prev_origin.clear();
-                    prev_origin.push_str(target_origin);
+            if let Some(rec) = guard.get_mut(key) {
+                let stale = now.saturating_duration_since(rec.last_seen) >= SESSION_ROUTE_ORIGIN_TTL;
+                if stale {
+                    rec.origin.clear();
+                    rec.origin.push_str(target_origin);
+                    rec.crossed = crossed;
+                } else if crossed || rec.origin != target_origin {
+                    rec.crossed = true;
+                    rec.origin.clear();
+                    rec.origin.push_str(target_origin);
                 }
-                *ts = now;
+                rec.last_seen = now;
             } else {
-                guard.insert(key.to_owned(), (target_origin.to_owned(), now));
+                guard.insert(
+                    key.to_owned(),
+                    SessionOriginRecord {
+                        origin: target_origin.to_owned(),
+                        crossed,
+                        last_seen: now,
+                    },
+                );
             }
         }
         crossed
@@ -1297,6 +1381,7 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
+    state.server_ready_flag.store(true, Ordering::Release);
     state.server_ready.notify_waiters();
     state.trigger_auto_sync("startup");
 
@@ -1306,12 +1391,17 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
         "agy-bridge listening"
     );
 
+    let shutdown_state = Arc::clone(&state);
     let router = build_router(state);
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {
-                _ = shutdown.notified() => {}
-                _ = tokio::signal::ctrl_c() => {}
+                _ = shutdown.notified() => {
+                    shutdown_state.request_shutdown();
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    shutdown_state.request_shutdown();
+                }
             }
         })
         .await?;

@@ -29,7 +29,10 @@ pub enum RouteDecision {
 pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: bool) -> RouteDecision {
     let normalized = strip_models_prefix(requested_model);
 
-    // 1. Direct match against an enabled custom model (by ID, catalog slug, or placeholder enum).
+    // 1. Direct match against a configured custom model (by ID or catalog slug, including virtual
+    //    thinking-level slugs). If the requested ID matches a configured custom model that is
+    //    currently disabled or whose remote is offline, return Account immediately so synthetic
+    //    requests fail closed with 503 instead of leaking into wildcard/WebSearch rules.
     if let Some(model) = match_direct_custom_model(cfg, normalized) {
         let chain = build_fallback_chain(cfg, model);
         if !chain.is_empty() {
@@ -38,6 +41,10 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
                 matched_rule: None,
             };
         }
+        return RouteDecision::Account { matched_rule: None };
+    }
+    if matches_any_configured_custom_model(cfg, normalized) {
+        return RouteDecision::Account { matched_rule: None };
     }
 
     // 2. Master Account switch bypasses all native intercept rules instantly.
@@ -146,7 +153,7 @@ pub fn has_enabled_exact_rule(cfg: &BridgeConfig, native_id: &str) -> bool {
 /// Classify how `decision` matched `native_id`: `"exact"`, `"manual"`, `"fallback"`, or `"account"`.
 #[must_use]
 pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &RouteDecision) -> &'static str {
-    let RouteDecision::Remote { matched_rule, .. } = decision else {
+    let RouteDecision::Remote { chain, matched_rule } = decision else {
         return "account";
     };
     if let Some(exact_rule) = cfg.rules.iter().find(|r| {
@@ -174,7 +181,13 @@ pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &Rou
             "fallback"
         };
     }
-    if matched_rule.is_none() || matched_rule.as_deref() == Some("auto-map") {
+    if matched_rule.is_none()
+        || matched_rule.as_deref() == Some("auto-map")
+        || chain.first().is_some_and(|c| {
+            strip_models_prefix(&c.model.upstream_model)
+                .eq_ignore_ascii_case(strip_models_prefix(native_id))
+        })
+    {
         "exact"
     } else {
         "fallback"
@@ -378,6 +391,9 @@ fn pick_auto_remote_fallback<'a>(
         }
         .or_else(|| find_image_candidate(&candidates, |_| true));
     }
+    if is_non_text_model(&native_lower) {
+        return None;
+    }
 
     let wants_lite = native_lower.contains("lite") || native_lower.starts_with("tab_");
 
@@ -390,21 +406,51 @@ fn pick_auto_remote_fallback<'a>(
             .or_else(|| find_text_candidate(&candidates, |u| u.contains("flash")))
     }
     .or_else(|| find_text_candidate(&candidates, |_| true))
-    .or_else(|| Some(candidates[0].0))
+}
+
+fn matches_custom_model_identifier(m: &CustomModelConfig, normalized: &str, may_be_slug: bool) -> bool {
+    let id_clean = strip_models_prefix(&m.id);
+    if id_clean.eq_ignore_ascii_case(normalized) {
+        return true;
+    }
+    if !may_be_slug {
+        return false;
+    }
+    let slug = catalog_slug(m);
+    if slug.eq_ignore_ascii_case(normalized) {
+        return true;
+    }
+    // Also match virtual thinking-level slugs (`custom-<group>-<level>`) synthesized from metadata.
+    if m.thinking_levels.len() >= 2
+        && let Some((req_prefix, meta)) = crate::catalog::parse_slug_effort(normalized)
+        && m.thinking_levels
+            .iter()
+            .any(|lvl| lvl.eq_ignore_ascii_case(meta.suffix))
+    {
+        let group_key = crate::catalog::resolved_effort_group_slug(m, &slug);
+        if group_key.eq_ignore_ascii_case(req_prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_direct_custom_model<'a>(cfg: &'a BridgeConfig, normalized: &str) -> Option<&'a CustomModelConfig> {
     let may_be_slug = normalized
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("custom-"));
-    cfg.models.iter().find(|m| {
-        if !m.enabled {
-            return false;
-        }
-        let id_clean = strip_models_prefix(&m.id);
-        id_clean.eq_ignore_ascii_case(normalized)
-            || (may_be_slug && catalog_slug(m).eq_ignore_ascii_case(normalized))
-    })
+    cfg.models
+        .iter()
+        .find(|m| m.enabled && matches_custom_model_identifier(m, normalized, may_be_slug))
+}
+
+fn matches_any_configured_custom_model(cfg: &BridgeConfig, normalized: &str) -> bool {
+    let may_be_slug = normalized
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("custom-"));
+    cfg.models
+        .iter()
+        .any(|m| matches_custom_model_identifier(m, normalized, may_be_slug))
 }
 
 /// Build an ordered deduplicated chain `[primary, ...fallbacks]` of enabled model + remote pairs.
@@ -456,7 +502,7 @@ pub fn rule_specificity(selector: &str, patterns_csv: &str) -> u8 {
         }
         let rank = if !pattern.contains('*') {
             u8::from(target == pattern) * 3
-        } else if pattern == "*" {
+        } else if pattern.bytes().all(|b| b == b'*') {
             1
         } else if glob_match(&pattern, &target) {
             2

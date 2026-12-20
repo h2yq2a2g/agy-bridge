@@ -178,7 +178,7 @@ pub fn normalize_thinking_levels<S: AsRef<str>>(raw: &[S]) -> Vec<String> {
             "low" => Some(1),
             "medium" => Some(2),
             "high" => Some(3),
-            "xhigh" | "extra_high" | "extra high" => Some(4),
+            "xhigh" | "extra_high" | "extra-high" | "extra high" => Some(4),
             "max" => Some(5),
             _ => None,
         };
@@ -306,31 +306,23 @@ pub struct BridgeConfig {
     pub server: ServerConfig,
     pub master_mode: MasterMode,
     /// Automatically map any native Antigravity model ID 1:1 to a matching enabled remote model.
-    #[serde(default = "default_true")]
     pub auto_map_native: bool,
     /// Hide background/internal models (`*flash-lite*`, `tab_*`, `*-sonar`, etc.) from the native picker.
-    #[serde(default = "default_true")]
     pub hide_background_in_picker: bool,
     /// Hide remote models from the picker when they duplicate a native catalog model that auto-maps to them.
-    #[serde(default = "default_true")]
     pub hide_mapped_duplicates_in_picker: bool,
     /// Prefer the Remote catalog over Google's by hiding unmatched Google-only chat models in Remote mode.
-    #[serde(default = "default_true")]
     pub mirror_remote_catalog: bool,
     /// Group custom effort variants (`-low/-medium/-high/-xhigh/-max`) into native `groupedModels` submenus.
     pub group_thinking_levels: bool,
     /// Automatically re-launch an unhooked running Antigravity Desktop instance via agy-bridge.
-    #[serde(default = "default_true")]
     pub auto_hook_antigravity: bool,
     /// Automatically download, verify, and silently install new releases in the background on installed Windows builds.
-    #[serde(default = "default_true")]
     pub auto_update: bool,
     /// Optional explicit path to Antigravity Desktop installation or `resources` directory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_resources: Option<String>,
-    #[serde(default)]
     pub wallpaper: WallpaperConfig,
-    #[serde(default)]
     pub chat_effects: ChatEffectsConfig,
     pub remotes: Vec<RemoteConfig>,
     pub models: Vec<CustomModelConfig>,
@@ -709,7 +701,10 @@ impl ConfigStore {
         }
         #[cfg(not(unix))]
         {
-            fs::write(&tmp_path, format!("{json}\n"))?;
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(format!("{json}\n").as_bytes())?;
+            let _ = file.sync_all();
         }
         if let Err(err) = fs::rename(&tmp_path, &self.config_path) {
             let _ = fs::remove_file(&tmp_path);

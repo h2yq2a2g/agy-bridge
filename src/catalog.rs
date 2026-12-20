@@ -10,7 +10,7 @@ use crate::routing::rule_specificity;
 
 // Antigravity v2.39.0 defines MODEL_PLACEHOLDER_M0..M1650 (highest internal code ref: M737).
 // Keep legacy M334..M365 first for backward compatibility, then spill into clean M800..M1650 (883 slots).
-const PLACEHOLDER_RANGES: &[(u32, u32)] = &[(334, 365), (800, 1650)];
+pub(crate) const PLACEHOLDER_RANGES: &[(u32, u32)] = &[(334, 365), (800, 1650)];
 
 struct VariantEntry<'a> {
     model: &'a CustomModelConfig,
@@ -126,12 +126,22 @@ pub fn decode_slot_target(raw: &str) -> (&str, Option<&str>) {
 }
 
 fn resolve_thinking_level_metas(levels: &[String]) -> Vec<EffortMeta> {
-    let mut metas: Vec<EffortMeta> = crate::config::normalize_thinking_levels(levels)
+    crate::config::normalize_thinking_levels(levels)
         .into_iter()
         .filter_map(|lvl| effort_meta_by_suffix(&lvl))
-        .collect();
-    metas.sort_by_key(|m| m.order);
-    metas
+        .collect()
+}
+
+/// Resolve the `groupedModels` key for `model` (sanitizing an optional explicit `effort_group`
+/// first so punctuation-only inputs never produce an empty `"custom-"` prefix).
+#[must_use]
+pub(crate) fn resolved_effort_group_slug(model: &CustomModelConfig, fallback_prefix: &str) -> String {
+    model
+        .effort_group
+        .as_deref()
+        .map(sanitize_part)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| fallback_prefix.to_owned(), |g| format!("custom-{g}"))
 }
 
 /// Compute a deterministic, URL-safe catalog slug for a custom model.
@@ -148,11 +158,7 @@ pub fn parse_slug_effort(slug: &str) -> Option<(&str, EffortMeta)> {
     if prefix.is_empty() {
         return None;
     }
-    let lower = tail.to_ascii_lowercase();
-    EFFORT_LEVELS
-        .iter()
-        .find(|(k, _)| *k == lower)
-        .map(|(_, meta)| (prefix, *meta))
+    effort_meta_by_suffix(tail).map(|meta| (prefix, meta))
 }
 
 /// Strip a trailing effort parenthetical like `(High)` or `(Extra High)` from a display label.
@@ -281,17 +287,17 @@ fn has_matching_remote_rule(cfg: &BridgeConfig, model_id: &str) -> bool {
             r.enabled
                 && r.kind == RuleKind::ModelPattern
                 && r.target == RouteTarget::Remote
-                && r.target_model_id.is_some()
                 && rule_specificity(model_id, &r.pattern) >= 2
         })
 }
 
 fn has_enabled_role(cfg: &BridgeConfig, role: NativeRole) -> bool {
-    cfg.models.iter().any(|m| {
-        m.enabled
-            && m.native_roles.contains(&role)
-            && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
-    })
+    cfg.master_mode == MasterMode::Remote
+        && cfg.models.iter().any(|m| {
+            m.enabled
+                && m.native_roles.contains(&role)
+                && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
+        })
 }
 
 const CHECKPOINTER_EXPERIMENT_KEY: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER";
@@ -317,7 +323,7 @@ fn effective_model_max_tokens(context_window: u32, max_output_tokens: u32) -> u3
 }
 
 fn format_context_tier_label(tokens: u32) -> String {
-    if tokens >= 1_000_000 {
+    if tokens >= 999_500 {
         if tokens.is_multiple_of(1_048_576) {
             return format!("{}M", tokens / 1_048_576);
         }
@@ -335,7 +341,7 @@ fn format_context_tier_label(tokens: u32) -> String {
     }
 }
 
-/// Build Antigravity `context-window-options` presets for large-context models (`> 256K`),
+/// Build Antigravity `context-window-options` presets for large-context models (`>= 296K`),
 /// returning `(name, tier_tokens, description, expensive)` tuples.
 ///
 /// Antigravity's `model_config.ContextWindowOptions` skips `"Default"` and keeps only non-empty
@@ -346,10 +352,6 @@ fn build_context_window_presets(context_window: u32) -> Vec<(String, u32, String
         (500_000, "500K", "Up to 500K context window", false),
         (1_000_000, "1M", "Up to 1M context window", true),
     ];
-
-    if context_window <= 256_000 {
-        return Vec::new();
-    }
 
     let mut presets: Vec<(String, u32, String, bool)> = Vec::new();
     for &(tier_tokens, label, desc, expensive) in STEP_DOWN_TIERS {
@@ -374,9 +376,6 @@ fn build_context_window_presets(context_window: u32) -> Vec<(String, u32, String
         ));
     }
 
-    if presets.len() < 2 {
-        presets.clear();
-    }
     presets
 }
 
@@ -529,8 +528,6 @@ fn build_synthetic_model_entry(
         "model": slot,
         "displayName": display_name,
         "recommended": recommended,
-        "maxTokens": context_window,
-        "maxOutputTokens": max_output_tokens,
         "supportsImages": supports_images,
         "supportsThinking": supports_thinking,
         "supportsThoughtCirculation": supports_thinking,
@@ -846,6 +843,7 @@ fn learn_google_icons(models_obj: &Map<String, Value>) -> LearnedIcons {
 }
 
 /// Inject enabled picker models and optional `groupedModels` submenus into `/v1internal:fetchAvailableModels`.
+#[cfg(test)]
 pub fn merge_catalog(doc: &mut Value, cfg: &BridgeConfig) -> HashMap<String, String> {
     merge_catalog_with_icons(doc, cfg, None, None).0
 }
@@ -927,9 +925,14 @@ pub fn merge_catalog_with_icons(
         if !m.show_in_picker && !has_native_role && !is_worker {
             continue;
         }
-        if cfg.hide_mapped_duplicates_in_picker
+        if cfg.master_mode == MasterMode::Remote
+            && cfg.hide_mapped_duplicates_in_picker
             && cfg.auto_map_native
             && let Some(native_key) = native_model_keys.get(&norm)
+            && matches!(
+                crate::routing::resolve_route(cfg, &norm, false),
+                crate::routing::RouteDecision::Remote { .. }
+            )
         {
             // Keep the native entry deduplicated, but promote it into agentModelSorts when opted into
             // Orchestrator/Executor so Antigravity's role dropdowns actually list it.
@@ -970,23 +973,13 @@ pub fn merge_catalog_with_icons(
 
     let mut explicit_effort_groups: HashSet<String> = HashSet::new();
     for model in &picker_models {
-        let norm = model
-            .upstream_model
-            .trim()
-            .trim_start_matches("models/")
-            .to_ascii_lowercase();
+        let norm = crate::routing::strip_models_prefix(&model.upstream_model).to_ascii_lowercase();
         if is_native_orchestrator_id(&norm) || is_native_worker_id(&norm) {
             continue;
         }
         let slug = catalog_slug(model);
         if let Some((prefix, _)) = parse_slug_effort(&slug) {
-            let group_key = model
-                .effort_group
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| prefix.to_owned(), |g| format!("custom-{}", sanitize_part(g)));
-            explicit_effort_groups.insert(group_key);
+            explicit_effort_groups.insert(resolved_effort_group_slug(model, prefix));
         }
     }
 
@@ -1001,12 +994,9 @@ pub fn merge_catalog_with_icons(
     }
 
     let mut planned: Vec<PlannedPickerEntry<'_>> = Vec::with_capacity(picker_models.len());
+    let mut seen_planned_slugs: HashSet<String> = HashSet::with_capacity(picker_models.len());
     for model in &picker_models {
-        let norm = model
-            .upstream_model
-            .trim()
-            .trim_start_matches("models/")
-            .to_ascii_lowercase();
+        let norm = crate::routing::strip_models_prefix(&model.upstream_model).to_ascii_lowercase();
         let is_orch = is_native_orchestrator_id(&norm);
         let is_worker = is_native_worker_id(&norm);
         let is_agent_native = is_orch || is_worker;
@@ -1016,12 +1006,7 @@ pub fn merge_catalog_with_icons(
             catalog_slug(model)
         };
 
-        let virtual_group_key = model
-            .effort_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| base_slug.clone(), |g| format!("custom-{}", sanitize_part(g)));
+        let virtual_group_key = resolved_effort_group_slug(model, &base_slug);
         let virtual_metas = if cfg.group_thinking_levels
             && !is_agent_native
             && parse_slug_effort(&base_slug).is_none()
@@ -1034,23 +1019,40 @@ pub fn merge_catalog_with_icons(
 
         if virtual_metas.len() >= 2 {
             for meta in virtual_metas {
+                let slug = format!("{virtual_group_key}-{}", meta.suffix);
+                if !seen_planned_slugs.insert(slug.clone()) {
+                    continue;
+                }
                 planned.push(PlannedPickerEntry {
                     model,
                     norm: norm.clone(),
-                    is_worker,
+                    is_worker: false,
                     is_agent_native: false,
-                    slug: format!("{virtual_group_key}-{}", meta.suffix),
+                    slug,
                     slot_target: encode_slot_target(&model.id, Some(meta.suffix)),
                     virtual_effort: Some((virtual_group_key.clone(), meta)),
                 });
             }
         } else {
+            // When an explicit effort variant sets `effort_group`, align the published `models`
+            // key with `{group_key}-{suffix}` so Antigravity's `groupedModels` lookup finds it.
+            let final_slug = if !is_agent_native
+                && let Some((prefix, meta)) = parse_slug_effort(&base_slug)
+            {
+                let group_key = resolved_effort_group_slug(model, prefix);
+                format!("{group_key}-{}", meta.suffix)
+            } else {
+                base_slug
+            };
+            if !seen_planned_slugs.insert(final_slug.clone()) {
+                continue;
+            }
             planned.push(PlannedPickerEntry {
                 model,
                 norm,
                 is_worker,
                 is_agent_native,
-                slug: base_slug,
+                slug: final_slug,
                 slot_target: model.id.clone(),
                 virtual_effort: None,
             });
@@ -1095,15 +1097,8 @@ pub fn merge_catalog_with_icons(
         } else if item.is_agent_native {
             None
         } else {
-            parse_slug_effort(&item.slug).map(|(prefix, meta)| {
-                let group_key = model
-                    .effort_group
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| prefix.to_owned(), |g| format!("custom-{}", sanitize_part(g)));
-                (group_key, meta)
-            })
+            parse_slug_effort(&item.slug)
+                .map(|(prefix, meta)| (resolved_effort_group_slug(model, prefix), meta))
         };
 
         let mut display = model.display_name.trim().to_owned();
@@ -1122,7 +1117,13 @@ pub fn merge_catalog_with_icons(
             display = format!("{base} ({})", meta.display_name);
         }
         if !item.is_agent_native && used_labels.contains(&display.to_ascii_lowercase()) {
-            display = format!("{display} (Remote)");
+            let base_disp = display.clone();
+            display = format!("{base_disp} (Remote)");
+            let mut dup_idx = 2u32;
+            while used_labels.contains(&display.to_ascii_lowercase()) {
+                display = format!("{base_disp} (Remote #{dup_idx})");
+                dup_idx += 1;
+            }
         }
         used_labels.insert(display.to_ascii_lowercase());
 
@@ -1314,6 +1315,7 @@ pub fn is_remote_mirror_active(cfg: &BridgeConfig) -> bool {
 
 /// Return `true` when `mirror_remote_catalog` hides a Google-only chat model from Antigravity's
 /// picker because no enabled remote provides an exact 1:1 match and no manual/Account override applies.
+#[cfg(test)]
 #[must_use]
 pub fn is_hidden_by_remote_mirror(cfg: &BridgeConfig, model_id: &str) -> bool {
     is_hidden_by_remote_mirror_prechecked(cfg, model_id, is_remote_mirror_active(cfg))
@@ -1657,26 +1659,47 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
         }
     };
 
+    let explicit_effort_groups: HashSet<String> = cfg
+        .models
+        .iter()
+        .filter(|m| {
+            m.enabled
+                && enabled_remotes.contains(m.remote_id.as_str())
+                && !is_disabled_model_id(&m.id)
+                && !is_disabled_model_id(&m.upstream_model)
+        })
+        .filter_map(|m| {
+            let norm = crate::routing::strip_models_prefix(&m.upstream_model).to_ascii_lowercase();
+            if is_native_orchestrator_id(&norm) || is_native_worker_id(&norm) {
+                return None;
+            }
+            let slug = catalog_slug(m);
+            parse_slug_effort(&slug).map(|(prefix, _)| resolved_effort_group_slug(m, prefix))
+        })
+        .collect();
+
     let push_model_role_ids =
         |target: &mut Vec<String>, seen: &mut HashSet<String>, model: &CustomModelConfig| {
+            if is_disabled_model_id(&model.id) || is_disabled_model_id(&model.upstream_model) {
+                return;
+            }
             let slug = catalog_slug(model);
-            let native_id = model.upstream_model.trim().trim_start_matches("models/");
+            let native_id = crate::routing::strip_models_prefix(&model.upstream_model);
+            let is_agent_native =
+                is_native_orchestrator_id(native_id) || is_native_worker_id(native_id);
             push_ids(target, seen, &slug);
             if !native_id.is_empty() {
                 push_ids(target, seen, native_id);
             }
-            if cfg.group_thinking_levels && parse_slug_effort(&slug).is_none() {
-                let virtual_metas = resolve_thinking_level_metas(&model.thinking_levels);
-                if virtual_metas.len() >= 2 {
-                    let group_key = model
-                        .effort_group
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map_or_else(|| slug.clone(), |g| format!("custom-{}", sanitize_part(g)));
-                    push_ids(target, seen, &group_key);
-                    for meta in virtual_metas {
-                        push_ids(target, seen, &format!("{group_key}-{}", meta.suffix));
+            if cfg.group_thinking_levels && !is_agent_native && parse_slug_effort(&slug).is_none() {
+                let group_key = resolved_effort_group_slug(model, &slug);
+                if !explicit_effort_groups.contains(&group_key) {
+                    let virtual_metas = resolve_thinking_level_metas(&model.thinking_levels);
+                    if virtual_metas.len() >= 2 {
+                        push_ids(target, seen, &group_key);
+                        for meta in virtual_metas {
+                            push_ids(target, seen, &format!("{group_key}-{}", meta.suffix));
+                        }
                     }
                 }
             }
@@ -1789,8 +1812,10 @@ fn patch_flags_array(
                 found_selection = true;
                 let key = if obj.contains_key("bool_value") {
                     "bool_value"
-                } else {
+                } else if obj.contains_key("boolValue") {
                     "boolValue"
+                } else {
+                    bool_key
                 };
                 if obj.get(key).and_then(Value::as_bool) != Some(true) {
                     obj.insert(key.to_owned(), Value::Bool(true));
@@ -1804,13 +1829,14 @@ fn patch_flags_array(
                 } else if obj.get("string_value").and_then(Value::as_str).is_some() {
                     "string_value"
                 } else {
-                    continue;
+                    str_key
                 };
-                let Some(raw) = obj.get(value_key).and_then(Value::as_str) else {
-                    continue;
-                };
-                let Ok(mut decoded) = serde_json::from_str::<Value>(raw) else {
-                    continue;
+                let mut decoded = match obj.get(value_key).and_then(Value::as_str) {
+                    Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
+                        Ok(v) if v.is_object() => v,
+                        _ => continue,
+                    },
+                    _ => json!({ "orchestrators": [], "executors": [] }),
                 };
                 let Some(role_map) = decoded.as_object_mut() else {
                     continue;

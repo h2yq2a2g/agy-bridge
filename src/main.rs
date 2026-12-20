@@ -129,9 +129,11 @@ async fn main() -> anyhow::Result<()> {
             updater::spawn_background_checks(Arc::clone(&state));
             state.spawn_antigravity_monitor();
 
-            if !no_tray {
-                tray::spawn_tray(Arc::clone(&state), Arc::clone(&shutdown));
-            }
+            let tray_handle = if !no_tray {
+                tray::spawn_tray(Arc::clone(&state), Arc::clone(&shutdown))
+            } else {
+                None
+            };
 
             if open_browser {
                 let open_state = Arc::clone(&state);
@@ -157,7 +159,18 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
 
-            serve(state, shutdown).await
+            let serve_res = serve(Arc::clone(&state), shutdown).await;
+            state.request_shutdown();
+            if let Some(handle) = tray_handle {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = handle.join();
+                    }),
+                )
+                .await;
+            }
+            serve_res
         }
     }
 }

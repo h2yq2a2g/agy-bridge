@@ -190,6 +190,14 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     }
 
     if path.starts_with("/v1beta/") || path.starts_with("/v1/") {
+        if path_has_synthetic_model(&state, path)
+            || (method == Method::POST && body_has_synthetic_model(&state, &body_bytes))
+        {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "custom remote model is not forwarded to native Google Gemini API",
+            );
+        }
         return passthrough_upstreams(
             &state,
             &method,
@@ -251,23 +259,11 @@ async fn handle_cloud_code_catalog(
     let raw = match read_decompressed(resp).await {
         Ok(b) => b,
         Err(err) => {
-            if let Some(cached) = state.cached_native_catalog(auth_key)
-                && let Ok(mut doc) = serde_json::from_slice::<Value>(&cached)
+            if state.cached_native_catalog(auth_key).is_some()
+                || cfg.master_mode == crate::config::MasterMode::Remote
             {
-                warn!(error = %err, "catalog decode failed, serving cached catalog + remote models");
-                let cached_icons = state.catalog_icons();
-                let saved_slots = state.catalog_slots();
-                let (slots, _) = merge_catalog_with_icons(&mut doc, &cfg, Some(&cached_icons), Some(&saved_slots));
-                state.set_catalog_slots(slots);
-                return cached_json_response(
-                    &state,
-                    method,
-                    path_and_query,
-                    "catalog",
-                    "cached_catalog",
-                    started,
-                    serde_json::to_vec(&doc).unwrap_or(cached),
-                );
+                warn!(error = %err, "catalog decode failed, serving cached/remote fallback");
+                return fallback_catalog_response(&state, &cfg, auth_key, method, path_and_query, started);
             }
             return json_error(StatusCode::BAD_GATEWAY, &format!("catalog decode failed: {err}"));
         }
@@ -280,16 +276,16 @@ async fn handle_cloud_code_catalog(
         {
             return fallback_catalog_response(&state, &cfg, auth_key, method, path_and_query, started);
         }
-        return build_passthrough_response(status, &resp_headers, raw, true);
+        return build_passthrough_response(status, &resp_headers, raw);
     }
 
     if !status.is_success() {
-        return build_passthrough_response(status, &resp_headers, raw, true);
+        return build_passthrough_response(status, &resp_headers, raw);
     }
 
     let mut doc: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
-        Err(_) => return build_passthrough_response(status, &resp_headers, raw, true),
+        Err(_) => return build_passthrough_response(status, &resp_headers, raw),
     };
     state.set_cached_native_catalog(auth_key, &raw);
     state.set_native_upstream_slots(extract_native_upstream_slots(&doc));
@@ -317,7 +313,7 @@ async fn handle_cloud_code_catalog(
     );
 
     let out = serde_json::to_vec(&doc).unwrap_or(raw);
-    build_passthrough_response(status, &resp_headers, out, true)
+    build_passthrough_response(status, &resp_headers, out)
 }
 
 fn fallback_catalog_response(
@@ -394,7 +390,7 @@ async fn handle_cloud_code_load_assist(
                     }
                 };
                 state.set_cached_load_code_assist(auth_key, &raw);
-                return build_passthrough_response(status, &resp_headers, raw, true);
+                return build_passthrough_response(status, &resp_headers, raw);
             }
             if status.is_server_error()
                 && let Some(cached) = state.cached_load_code_assist(auth_key)
@@ -411,7 +407,7 @@ async fn handle_cloud_code_load_assist(
                 );
             }
             let raw = read_decompressed(resp).await.unwrap_or_default();
-            build_passthrough_response(status, &resp_headers, raw, true)
+            build_passthrough_response(status, &resp_headers, raw)
         }
         Err(err) => {
             if let Some(cached) = state.cached_load_code_assist(auth_key) {
@@ -498,7 +494,7 @@ async fn handle_experiments_mutate(
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("experiments decode failed: {err}")),
     };
     if !status.is_success() {
-        return build_passthrough_response(status, &resp_headers, raw, true);
+        return build_passthrough_response(status, &resp_headers, raw);
     }
 
     let out = if let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) {
@@ -539,7 +535,7 @@ async fn handle_experiments_mutate(
         None,
     );
 
-    build_passthrough_response(status, &resp_headers, out, true)
+    build_passthrough_response(status, &resp_headers, out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,7 +643,9 @@ async fn handle_generation(
             } else {
                 sanitize_gemini_body(parsed, false)
             };
-            if let Some(level) = slot_thinking_level.as_deref() {
+            if let Some(level) = slot_thinking_level.as_deref()
+                && chain.first().is_none_or(|c| c.model.supports_thinking)
+            {
                 apply_thinking_level_override(&mut gemini_payload, level);
             }
             dispatch_remote_chain(
@@ -753,15 +751,25 @@ async fn handle_count_tokens(
             meta
         }
     };
-    let gemini_payload = if wrap_cloud_code {
+    let mut gemini_payload = if wrap_cloud_code {
         unwrap_cloud_code_request(parsed, true)
     } else {
         sanitize_gemini_body(parsed, true)
     };
     let bound_port = state.bound_port();
-    let payload_bytes = serde_json::to_vec(&gemini_payload).ok().map(Bytes::from);
+    let boundary_keys = session.boundary_keys();
+    let first_remote_id = chain.first().map(|c| c.remote.id.as_str()).unwrap_or("");
+    if !first_remote_id.is_empty()
+        && !is_bg_request
+        && state.record_and_check_route_boundary(&boundary_keys, &format!("remote:{first_remote_id}"))
+    {
+        scrub_cross_boundary_artifacts(&mut gemini_payload);
+    }
+    let has_wrapper = gemini_payload.get("generateContentRequest").is_some()
+        || gemini_payload.get("generate_content_request").is_some();
+    let base_bytes = serde_json::to_vec(&gemini_payload).ok().map(Bytes::from);
 
-    if let Some(ref body_bytes) = payload_bytes {
+    if base_bytes.is_some() {
         for (idx, candidate) in chain.iter().enumerate() {
             let target_url = build_gemini_action_url(
                 &candidate.remote,
@@ -782,12 +790,35 @@ async fn handle_count_tokens(
                 switched_remote,
                 &candidate.remote.id,
             );
+            let candidate_bytes = if has_wrapper {
+                let mut cloned = gemini_payload.clone();
+                let clean_up = crate::routing::strip_models_prefix(&candidate.model.upstream_model);
+                let model_path = format!("models/{clean_up}");
+                for key in ["generateContentRequest", "generate_content_request"] {
+                    if let Some(obj) = cloned.get_mut(key).and_then(Value::as_object_mut) {
+                        obj.insert("model".to_owned(), Value::String(model_path.clone()));
+                    }
+                }
+                if switched_remote {
+                    scrub_cross_boundary_artifacts(&mut cloned);
+                }
+                serde_json::to_vec(&cloned).ok().map(Bytes::from)
+            } else if switched_remote {
+                let mut cloned = gemini_payload.clone();
+                scrub_cross_boundary_artifacts(&mut cloned);
+                serde_json::to_vec(&cloned).ok().map(Bytes::from)
+            } else {
+                base_bytes.clone()
+            };
+            let Some(body_bytes) = candidate_bytes else {
+                continue;
+            };
             let req = state
                 .http
                 .post(&target_url)
                 .timeout(Duration::from_secs(5))
                 .header("content-type", "application/json")
-                .body(body_bytes.clone());
+                .body(body_bytes);
             let req = apply_remote_headers(req, &candidate.remote, Some(&effective_session));
             if let Ok(resp) = req.send().await
                 && resp.status().is_success()
@@ -800,7 +831,7 @@ async fn handle_count_tokens(
         }
     }
 
-    let estimated = payload_bytes
+    let estimated = base_bytes
         .as_ref()
         .and_then(|bytes| u64::try_from(bytes.len() / 4).ok())
         .unwrap_or(1)
@@ -902,6 +933,7 @@ async fn dispatch_remote_chain(
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
                     let clean_err = err.without_url().to_string();
+                    last_status = StatusCode::BAD_GATEWAY;
                     last_error.clone_from(&clean_err);
                     warn!(
                         remote = %candidate.remote.id,
@@ -1077,7 +1109,6 @@ fn stream_gemini_sse(
     let mut byte_stream = resp.bytes_stream();
 
     tokio::spawn(async move {
-        let _gen_guard = gen_guard;
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut pending_data: Vec<String> = Vec::new();
         let mut pending_data_bytes: usize = 0;
@@ -1171,8 +1202,8 @@ fn stream_gemini_sse(
         }
     });
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
+    let stream = futures_util::stream::unfold((rx, gen_guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|item| (item, (rx, guard)))
     });
 
     Response::builder()
@@ -1646,10 +1677,9 @@ fn build_passthrough_response(
     status: StatusCode,
     upstream_headers: &reqwest::header::HeaderMap,
     body: Vec<u8>,
-    strip_encoding: bool,
 ) -> Response<Body> {
     let mut builder = Response::builder().status(status);
-    copy_response_headers(builder.headers_mut(), upstream_headers, strip_encoding);
+    copy_response_headers(builder.headers_mut(), upstream_headers, true);
     if let Some(hdrs) = builder.headers_mut() {
         hdrs.insert(
             HeaderName::from_static("content-type"),
@@ -2023,6 +2053,22 @@ fn body_has_synthetic_model(state: &AppState, body: &[u8]) -> bool {
     resolve_slot_and_synthetic(state, &model).2
 }
 
+fn path_has_synthetic_model(state: &AppState, path: &str) -> bool {
+    let Some(rest) = path
+        .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+    else {
+        return false;
+    };
+    let model = rest
+        .rsplit_once(':')
+        .map_or(rest, |(m, _)| m)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    !model.is_empty() && resolve_slot_and_synthetic(state, model).2
+}
+
 fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool) -> bool {
     let clean = crate::routing::strip_models_prefix(requested);
     let lower = clean.to_ascii_lowercase();
@@ -2032,7 +2078,9 @@ fn is_bridge_synthetic_placeholder_id(requested: &str, is_native_upstream: bool)
     if !is_native_upstream
         && let Some(num_str) = lower.strip_prefix("model_placeholder_m")
         && let Ok(num) = num_str.parse::<u32>()
-        && ((334..=365).contains(&num) || (800..=1650).contains(&num))
+        && crate::catalog::PLACEHOLDER_RANGES
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&num))
     {
         return true;
     }
@@ -2069,6 +2117,8 @@ fn apply_thinking_level_override(gemini_payload: &mut Value, level: &str) {
         && let Some(snake) = root.remove("generation_config")
     {
         root.insert("generationConfig".to_owned(), snake);
+    } else {
+        root.remove("generation_config");
     }
     let gen_cfg = root
         .entry("generationConfig")
@@ -2283,8 +2333,10 @@ fn has_synced_model_for_native(cfg: &BridgeConfig, native_id: &str) -> bool {
 /// or `Remote A -> Remote B`) so Google cannot cryptographically link personal and fleet accounts.
 fn scrub_cross_boundary_artifacts(val: &mut Value) -> bool {
     let mut changed = false;
-    if let Some(req) = val.get_mut("request") {
-        changed |= scrub_contents_artifacts(req);
+    for key in ["request", "generateContentRequest", "generate_content_request"] {
+        if let Some(nested) = val.get_mut(key) {
+            changed |= scrub_contents_artifacts(nested);
+        }
     }
     changed |= scrub_contents_artifacts(val);
     changed
@@ -2295,7 +2347,7 @@ fn scrub_contents_artifacts(container: &mut Value) -> bool {
         return false;
     };
     let mut changed = false;
-    for content in contents {
+    for content in contents.iter_mut() {
         let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -2328,6 +2380,15 @@ fn scrub_contents_artifacts(container: &mut Value) -> bool {
             changed = true;
         }
     }
+    let before_contents = contents.len();
+    contents.retain(|c| {
+        c.get("parts")
+            .and_then(Value::as_array)
+            .is_none_or(|p| !p.is_empty())
+    });
+    if contents.len() != before_contents {
+        changed = true;
+    }
     changed
 }
 
@@ -2346,7 +2407,11 @@ fn unwrap_cloud_code_request(mut parsed: Value, allow_count_tokens_wrapper: bool
 /// `labels` (`last_execution_id`, `cascade_id`, `machine_id`, etc.), `userPromptId`,
 /// `metadata`, `clientMetadata`, `cachedContent`, `project`, and other client telemetry
 /// NEVER leak across a multi-account CPA fleet.
-fn sanitize_gemini_body(mut val: Value, allow_count_tokens_wrapper: bool) -> Value {
+fn sanitize_gemini_body_inner(
+    mut val: Value,
+    allow_count_tokens_wrapper: bool,
+    allow_model_field: bool,
+) -> Value {
     if let Some(obj) = val.as_object_mut() {
         obj.retain(|key, _| {
             matches!(
@@ -2361,21 +2426,29 @@ fn sanitize_gemini_body(mut val: Value, allow_count_tokens_wrapper: bool) -> Val
                     | "generation_config"
                     | "safetySettings"
                     | "safety_settings"
-            ) || (allow_count_tokens_wrapper
-                && matches!(
-                    key.as_str(),
-                    "generateContentRequest" | "generate_content_request"
-                ))
+            ) || (allow_model_field && key == "model")
+                || (allow_count_tokens_wrapper
+                    && matches!(
+                        key.as_str(),
+                        "generateContentRequest" | "generate_content_request"
+                    ))
         });
         if allow_count_tokens_wrapper {
             for wrapper_key in ["generateContentRequest", "generate_content_request"] {
                 if let Some(nested) = obj.remove(wrapper_key) {
-                    obj.insert(wrapper_key.to_owned(), sanitize_gemini_body(nested, false));
+                    obj.insert(
+                        wrapper_key.to_owned(),
+                        sanitize_gemini_body_inner(nested, false, true),
+                    );
                 }
             }
         }
     }
     val
+}
+
+fn sanitize_gemini_body(val: Value, allow_count_tokens_wrapper: bool) -> Value {
+    sanitize_gemini_body_inner(val, allow_count_tokens_wrapper, false)
 }
 
 fn is_cloud_code_path(path: &str) -> bool {
@@ -2394,7 +2467,7 @@ fn parse_standard_gemini_action(path: &str) -> Option<(String, String)> {
     let rest = path
         .strip_prefix("/v1beta/models/")
         .or_else(|| path.strip_prefix("/v1/models/"))?;
-    let (model, action) = rest.split_once(':')?;
+    let (model, action) = rest.rsplit_once(':')?;
     if model.is_empty() || action.is_empty() {
         return None;
     }
@@ -2978,5 +3051,51 @@ mod tests {
             bare["generationConfig"]["thinkingConfig"],
             json!({ "thinkingLevel": "LOW", "includeThoughts": true })
         );
+    }
+
+    #[test]
+    fn audit_regressions_colon_models_count_tokens_and_cross_boundary_scrubbing() {
+        // 1. Model IDs containing ':' parse cleanly via rsplit_once(':').
+        assert_eq!(
+            parse_standard_gemini_action("/v1beta/models/llama3:8b:streamGenerateContent"),
+            Some(("llama3:8b".to_owned(), "streamGenerateContent".to_owned()))
+        );
+
+        // 2. countTokens preserves generateContentRequest.model while stripping telemetry.
+        let ct = sanitize_gemini_body(
+            json!({
+                "labels": { "cascade_id": "leak" },
+                "generateContentRequest": {
+                    "model": "models/gemini-4-neon",
+                    "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                    "userPromptId": "drop-me"
+                }
+            }),
+            true,
+        );
+        assert!(ct.get("labels").is_none());
+        assert_eq!(ct["generateContentRequest"]["model"], "models/gemini-4-neon");
+        assert!(ct["generateContentRequest"].get("userPromptId").is_none());
+
+        // 3. Scrubbing a part that only held a Google fileUri prunes the resulting empty content entry.
+        let mut payload = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "fileData": { "fileUri": "https://generativelanguage.googleapis.com/v1/files/abc" } }] },
+                { "role": "user", "parts": [{ "text": "hello" }, { "thoughtSignature": "sig-1" }] }
+            ]
+        });
+        assert!(scrub_cross_boundary_artifacts(&mut payload));
+        let contents = payload["contents"].as_array().expect("contents");
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["parts"].as_array().expect("parts").len(), 1);
+        assert_eq!(contents[0]["parts"][0]["text"], "hello");
+
+        // 4. Cross-boundary session stays scrubbed on Turn 3+ once mixed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+        assert!(!state.record_and_check_route_boundary(&["conv-1"], "account"));
+        assert!(state.record_and_check_route_boundary(&["conv-1"], "remote:cpa"));
+        assert!(state.record_and_check_route_boundary(&["conv-1"], "remote:cpa"));
     }
 }

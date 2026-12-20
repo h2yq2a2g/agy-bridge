@@ -206,7 +206,6 @@
       'fx.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject chat effects.',
       'fx.savedHint': 'Chat effects saved — click "Launch Antigravity" above to apply them.',
       'set.export': 'Export Config',
-      'set.status': 'Status',
       'set.hookStatus': 'Hook Status',
       'set.running': 'Running',
       'set.stopped': 'Stopped',
@@ -297,9 +296,11 @@
       'update.check': 'Check for Updates',
       'update.checking': 'Checking...',
       'update.install': 'Update & Restart',
+      'update.installNow': 'Install Now',
       'update.downloading': 'Downloading...',
       'update.waiting_idle': 'Waiting for chats...',
       'update.installing': 'Installing...',
+      'update.autoIneligible': 'Only available on installed Windows builds (portable/dev builds update manually).',
       'update.notes': 'Release Notes',
       'update.st.idle': 'Not checked yet',
       'update.st.checking': 'Checking GitHub Releases...',
@@ -531,7 +532,6 @@
       'fx.relaunchHint': 'Sau khi bật mascot hoặc đổi hiệu ứng, bấm "Mở Antigravity" ở góc trên 1 lần để áp vào app.',
       'fx.savedHint': 'Đã lưu hiệu ứng chat — bấm "Mở Antigravity" ở góc trên để áp vào app.',
       'set.export': 'Xuất cấu hình',
-      'set.status': 'Trạng thái',
       'set.hookStatus': 'Trạng thái Hook',
       'set.running': 'Đang chạy',
       'set.stopped': 'Đã tắt (OFF)',
@@ -622,9 +622,11 @@
       'update.check': 'Kiểm tra cập nhật',
       'update.checking': 'Đang kiểm tra...',
       'update.install': 'Cập nhật & Khởi động lại',
+      'update.installNow': 'Cài ngay',
       'update.downloading': 'Đang tải...',
       'update.waiting_idle': 'Đang đợi hết chat...',
       'update.installing': 'Đang cài đặt...',
+      'update.autoIneligible': 'Chỉ hỗ trợ trên bản Windows đã cài đặt (bản portable/dev cập nhật thủ công).',
       'update.notes': 'Ghi chú bản phát hành',
       'update.st.idle': 'Chưa kiểm tra',
       'update.st.checking': 'Đang kiểm tra GitHub...',
@@ -1398,11 +1400,11 @@
       const exactOverride = findExactNativeRule(config, m.id);
       if (m.hiddenInPicker) {
         const resetBtn = exactOverride?.enabled
-          ? `<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button>`
+          ? `<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}">&times;</button>`
           : '';
         metaParts.push(`<span class="rule-chip">${esc(t('chip.hiddenRemote'))}${resetBtn}</span>`);
       } else if (exactOverride?.enabled) {
-        metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" data-reset-native="${esc(m.id)}" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
+        metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
       } else if (m.matchStatus === 'exact') {
         metaParts.push(`<span class="rule-chip rule-chip-exact">${esc(t('chip.exact'))}</span>`);
       } else if (m.matchStatus === 'fallback') {
@@ -1867,16 +1869,6 @@
     $('btn-delete-all-models')?.classList.toggle('hidden', !allModels.length);
 
     const colSpan = 6;
-    if (!allModels.length) {
-      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.empty'))}</td></tr>`;
-      $('nm-fallback').innerHTML = modelOptionsHtml('');
-      return;
-    }
-    if (!models.length) {
-      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.noMatch'))}</td></tr>`;
-      return;
-    }
-
     const emptyOpt = `<option value="">${esc(t('select.model'))}</option>`;
     const enabledOpts = allModels
       .filter((m) => m.enabled)
@@ -1898,11 +1890,28 @@
       return parts.join('');
     };
 
+    if (!allModels.length) {
+      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.empty'))}</td></tr>`;
+      $('nm-fallback').innerHTML = emptyOpt;
+      return;
+    }
+    if (!models.length) {
+      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-row">${esc(t('ext.noMatch'))}</td></tr>`;
+      $('nm-fallback').innerHTML = buildBackupOptions('', null);
+      return;
+    }
+
     tbody.innerHTML = models.map((m) => {
       const fb = (m.fallbackModels || [])[0] || '';
       const validFb = fb && fb !== m.id ? fb : '';
       const roles = m.nativeRoles || [];
       const thinkingLevels = Array.isArray(m.thinkingLevels) ? m.thinkingLevels : [];
+      const upLower = String(m.upstreamModel || '').toLowerCase();
+      const isEffortSuffixed = /-(minimal|low|medium|high|xhigh|max)$/.test(upLower);
+      const isAgentNative = upLower === 'gemini-pro-coordinator'
+        || upLower === 'gemini-pro-orchestrator'
+        || upLower.startsWith('gemini-pro-orchestrator-')
+        || upLower === 'gemini-flash-worker-agy';
       const fmtThinkingLvl = (lvl) => {
         switch (String(lvl || '').toLowerCase()) {
           case 'minimal': return 'Min';
@@ -1914,7 +1923,7 @@
           default: return String(lvl || '');
         }
       };
-      const thinkingChip = thinkingLevels.length >= 2
+      const thinkingChip = config.groupThinkingLevels && !isEffortSuffixed && !isAgentNative && thinkingLevels.length >= 2
         ? `<span class="rule-chip thinking-levels-chip" title="${esc(t('ext.thinkingLevelsTip'))}">${esc(thinkingLevels.map(fmtThinkingLvl).join(' · '))}</span>`
         : '';
       const roleChips = [
@@ -1950,9 +1959,9 @@
           <td>
             <div class="token-limits-cell">
               <div class="token-inputs">
-                <input type="number" class="m-ctx mono" min="${MIN_CONTEXT_WINDOW}" max="${MAX_CONTEXT_WINDOW}" step="1000" list="context-window-presets" value="${cw}" title="${esc(t('ext.ctxTip'))}" aria-label="Context window for ${esc(m.displayName)}" />
+                <input type="number" class="m-ctx mono" min="${MIN_CONTEXT_WINDOW}" max="${MAX_CONTEXT_WINDOW}" step="1" list="context-window-presets" value="${cw}" title="${esc(t('ext.ctxTip'))}" aria-label="Context window for ${esc(m.displayName)}" />
                 <span class="token-sep">/</span>
-                <input type="number" class="m-out mono" min="${MIN_MAX_OUTPUT_TOKENS}" max="${MAX_MAX_OUTPUT_TOKENS}" step="1024" list="max-output-presets" value="${out}" title="${esc(t('ext.outTip'))}" aria-label="Max output tokens for ${esc(m.displayName)}" />
+                <input type="number" class="m-out mono" min="${MIN_MAX_OUTPUT_TOKENS}" max="${MAX_MAX_OUTPUT_TOKENS}" step="1" list="max-output-presets" value="${out}" title="${esc(t('ext.outTip'))}" aria-label="Max output tokens for ${esc(m.displayName)}" />
                 ${resetBtn}
               </div>
               <div class="token-meta mono">
@@ -2508,7 +2517,7 @@
 
         const installed = Boolean(probe?.bridgeInstalled);
         const ver = probe?.bridgeVersion ? `v${probe.bridgeVersion}` : '';
-        const outdated = Boolean(installed && localVer && probe.bridgeVersion && probe.bridgeVersion !== localVer);
+        const outdated = Boolean(installed && localVer && probe.bridgeVersion && isNewerSemver(probe.bridgeVersion, localVer));
         const drifted = Boolean(installed && sshSyncHashes[host] && currentHash && sshSyncHashes[host] !== currentHash);
         const needsLsRestart = Boolean(probe?.lsRunning && !probe.lsHooked);
 
@@ -2757,18 +2766,20 @@
         sshProbes[clean] = await api('/api/ssh/probe', { method: 'POST', body: JSON.stringify({ host: clean }) });
         sshProbeTs[clean] = Date.now();
       } else if (action === 'install') {
+        const sentHash = computeRemoteConfigHash(config);
         const res = await api('/api/ssh/install', { method: 'POST', body: JSON.stringify({ host: clean, restartLs }) });
         sshProbes[clean] = res.probe;
         sshProbeTs[clean] = Date.now();
-        sshSyncHashes[clean] = computeRemoteConfigHash(config);
+        sshSyncHashes[clean] = sentHash;
         saveSshSyncHashes();
         if (Array.isArray(res.warnings)) sshHostsState.loopbackWarnings = res.warnings;
         showToast(t('ssh.toastInstalled').replace('{host}', clean));
       } else if (action === 'sync') {
+        const sentHash = computeRemoteConfigHash(config);
         const res = await api('/api/ssh/sync', { method: 'POST', body: JSON.stringify({ host: clean, restartLs }) });
         sshProbes[clean] = res.probe;
         sshProbeTs[clean] = Date.now();
-        sshSyncHashes[clean] = computeRemoteConfigHash(config);
+        sshSyncHashes[clean] = sentHash;
         saveSshSyncHashes();
         if (Array.isArray(res.warnings)) sshHostsState.loopbackWarnings = res.warnings;
         showToast(t(res.restartedLs ? 'ssh.toastSyncedRestarted' : 'ssh.toastSynced').replace('{host}', clean));
@@ -2850,8 +2861,26 @@
     if (open) refreshLogs();
   }
 
+  function isNewerSemver(current, latest) {
+    const parse = (raw) => {
+      const clean = String(raw || '').trim().replace(/^v/i, '').split('+')[0];
+      const [core, pre] = clean.split('-');
+      const parts = core.split('.').map((p) => Number.parseInt(p, 10));
+      if (!parts.length || parts.some((n) => !Number.isFinite(n))) return null;
+      return { major: parts[0] || 0, minor: parts[1] || 0, patch: parts[2] || 0, isPre: Boolean(pre) };
+    };
+    const c = parse(current);
+    const l = parse(latest);
+    if (!c || !l) return false;
+    if (l.major !== c.major) return l.major > c.major;
+    if (l.minor !== c.minor) return l.minor > c.minor;
+    if (l.patch !== c.patch) return l.patch > c.patch;
+    return c.isPre && !l.isPre;
+  }
+
   function renderUpdateStatus(st) {
     if (!st) return;
+    const prevVer = latestUpdateStatus?.currentVersion || '';
     latestUpdateStatus = st;
 
     const stateText = st.state === 'error'
@@ -2864,16 +2893,36 @@
         : `v${st.currentVersion} · ${stateText}`;
     }
 
+    const checkBtn = $('btn-check-update');
+    const inFlight = st.state === 'downloading' || st.state === 'installing';
+    const waitingIdle = st.state === 'waiting_idle';
+    if (checkBtn) {
+      checkBtn.disabled = inFlight || waitingIdle || st.state === 'checking';
+    }
+
+    const chkAutoUpdate = $('chk-auto-update');
+    if (chkAutoUpdate) {
+      const eligible = st.autoUpdateEligible !== false;
+      chkAutoUpdate.disabled = !eligible;
+      const item = chkAutoUpdate.closest('.setting-toggle-item');
+      if (item) {
+        item.title = eligible ? '' : t('update.autoIneligible');
+        item.style.opacity = eligible ? '' : '0.6';
+      }
+    }
+
     const installBtn = $('btn-install-update');
-    const busy = st.state === 'downloading' || st.state === 'waiting_idle' || st.state === 'installing';
-    const busyLabel = st.state === 'downloading'
+    const hasAsset = Boolean(st.downloadUrl);
+    const btnLabel = st.state === 'downloading'
       ? t('update.downloading')
-      : st.state === 'waiting_idle'
-        ? t('update.waiting_idle')
-        : t('update.installing');
+      : st.state === 'installing'
+        ? t('update.installing')
+        : waitingIdle
+          ? t('update.installNow')
+          : t('update.install');
     installBtn.classList.toggle('hidden', !st.updateAvailable);
-    installBtn.disabled = busy;
-    installBtn.textContent = busy ? busyLabel : t('update.install');
+    installBtn.disabled = inFlight || !hasAsset;
+    installBtn.textContent = btnLabel;
 
     const notesRow = $('upd-notes-row');
     if (st.releaseNotes) {
@@ -2886,19 +2935,39 @@
     const banner = $('update-banner');
     if (st.updateAvailable && st.latestVersion) {
       banner.classList.remove('hidden');
-      $('update-banner-text').textContent = st.state === 'waiting_idle'
-        ? (lang === 'vi'
+      let bannerMsg;
+      if (waitingIdle) {
+        bannerMsg = lang === 'vi'
           ? `Đã tải xong agy-bridge v${st.latestVersion} — sẽ tự cài ngay khi hết lượt chat.`
-          : `Downloaded agy-bridge v${st.latestVersion} — will install automatically once chats finish.`)
-        : (lang === 'vi'
+          : `Downloaded agy-bridge v${st.latestVersion} — will install automatically once chats finish.`;
+      } else if (st.state === 'downloading') {
+        bannerMsg = lang === 'vi'
+          ? `Đang tải & kiểm tra SHA-256 cho agy-bridge v${st.latestVersion}...`
+          : `Downloading & verifying agy-bridge v${st.latestVersion}...`;
+      } else if (st.state === 'installing') {
+        bannerMsg = lang === 'vi'
+          ? `Đang cài đặt agy-bridge v${st.latestVersion} & khởi động lại...`
+          : `Installing agy-bridge v${st.latestVersion} & restarting...`;
+      } else if (st.state === 'error' && st.error) {
+        bannerMsg = lang === 'vi'
+          ? `Cập nhật v${st.latestVersion} gặp lỗi: ${st.error}`
+          : `Update to v${st.latestVersion} failed: ${st.error}`;
+      } else {
+        bannerMsg = lang === 'vi'
           ? `Đã có agy-bridge v${st.latestVersion} (hiện tại: v${st.currentVersion}).`
-          : `agy-bridge v${st.latestVersion} is available (current: v${st.currentVersion}).`);
+          : `agy-bridge v${st.latestVersion} is available (current: v${st.currentVersion}).`;
+      }
+      $('update-banner-text').textContent = bannerMsg;
       $('update-banner-link').href = st.releaseUrl || 'https://github.com/h2yq2a2g/agy-bridge/releases';
       const bannerBtn = $('btn-banner-update');
-      bannerBtn.disabled = busy;
-      bannerBtn.textContent = busy ? busyLabel : t('update.install');
+      bannerBtn.disabled = inFlight || !hasAsset;
+      bannerBtn.textContent = btnLabel;
     } else {
       banner.classList.add('hidden');
+    }
+
+    if (st.currentVersion && st.currentVersion !== prevVer) {
+      renderEnvironments();
     }
   }
 
@@ -3512,6 +3581,7 @@
     try {
       await saveConfig(next);
       $('new-rule-form').reset();
+      $('nr-pattern-wrap').classList.remove('hidden');
       $('new-rule-form').classList.add('hidden');
     } catch (err) { showToast(err.message); }
   });
@@ -3630,25 +3700,29 @@
       supportsThinking: true,
     });
     try {
-      await saveConfig(next, t('toast.tokensSaved'));
+      await saveConfig(next, t('toast.saved'));
       $('new-model-form').reset();
       $('new-model-form').classList.add('hidden');
     } catch (err) { showToast(err.message); }
   });
 
   $('btn-clear-traffic').addEventListener('click', async () => {
-    await api('/api/traffic', { method: 'DELETE' });
-    lastTrafficSig = '';
-    refreshTraffic();
-    showToast(t('action.clear'));
+    try {
+      await api('/api/traffic', { method: 'DELETE' });
+      lastTrafficSig = '';
+      refreshTraffic();
+      showToast(t('action.clear'));
+    } catch (err) { showToast(err.message); }
   });
 
   $('btn-toggle-logs').addEventListener('click', () => setLogsOpen(!logsOpen));
   $('btn-close-logs').addEventListener('click', () => setLogsOpen(false));
   $('btn-clear-logs').addEventListener('click', async () => {
-    await api('/api/logs', { method: 'DELETE' });
-    refreshLogs(true);
-    showToast(t('logs.clear'));
+    try {
+      await api('/api/logs', { method: 'DELETE' });
+      refreshLogs(true);
+      showToast(t('logs.clear'));
+    } catch (err) { showToast(err.message); }
   });
   $('btn-copy-logs').addEventListener('click', async () => {
     const text = latestLogEntries
@@ -3865,6 +3939,7 @@
   if (location.hash) switchTab(location.hash.slice(1));
   else requestAnimationFrame(syncTabIndicator);
 
+  let updatePollTick = 0;
   loadAll().catch((err) => showToast(err.message));
   setInterval(() => {
     if (document.visibilityState === 'visible') {
@@ -3873,6 +3948,10 @@
       if (activeTab === 'activity' && logsOpen) refreshLogs();
       antigravityPollTick = (antigravityPollTick + 1) % 2;
       if (antigravityPollTick === 0) refreshAntigravity();
+      const updSt = latestUpdateStatus?.state;
+      const updActive = updSt === 'checking' || updSt === 'downloading' || updSt === 'waiting_idle' || updSt === 'installing';
+      updatePollTick = (updatePollTick + 1) % 10;
+      if (updActive || updatePollTick === 0) refreshUpdateStatus();
     }
   }, 2000);
 })();

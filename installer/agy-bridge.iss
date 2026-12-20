@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.25"
+  #define AppVersion "1.0.26"
 #endif
 
 [Setup]
@@ -56,8 +56,12 @@ procedure StopRunningBridge();
 var
   ResultCode: Integer;
 begin
+  // During silent auto-upgrades, give the running bridge time to finish its
+  // graceful shutdown and cleanly remove its system tray icon before force-killing.
+  if WizardSilent() then
+    Sleep(1500);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agy-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  Sleep(300);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

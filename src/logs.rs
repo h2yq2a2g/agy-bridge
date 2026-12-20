@@ -182,8 +182,12 @@ pub fn strip_ansi(input: &str) -> String {
                 }
             } else if matches!(chars.peek(), Some(']')) {
                 chars.next();
-                for c in chars.by_ref() {
+                while let Some(c) = chars.next() {
                     if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                        chars.next();
                         break;
                     }
                 }

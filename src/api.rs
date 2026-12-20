@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect};
 use futures_util::stream;
 use rust_embed::RustEmbed;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -76,22 +76,16 @@ pub struct RuleTargetPayload {
     pub enabled: Option<bool>,
 }
 
-/// Discovered upstream model entry returned by `/api/remotes/{id}/fetch`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiscoveredModel {
-    pub id: String,
-    pub display_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_images: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_thinking: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub thinking_levels: Vec<String>,
+/// Discovered upstream model entry parsed from a remote's `/v1beta/models` or `/v1/models` list.
+#[derive(Debug)]
+struct DiscoveredModel {
+    id: String,
+    display_name: String,
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+    supports_images: Option<bool>,
+    supports_thinking: Option<bool>,
+    thinking_levels: Vec<String>,
 }
 
 /// Lightweight health check endpoint (`GET /healthz`).
@@ -207,13 +201,14 @@ pub async fn put_config(
             let visual_changed =
                 next.wallpaper != current.wallpaper || next.chat_effects != current.chat_effects;
             let auto_hook_changed = next.auto_hook_antigravity != current.auto_hook_antigravity;
+            let auto_update_changed = next.auto_update != current.auto_update;
             ConfigStore::merge_preserved_secrets(&mut next, current);
             reconcile_model_disable_reasons(&mut next, current);
             *current = next;
-            Ok((true, (visual_changed, auto_hook_changed)))
+            Ok((true, (visual_changed, auto_hook_changed, auto_update_changed)))
         })
         .await;
-    let (visual_changed, auto_hook_changed) = match res {
+    let (visual_changed, auto_hook_changed, auto_update_changed) = match res {
         Ok(flags) => flags,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
@@ -221,6 +216,9 @@ pub async fn put_config(
         state.bump_wallpaper_rev();
     } else if auto_hook_changed {
         state.notify_monitor();
+    }
+    if auto_update_changed {
+        state.updater.notify_config_changed();
     }
     let saved = state.config_snapshot();
     Json(saved.redacted()).into_response()
@@ -304,12 +302,9 @@ fn reconcile_model_disable_reasons(incoming: &mut BridgeConfig, existing: &Bridg
         if model.thinking_levels.len() < 2 {
             model.thinking_levels.clear();
         }
-        if let Some(prev) = prev_by_id.get(model.id.as_str())
-            && (model.context_window != prev.context_window
-                || model.max_output_tokens != prev.max_output_tokens)
-        {
-            model.custom_token_limits = true;
-        }
+        // Only lock `custom_token_limits` when explicitly requested by the caller (Web UI sets it
+        // on token edits), so stale browser tabs saving unrelated settings never revert and lock
+        // limits updated by background auto-sync.
         if model.enabled {
             model.disabled_reason = None;
             continue;
@@ -342,11 +337,7 @@ fn merge_discovered_models(
     for (idx, m) in next.models.iter().enumerate() {
         existing_ids.insert(m.id.clone());
         if m.remote_id == remote_id {
-            let norm = m
-                .upstream_model
-                .trim()
-                .trim_start_matches("models/")
-                .to_ascii_lowercase();
+            let norm = crate::routing::strip_models_prefix(&m.upstream_model).to_ascii_lowercase();
             existing_indices.entry(norm).or_default().push(idx);
         }
     }
@@ -354,7 +345,7 @@ fn merge_discovered_models(
     let mut seen_in_batch = HashSet::new();
     let mut stats = SyncMergeStats::default();
     for item in discovered {
-        let clean_id = item.id.trim().trim_start_matches("models/");
+        let clean_id = crate::routing::strip_models_prefix(&item.id);
         let norm = clean_id.to_ascii_lowercase();
         if clean_id.is_empty() || !seen_in_batch.insert(norm.clone()) {
             continue;
@@ -394,12 +385,6 @@ fn merge_discovered_models(
                     m.supports_images = imgs;
                     changed = true;
                 }
-                if let Some(think) = item.supports_thinking
-                    && m.supports_thinking != think
-                {
-                    m.supports_thinking = think;
-                    changed = true;
-                }
                 let synced_levels = if item.thinking_levels.len() >= 2 {
                     item.thinking_levels.clone()
                 } else {
@@ -409,8 +394,15 @@ fn merge_discovered_models(
                     m.thinking_levels = synced_levels;
                     changed = true;
                 }
-                if !m.thinking_levels.is_empty() && !m.supports_thinking {
-                    m.supports_thinking = true;
+                let effective_thinking = if !m.thinking_levels.is_empty() {
+                    Some(true)
+                } else {
+                    item.supports_thinking
+                };
+                if let Some(think) = effective_thinking
+                    && m.supports_thinking != think
+                {
+                    m.supports_thinking = think;
                     changed = true;
                 }
                 if changed {
@@ -465,11 +457,7 @@ fn merge_discovered_models(
     if !seen_in_batch.is_empty() {
         for m in &mut next.models {
             if m.remote_id == remote_id && m.enabled {
-                let norm = m
-                    .upstream_model
-                    .trim()
-                    .trim_start_matches("models/")
-                    .to_ascii_lowercase();
+                let norm = crate::routing::strip_models_prefix(&m.upstream_model).to_ascii_lowercase();
                 if !seen_in_batch.contains(&norm) {
                     m.enabled = false;
                     m.disabled_reason = Some(ModelDisableReason::Sync);
@@ -595,7 +583,7 @@ pub async fn sync_remote_models(
                 return Ok((false, None));
             }
             let stats = merge_discovered_models(next, &remote_id, &discovered, true);
-            Ok((true, Some(stats)))
+            Ok((stats.has_changes(), Some(stats)))
         })
         .await;
     let stats = match res {
@@ -730,11 +718,7 @@ pub async fn check_update(State(state): State<Arc<AppState>>) -> Response<Body> 
 
 /// `POST /api/update/install` — download and run the silent installer, then shut down for upgrade.
 pub async fn install_update(State(state): State<Arc<AppState>>) -> Response<Body> {
-    match state
-        .updater
-        .install_latest(&state.http, state.shutdown_handle())
-        .await
-    {
+    match state.updater.install_latest(&state).await {
         Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
     }
@@ -1367,26 +1351,43 @@ fn parse_discovered_thinking_levels(item: &Value) -> Vec<String> {
                 raw.push(s);
             }
         }
-        return crate::config::normalize_thinking_levels(&raw);
+        let normalized = crate::config::normalize_thinking_levels(&raw);
+        if !normalized.is_empty() {
+            return normalized;
+        }
     }
     Vec::new()
 }
 
 fn parse_discovered_thinking(item: &Value, levels: &[String]) -> Option<bool> {
+    if !levels.is_empty() {
+        return Some(true);
+    }
     match item.get("thinking") {
         Some(Value::Bool(flag)) => Some(*flag),
-        Some(Value::Object(map)) => Some(!map.is_empty()),
+        Some(Value::Object(map)) => {
+            if let Some(flag) = map
+                .get("enabled")
+                .or_else(|| map.get("supported"))
+                .and_then(Value::as_bool)
+            {
+                Some(flag)
+            } else {
+                Some(!map.is_empty())
+            }
+        }
         _ => item
             .get("supportsThinking")
             .or_else(|| item.get("supports_thinking"))
-            .and_then(Value::as_bool)
-            .or_else(|| (!levels.is_empty()).then_some(true)),
+            .and_then(Value::as_bool),
     }
 }
 
 fn parse_discovered_images(item: &Value) -> Option<bool> {
     for ptr in ["/supportedInputModalities", "/architecture/input_modalities"] {
-        if let Some(mods) = item.pointer(ptr).and_then(Value::as_array) {
+        if let Some(mods) = item.pointer(ptr).and_then(Value::as_array)
+            && !mods.is_empty()
+        {
             return Some(
                 mods.iter()
                     .filter_map(Value::as_str)
@@ -1455,7 +1456,10 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
     if let Some(arr) = body.get("models").and_then(Value::as_array) {
         for item in arr {
             if let Some(raw_name) = item.get("name").and_then(Value::as_str) {
-                let id = raw_name.trim().trim_start_matches("models/").to_owned();
+                let id = crate::routing::strip_models_prefix(raw_name).to_owned();
+                if id.is_empty() {
+                    continue;
+                }
                 let display_name = item
                     .get("displayName")
                     .and_then(Value::as_str)
@@ -1481,7 +1485,11 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
         }
     } else if let Some(arr) = body.get("data").and_then(Value::as_array) {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if let Some(raw_id) = item.get("id").and_then(Value::as_str) {
+                let id = crate::routing::strip_models_prefix(raw_id).to_owned();
+                if id.is_empty() {
+                    continue;
+                }
                 let display_name = item
                     .get("displayName")
                     .or_else(|| item.get("display_name"))
@@ -1489,11 +1497,11 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(id)
+                    .unwrap_or(&id)
                     .to_owned();
                 let thinking_levels = parse_discovered_thinking_levels(item);
                 out.push(DiscoveredModel {
-                    id: id.to_owned(),
+                    id,
                     display_name,
                     context_window: parse_discovered_context_window(item),
                     max_output_tokens: parse_discovered_max_output(item),
@@ -2020,10 +2028,11 @@ mod tests {
             ..BridgeConfig::default()
         };
 
-        // User edits context_window via PUT /api/config -> reconcile marks custom_token_limits=true.
+        // Explicit user edit via Web UI sets custom_token_limits=true -> preserved through sync.
         let mut incoming = existing.clone();
         incoming.models[0].context_window = 500_000;
         incoming.models[0].max_output_tokens = 32_768;
+        incoming.models[0].custom_token_limits = true;
         reconcile_model_disable_reasons(&mut incoming, &existing);
         assert!(incoming.models[0].custom_token_limits);
 
@@ -2033,7 +2042,8 @@ mod tests {
         assert_eq!(incoming.models[0].context_window, 500_000);
         assert_eq!(incoming.models[0].max_output_tokens, 32_768);
 
-        // Clearing custom_token_limits allows sync to update limits again.
+        // Clearing custom_token_limits allows sync to update limits again, and a stale browser tab
+        // saving unrelated settings with custom_token_limits=false does NOT re-lock it.
         existing = incoming.clone();
         incoming.models[0].custom_token_limits = false;
         reconcile_model_disable_reasons(&mut incoming, &existing);
@@ -2042,6 +2052,12 @@ mod tests {
         assert_eq!(stats2.updated, 1);
         assert_eq!(incoming.models[0].context_window, 1_000_000);
         assert_eq!(incoming.models[0].max_output_tokens, 65_536);
+
+        let mut stale_tab = incoming.clone();
+        stale_tab.models[0].context_window = 200_000;
+        stale_tab.models[0].custom_token_limits = false;
+        reconcile_model_disable_reasons(&mut stale_tab, &incoming);
+        assert!(!stale_tab.models[0].custom_token_limits);
     }
 
     #[test]

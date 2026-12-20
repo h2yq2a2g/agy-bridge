@@ -609,18 +609,6 @@ select.qr-model {
   50% { opacity: 0.45; transform: scale(0.8); }
 }
 
-.rule-chip-exact {
-  background: #1d2a24;
-  border-color: #324f42;
-  color: #a4d0ba;
-}
-
-.rule-chip-warn {
-  background: #2c271e;
-  border-color: #5c4f37;
-  color: #d8be8e;
-}
-
 .rule-chip {
   display: inline-flex;
   align-items: center;
@@ -631,6 +619,18 @@ select.qr-model {
   background: var(--surface-alt);
   border: 1px solid var(--border);
   color: var(--ink-dim);
+}
+
+.rule-chip-exact {
+  background: #1d2a24;
+  border-color: #324f42;
+  color: #a4d0ba;
+}
+
+.rule-chip-warn {
+  background: #2c271e;
+  border-color: #5c4f37;
+  color: #d8be8e;
 }
 
 .rule-chip-override {
@@ -1087,11 +1087,6 @@ select.nm-model {
   color: var(--ink);
 }
 
-.check-inline strong {
-  color: var(--ink-strong);
-  font-weight: 500;
-}
-
 /* Remote Cards — calm summary with expandable Edit drawer */
 .stack {
   display: flex;
@@ -1275,11 +1270,6 @@ select.nm-model {
   padding: 0 20px 20px;
   border-top: 1px solid var(--border);
   padding-top: 18px;
-}
-
-.disclosure-body .toolbar-strip {
-  background: var(--bg);
-  margin-bottom: var(--s-4);
 }
 
 .model-sub {
@@ -1644,7 +1634,7 @@ select.nm-model {
   font-size: 10.5px;
   padding: 0 5px;
   border-color: rgba(139, 174, 240, 0.35);
-  color: var(--accent-soft, var(--accent));
+  color: var(--accent);
 }
 
 .notice-update {

@@ -146,6 +146,7 @@ pub fn mascot_asset_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
 }
 
 /// Resolve a safe path inside `data_dir` for a strict `wallpaper.<ext>` or `mascot.<ext>` asset.
+#[cfg(test)]
 #[must_use]
 pub fn wallpaper_path(data_dir: &Path, filename: &str) -> Option<PathBuf> {
     wallpaper_asset_path(data_dir, filename).or_else(|| mascot_asset_path(data_dir, filename))
@@ -323,22 +324,12 @@ pub fn find_blurred_wallpaper(data_dir: &Path, blur_px: u8) -> Option<(PathBuf, 
 }
 
 /// Remove stored wallpaper file(s) from `data_dir`.
-pub fn delete_wallpaper_file(data_dir: &Path, filename: Option<&str>) {
-    if let Some(name) = filename
-        && let Some(path) = wallpaper_asset_path(data_dir, name)
-    {
-        let _ = fs::remove_file(path);
-    }
+pub fn delete_wallpaper_file(data_dir: &Path, _filename: Option<&str>) {
     remove_all_wallpaper_variants(data_dir);
 }
 
 /// Remove stored mascot file(s) from `data_dir`.
-pub fn delete_mascot_file(data_dir: &Path, filename: Option<&str>) {
-    if let Some(name) = filename
-        && let Some(path) = mascot_asset_path(data_dir, name)
-    {
-        let _ = fs::remove_file(path);
-    }
+pub fn delete_mascot_file(data_dir: &Path, _filename: Option<&str>) {
     remove_prefixed_media_variants(data_dir, "mascot");
 }
 
