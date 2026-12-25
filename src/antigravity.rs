@@ -202,7 +202,8 @@ fn detect_status_inner(
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
-    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None).map(|r| r.executable)
+    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None, true)
+        .map(|r| r.executable)
 }
 
 /// Persist the latest bridge launch PID & CDP port so restarts can seamlessly re-attach.
@@ -435,6 +436,7 @@ pub fn launch_with_proxy_detailed(
     proxy_url: &str,
     logs: Option<Arc<RuntimeLog>>,
     cdp_port: Option<u16>,
+    hook_aicode_endpoint: bool,
 ) -> Result<LaunchResult> {
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
@@ -448,11 +450,13 @@ pub fn launch_with_proxy_detailed(
 
     let mut cmd = Command::new(&exe);
     cmd.env("CLOUD_CODE_URL", proxy_url)
-        .env("AICODE_ENDPOINT_URL", proxy_url)
         .env("BAICODE_MANAGEMENT_ENDPOINT_URL", proxy_url)
         .env("BAICODE_PREDICTION_ENDPOINT_URL", proxy_url)
         .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
         .stdin(Stdio::null());
+    if hook_aicode_endpoint {
+        cmd.env("AICODE_ENDPOINT_URL", proxy_url);
+    }
     #[cfg(windows)]
     {
         // Forward bridge proxy env vars across the Windows -> WSL boundary;
@@ -460,7 +464,10 @@ pub fn launch_with_proxy_detailed(
         let existing_wslenv = std::env::vars()
             .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
             .map(|(_, v)| v);
-        cmd.env("WSLENV", build_wslenv_value(existing_wslenv.as_deref()));
+        cmd.env(
+            "WSLENV",
+            build_wslenv_value_with_aicode(existing_wslenv.as_deref(), hook_aicode_endpoint),
+        );
     }
     if let Some(port) = cdp_port.filter(|&p| p > 0) {
         cmd.arg(format!("--remote-debugging-port={port}"))
@@ -868,7 +875,18 @@ fn default_ls_log_path() -> Option<PathBuf> {
 /// Build a `WSLENV` string preserving existing entries while ensuring bridge proxy vars use `/u`.
 #[must_use]
 pub fn build_wslenv_value(existing: Option<&str>) -> String {
-    let required_names: Vec<&str> = WSL_PROXY_ENV_ENTRIES
+    build_wslenv_value_with_aicode(existing, true)
+}
+
+/// Build a `WSLENV` string, optionally omitting `AICODE_ENDPOINT_URL/u` when AICode hooking is disabled.
+#[must_use]
+pub fn build_wslenv_value_with_aicode(existing: Option<&str>, include_aicode: bool) -> String {
+    let required_entries: Vec<&str> = WSL_PROXY_ENV_ENTRIES
+        .iter()
+        .copied()
+        .filter(|entry| include_aicode || *entry != "AICODE_ENDPOINT_URL/u")
+        .collect();
+    let required_names: Vec<&str> = required_entries
         .iter()
         .map(|entry| entry.split('/').next().unwrap_or(entry))
         .collect();
@@ -896,8 +914,8 @@ pub fn build_wslenv_value(existing: Option<&str>) -> String {
             }
         }
     }
-    for required in WSL_PROXY_ENV_ENTRIES {
-        entries.push((*required).to_owned());
+    for required in required_entries {
+        entries.push(required.to_owned());
     }
     entries.join(":")
 }
@@ -1325,6 +1343,10 @@ mod tests {
         assert_eq!(
             build_wslenv_value(Some("cloud_code_url/w:FOO/p:AICODE_ENDPOINT_URL/p")),
             "FOO/p:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+        );
+        assert_eq!(
+            build_wslenv_value_with_aicode(Some("WT_SESSION:CLOUD_CODE_URL/u:"), false),
+            "WT_SESSION:CLOUD_CODE_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
     }
 

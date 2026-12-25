@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use agy_bridge::antigravity::{detect_status, launch_with_proxy};
+use agy_bridge::antigravity::{detect_status, launch_with_proxy_detailed};
 use agy_bridge::config::ConfigStore;
 use agy_bridge::logs::{RuntimeLog, RuntimeLogLayer};
 use agy_bridge::{AppState, serve, tray, updater};
@@ -109,8 +109,14 @@ async fn main() -> anyhow::Result<()> {
         Commands::Launch => {
             let cfg = store.load()?;
             let proxy_url = agy_bridge::format_proxy_url(&cfg.server.host, cfg.server.port);
-            let exe = launch_with_proxy(cfg.antigravity_resources.as_deref(), &proxy_url)?;
-            println!("Launched {exe} -> {proxy_url}");
+            let launched = launch_with_proxy_detailed(
+                cfg.antigravity_resources.as_deref(),
+                &proxy_url,
+                None,
+                None,
+                cfg.hook_aicode_endpoint,
+            )?;
+            println!("Launched {} -> {proxy_url}", launched.executable);
             Ok(())
         }
         Commands::Serve {
