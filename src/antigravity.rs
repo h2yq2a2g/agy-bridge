@@ -17,9 +17,10 @@ use crate::logs::RuntimeLog;
 
 static LAUNCH_GENERATION: AtomicU64 = AtomicU64::new(0);
 const RUNTIME_HOOK_FILE: &str = "runtime_hook.json";
-const WSL_PROXY_ENV_ENTRIES: [&str; 3] = [
+const WSL_PROXY_ENV_ENTRIES: [&str; 4] = [
     "CLOUD_CODE_URL/u",
     "AICODE_ENDPOINT_URL/u",
+    "BAICODE_MANAGEMENT_ENDPOINT_URL/u",
     "GOOGLE_GEMINI_BASE_URL/u",
 ];
 
@@ -447,6 +448,7 @@ pub fn launch_with_proxy_detailed(
     let mut cmd = Command::new(&exe);
     cmd.env("CLOUD_CODE_URL", proxy_url)
         .env("AICODE_ENDPOINT_URL", proxy_url)
+        .env("BAICODE_MANAGEMENT_ENDPOINT_URL", proxy_url)
         .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
         .stdin(Stdio::null());
     #[cfg(windows)]
@@ -1312,15 +1314,15 @@ mod tests {
     fn build_wslenv_value_preserves_existing_and_deduplicates() {
         assert_eq!(
             build_wslenv_value(None),
-            "CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+            "CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
             build_wslenv_value(Some("WT_SESSION:CLOUD_CODE_URL/u:")),
-            "WT_SESSION:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+            "WT_SESSION:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
             build_wslenv_value(Some("cloud_code_url/w:FOO/p:AICODE_ENDPOINT_URL/p")),
-            "FOO/p:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+            "FOO/p:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
     }
 

@@ -23,6 +23,7 @@ use crate::config::{AuthStyle, BridgeConfig, ModelDisableReason, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route, resolve_virtual_thinking_level};
 
 const AICODE_ORIGIN: &str = "https://aicode.googleapis.com";
+const BAICODE_ORIGIN: &str = "https://businessaicode.googleapis.com";
 const GEMINI_PUBLIC_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 /// Maximum buffered JSON / SSE line payload (`32 MiB`).
 pub const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
@@ -83,6 +84,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 &headers,
                 body_bytes,
                 &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD],
+                true,
                 started,
             )
             .await;
@@ -124,10 +126,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         .await;
     }
 
-    // 2. AICode routes (/v1alpha:..., /v1main:..., /v1beta:...)
+    // 2. AICode routes (/v1alpha:..., /v1main:...)
     if is_aicode_path(path) {
         state.traffic.set_detected_route("aicode");
-        if path.ends_with(":fetchConfig") {
+        if is_config_experiments_path(path) {
             return handle_experiments_mutate(
                 state,
                 &method,
@@ -135,6 +137,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 &headers,
                 body_bytes,
                 &[AICODE_ORIGIN],
+                false,
                 started,
             )
             .await;
@@ -153,6 +156,42 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             body_bytes,
             &[AICODE_ORIGIN],
             "aicode",
+        )
+        .await;
+    }
+
+    // 2b. Business AI Code (BAIC) management routes (/v1beta:fetchDefaultConfig, /v1beta/projects/...:fetchConfig, etc.)
+    if is_baic_path(path) {
+        state.traffic.set_detected_route("baic");
+        let owned_upstreams = baic_upstreams_for_path(path);
+        let upstream_refs: Vec<&str> = owned_upstreams.iter().map(String::as_str).collect();
+        if is_config_experiments_path(path) {
+            return handle_experiments_mutate(
+                state,
+                &method,
+                path_and_query,
+                &headers,
+                body_bytes,
+                &upstream_refs,
+                false,
+                started,
+            )
+            .await;
+        }
+        if method == Method::POST && body_has_synthetic_model(&state, &body_bytes) {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "custom remote model is not forwarded to native Google BAIC RPCs",
+            );
+        }
+        return passthrough_upstreams(
+            &state,
+            &method,
+            path_and_query,
+            &headers,
+            body_bytes,
+            &upstream_refs,
+            "baic",
         )
         .await;
     }
@@ -457,6 +496,7 @@ fn cached_json_response(
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "cached response build failed"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_experiments_mutate(
     state: Arc<AppState>,
     method: &Method,
@@ -464,26 +504,23 @@ async fn handle_experiments_mutate(
     headers: &HeaderMap,
     body: Bytes,
     default_upstreams: &[&str],
+    is_cloud_code: bool,
     started: Instant,
 ) -> Response<Body> {
     let cfg = state.config_snapshot();
     let cc_upstreams = state.cloud_code_upstreams();
-    let upstreams: &[&str] = if default_upstreams.len() > 1 {
+    let upstreams: &[&str] = if is_cloud_code {
         &cc_upstreams
     } else {
         default_upstreams
     };
-    let timeout = if default_upstreams.len() == 1 {
-        Some(Duration::from_secs(2))
-    } else {
-        Some(Duration::from_secs(10))
-    };
+    let timeout = Some(Duration::from_secs(10));
 
     let (resp, origin) = match send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout).await {
         Ok(pair) => pair,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("experiments upstream error: {err}")),
     };
-    if default_upstreams.len() > 1 && resp.status().is_success() {
+    if is_cloud_code && resp.status().is_success() {
         state.set_preferred_cloud_code(&origin);
     }
 
@@ -498,7 +535,7 @@ async fn handle_experiments_mutate(
     }
 
     let out = if let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) {
-        if default_upstreams.len() == 1 {
+        if !is_cloud_code {
             if let Some(obj) = doc.as_object_mut()
                 && !obj.contains_key("experimentConfig")
                 && !obj.contains_key("experiment_config")
@@ -1443,7 +1480,8 @@ async fn passthrough_upstreams(
     label: &str,
 ) -> Response<Body> {
     let cc_upstreams = state.cloud_code_upstreams();
-    let upstreams: &[&str] = if origins.len() > 1 {
+    let is_cloud_code = label == "cloud_code";
+    let upstreams: &[&str] = if is_cloud_code {
         &cc_upstreams
     } else {
         origins
@@ -1465,7 +1503,7 @@ async fn passthrough_upstreams(
         Ok(pair) => pair,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("{label} upstream error: {err}")),
     };
-    if origins.len() > 1 && resp.status().is_success() {
+    if is_cloud_code && resp.status().is_success() {
         state.set_preferred_cloud_code(&origin);
     }
 
@@ -2561,7 +2599,41 @@ fn is_aicode_path(path: &str) -> bool {
         || path.starts_with("/v1alpha/")
         || path.starts_with("/v1main:")
         || path.starts_with("/v1main/")
-        || path.starts_with("/v1beta:")
+}
+
+fn is_baic_path(path: &str) -> bool {
+    path.starts_with("/v1beta:") || path.starts_with("/v1beta/projects/")
+}
+
+fn is_config_experiments_path(path: &str) -> bool {
+    path.ends_with(":fetchConfig") || path.ends_with(":fetchDefaultConfig")
+}
+
+fn baic_upstreams_for_path(path: &str) -> Vec<String> {
+    if let Some(after_projects) = path.strip_prefix("/v1beta/projects/")
+        && let Some((_, after_locations)) = after_projects.split_once("/locations/")
+    {
+        let loc = after_locations
+            .split([':', '/', '?'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !loc.is_empty()
+            && loc.len() <= 63
+            && !loc.eq_ignore_ascii_case("global")
+            && loc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && loc.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && loc.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            return vec![
+                format!("https://{loc}-businessaicode.googleapis.com"),
+                BAICODE_ORIGIN.to_owned(),
+            ];
+        }
+    }
+    vec![BAICODE_ORIGIN.to_owned()]
 }
 
 fn parse_standard_gemini_action(path: &str) -> Option<(String, String)> {
@@ -3312,5 +3384,47 @@ mod tests {
             assert!(eff.parent_session_id.is_none());
             assert!(eff.conversation_id.is_none());
         }
+    }
+
+    #[test]
+    fn classifies_aicode_baic_and_gemini_paths_without_overlap() {
+        assert!(is_aicode_path("/v1alpha:fetchConfig"));
+        assert!(is_aicode_path("/v1main:fetchConfig"));
+        assert!(!is_aicode_path("/v1beta:fetchDefaultConfig"));
+        assert!(!is_aicode_path("/v1beta/projects/my-proj/locations/global:fetchConfig"));
+
+        assert!(is_baic_path("/v1beta:fetchDefaultConfig"));
+        assert!(is_baic_path("/v1beta:fetchLicenses"));
+        assert!(is_baic_path("/v1beta/projects/my-proj/locations/global:fetchConfig"));
+        assert!(is_baic_path("/v1beta/projects/my-proj/locations/us-central1:fetchConfig"));
+        assert!(!is_baic_path("/v1beta/models/gemini-2.5-pro:generateContent"));
+
+        assert!(is_config_experiments_path("/v1alpha:fetchConfig"));
+        assert!(is_config_experiments_path("/v1beta:fetchDefaultConfig"));
+        assert!(is_config_experiments_path(
+            "/v1beta/projects/my-proj/locations/us-central1:fetchConfig"
+        ));
+        assert!(!is_config_experiments_path("/v1beta:fetchLicenses"));
+
+        assert_eq!(
+            baic_upstreams_for_path("/v1beta:fetchDefaultConfig"),
+            vec![BAICODE_ORIGIN.to_owned()]
+        );
+        assert_eq!(
+            baic_upstreams_for_path("/v1beta/projects/my-proj/locations/global:fetchConfig"),
+            vec![BAICODE_ORIGIN.to_owned()]
+        );
+        assert_eq!(
+            baic_upstreams_for_path("/v1beta/projects/my-proj/locations/us-central1:fetchConfig"),
+            vec![
+                "https://us-central1-businessaicode.googleapis.com".to_owned(),
+                BAICODE_ORIGIN.to_owned(),
+            ]
+        );
+        // Reject malformed/host-injection location segments cleanly.
+        assert_eq!(
+            baic_upstreams_for_path("/v1beta/projects/my-proj/locations/evil.example:fetchConfig"),
+            vec![BAICODE_ORIGIN.to_owned()]
+        );
     }
 }

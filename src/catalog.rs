@@ -1847,8 +1847,20 @@ pub fn opted_in_role_ids(cfg: &BridgeConfig) -> (Vec<String>, Vec<String>) {
     (orch, exec)
 }
 
-/// Merge opted-in Orchestrator/Executor IDs and enable orchestrator model selection in either
-/// Cloud Code `/v1internal:listExperiments` (`flags`) or AICode `:fetchConfig` (`experimentConfig.experimentFlags`).
+/// Experiment flags that route Antigravity off Cloud Code `/v1internal:*` onto AICode paths
+/// where local bridge role injection or catalog overrides can be bypassed or overwritten.
+const AICODE_ROUTING_FLAGS: &[&str] = &[
+    "use-aicode-mendel",
+    "shadow-call-aicode-mendel",
+    "use-aicode-jetski-endpoint",
+    "use-aicode-preprod-endpoint",
+    "enable-inference-traffic-migration",
+    "shadow-call-aicode-models",
+];
+
+/// Merge opted-in Orchestrator/Executor IDs, disable AICode routing handoff flags, and enable
+/// orchestrator model selection in Cloud Code `/v1internal:listExperiments` (`flags`) or
+/// AICode/BAIC `:fetchConfig` / `:fetchDefaultConfig` (`experimentConfig.experimentFlags`).
 ///
 /// Returns `true` if `doc` was modified.
 pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
@@ -1858,28 +1870,31 @@ pub fn merge_orchestrator_roles(doc: &mut Value, cfg: &BridgeConfig) -> bool {
             && (is_native_orchestrator_id(&m.upstream_model) || is_native_worker_id(&m.upstream_model))
             && cfg.remotes.iter().any(|r| r.enabled && r.id == m.remote_id)
     });
-    if orch.is_empty() && exec.is_empty() && !has_agent_models {
-        return false;
-    }
+    let inject_roles = !orch.is_empty() || !exec.is_empty() || has_agent_models;
     let Some(root) = doc.as_object_mut() else {
         return false;
     };
 
     if let Some(flags) = root.get_mut("flags").and_then(Value::as_array_mut) {
-        return patch_flags_array(flags, cfg, &orch, &exec, false);
+        return patch_flags_array(flags, cfg, &orch, &exec, inject_roles, false);
     }
 
     for (cfg_key, flags_key, is_snake) in [
         ("experimentConfig", "experimentFlags", false),
         ("experiment_config", "experiment_flags", true),
     ] {
-        if let Some(exp_obj) = root.get_mut(cfg_key).and_then(Value::as_object_mut)
-            && let Some(flags) = exp_obj
-                .entry(flags_key)
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-        {
-            return patch_flags_array(flags, cfg, &orch, &exec, is_snake);
+        if let Some(exp_obj) = root.get_mut(cfg_key).and_then(Value::as_object_mut) {
+            let flags = if inject_roles {
+                exp_obj
+                    .entry(flags_key)
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+            } else {
+                exp_obj.get_mut(flags_key).and_then(Value::as_array_mut)
+            };
+            if let Some(flags) = flags {
+                return patch_flags_array(flags, cfg, &orch, &exec, inject_roles, is_snake);
+            }
         }
     }
 
@@ -1891,6 +1906,7 @@ fn patch_flags_array(
     cfg: &BridgeConfig,
     orch: &[String],
     exec: &[String],
+    inject_roles: bool,
     default_snake: bool,
 ) -> bool {
     let mut changed = false;
@@ -1907,8 +1923,28 @@ fn patch_flags_array(
         let Some(obj) = flag.as_object_mut() else {
             continue;
         };
-        match obj.get("name").and_then(Value::as_str) {
-            Some("enable-orchestrator-model-selection") => {
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if AICODE_ROUTING_FLAGS.contains(&name) {
+            let key = if obj.contains_key("bool_value") {
+                "bool_value"
+            } else if obj.contains_key("boolValue") {
+                "boolValue"
+            } else {
+                bool_key
+            };
+            if obj.get(key).and_then(Value::as_bool) == Some(true) {
+                obj.insert(key.to_owned(), Value::Bool(false));
+                changed = true;
+            }
+            continue;
+        }
+        if !inject_roles {
+            continue;
+        }
+        match name {
+            "enable-orchestrator-model-selection" => {
                 found_selection = true;
                 let key = if obj.contains_key("bool_value") {
                     "bool_value"
@@ -1922,7 +1958,7 @@ fn patch_flags_array(
                     changed = true;
                 }
             }
-            Some("orchestrator-model-roles") => {
+            "orchestrator-model-roles" => {
                 found_roles = true;
                 let value_key = if obj.get("stringValue").and_then(Value::as_str).is_some() {
                     "stringValue"
@@ -1962,7 +1998,7 @@ fn patch_flags_array(
         }
     }
 
-    if !found_selection {
+    if inject_roles && !found_selection {
         flags.push(json!({
             "name": "enable-orchestrator-model-selection",
             bool_key: true
@@ -1970,7 +2006,7 @@ fn patch_flags_array(
         changed = true;
     }
 
-    if !found_roles {
+    if inject_roles && !found_roles {
         let mut decoded = json!({
             "orchestrators": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"],
             "executors": ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"]
@@ -2263,6 +2299,56 @@ mod tests {
         let orch = parsed["orchestrators"].as_array().expect("orch");
         assert!(orch.contains(&json!("custom-cpa-claude-opus-5-5-high")));
         assert!(orch.contains(&json!("custom-cpa-claude-opus-5-5")));
+    }
+
+    #[test]
+    fn disables_aicode_routing_flags_in_cloud_code_and_baic_responses() {
+        let cfg = sample_cfg();
+        let mut cc = json!({
+            "flags": [
+                { "name": "use-aicode-mendel", "boolValue": true },
+                { "name": "shadow-call-aicode-mendel", "boolValue": true },
+                { "name": "use-aicode-jetski-endpoint", "boolValue": true },
+                { "name": "use-aicode-preprod-endpoint", "boolValue": true },
+                { "name": "enable-inference-traffic-migration", "boolValue": true },
+                { "name": "shadow-call-aicode-models", "boolValue": true },
+                { "name": "unrelated-flag", "boolValue": true },
+                {
+                    "name": "orchestrator-model-roles",
+                    "stringValue": "{\"orchestrators\":[\"gemini-4-neon\"],\"executors\":[\"gemini-4-hydrogen\"]}"
+                }
+            ]
+        });
+        assert!(merge_orchestrator_roles(&mut cc, &cfg));
+        let flags = cc["flags"].as_array().expect("flags");
+        for name in AICODE_ROUTING_FLAGS {
+            let entry = flags.iter().find(|f| f["name"] == *name).expect("flag");
+            assert_eq!(entry["boolValue"], false, "expected {name} forced false");
+        }
+        assert_eq!(
+            flags.iter().find(|f| f["name"] == "unrelated-flag").expect("unrelated")["boolValue"],
+            true
+        );
+
+        // Even with zero opted-in orchestrator/executor roles, AICode routing flags are still
+        // disabled so Antigravity stays on Cloud Code transport without synthesizing roles.
+        let mut empty_cfg = sample_cfg();
+        for m in &mut empty_cfg.models {
+            m.native_roles.clear();
+        }
+        let mut baic_snake = json!({
+            "experiment_config": {
+                "experiment_flags": [
+                    { "name": "use-aicode-mendel", "bool_value": true }
+                ]
+            }
+        });
+        assert!(merge_orchestrator_roles(&mut baic_snake, &empty_cfg));
+        let snake_flags = baic_snake["experiment_config"]["experiment_flags"]
+            .as_array()
+            .expect("snake_flags");
+        assert_eq!(snake_flags.len(), 1);
+        assert_eq!(snake_flags[0]["bool_value"], false);
     }
 
     #[test]
