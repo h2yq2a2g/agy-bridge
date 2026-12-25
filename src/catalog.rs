@@ -1858,6 +1858,708 @@ const AICODE_ROUTING_FLAGS: &[&str] = &[
     "shadow-call-aicode-models",
 ];
 
+/// Extract lowercase `MODEL_PLACEHOLDER_*` slot names from a raw BAIC `:fetchConfig` /
+/// `:fetchDefaultConfig` response prior to bridge injection.
+#[must_use]
+pub fn extract_baic_native_slots(doc: &Value) -> HashSet<String> {
+    let mut slots = HashSet::new();
+    let Some(experiences) = doc
+        .get("availableExperiences")
+        .or_else(|| doc.get("available_experiences"))
+        .and_then(Value::as_array)
+    else {
+        return slots;
+    };
+    for exp in experiences {
+        let name = exp.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.trim().to_ascii_lowercase().starts_with("custom-") {
+            continue;
+        }
+        if let Some(slot) = exp
+            .get("surfaceConfig")
+            .or_else(|| exp.get("surface_config"))
+            .and_then(|s| {
+                s.get("clientModelEnumName")
+                    .or_else(|| s.get("client_model_enum_name"))
+            })
+            .and_then(Value::as_str)
+        {
+            let clean = slot.trim().trim_start_matches("models/").to_ascii_lowercase();
+            if !clean.is_empty() {
+                slots.insert(clean);
+            }
+        }
+    }
+    slots
+}
+
+/// Merge opted-in remote models and `agySurfaceConfig.agentExperiences` entries into a Business
+/// AI Code (BAIC) `:fetchConfig` or `:fetchDefaultConfig` response so custom/external models
+/// appear in Antigravity's native picker and Orchestrator Planner/Executor dropdowns on Business
+/// and PAYG accounts as well as personal Cloud Code accounts.
+///
+/// Returns `(assigned_slots, newly_learned_icons, modified)`.
+pub fn merge_baic_config_catalog(
+    doc: &mut Value,
+    cfg: &BridgeConfig,
+    cached_icons: Option<&LearnedIcons>,
+    existing_slots: Option<&HashMap<String, String>>,
+) -> (HashMap<String, String>, LearnedIcons, bool) {
+    let Some(root) = doc.as_object_mut() else {
+        return (HashMap::new(), LearnedIcons::default(), false);
+    };
+    let is_snake = root.contains_key("available_experiences")
+        || root.contains_key("agy_surface_config")
+        || root.contains_key("experiment_config");
+    let exp_list_key = if is_snake {
+        "available_experiences"
+    } else {
+        "availableExperiences"
+    };
+    let surface_key = if is_snake {
+        "agy_surface_config"
+    } else {
+        "agySurfaceConfig"
+    };
+    let agent_key = if is_snake {
+        "agent_experiences"
+    } else {
+        "agentExperiences"
+    };
+    let names_key = if is_snake {
+        "experience_names"
+    } else {
+        "experienceNames"
+    };
+
+    let Some(experiences) = root.get(exp_list_key).and_then(Value::as_array) else {
+        return (HashMap::new(), LearnedIcons::default(), false);
+    };
+    if experiences.is_empty() {
+        return (HashMap::new(), LearnedIcons::default(), false);
+    }
+
+    let mut live_icons = LearnedIcons::default();
+    let mut used_slots = HashSet::new();
+    let mut used_labels = HashSet::new();
+    let mut existing_names: HashSet<String> = HashSet::new();
+    let mut existing_base_models: HashMap<String, String> = HashMap::new();
+    let mut has_active_orch = false;
+    let mut has_exact_orch = false;
+    let mut has_active_worker = false;
+
+    for exp in experiences {
+        let Some(exp_name) = exp.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if exp_name.is_empty() {
+            continue;
+        }
+        let exp_lower = exp_name.to_ascii_lowercase();
+        existing_names.insert(exp_lower.clone());
+        let sc = exp
+            .get("surfaceConfig")
+            .or_else(|| exp.get("surface_config"));
+        let disabled = sc
+            .and_then(|s| s.get("disabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !disabled {
+            if is_native_orchestrator_id(&exp_lower) {
+                has_active_orch = true;
+            }
+            if exp_lower == "gemini-pro-orchestrator" {
+                has_exact_orch = true;
+            }
+            if is_native_worker_id(&exp_lower) {
+                has_active_worker = true;
+            }
+            existing_base_models.insert(exp_lower.clone(), exp_name.to_owned());
+        }
+        if let Some(slot) = sc
+            .and_then(|s| {
+                s.get("clientModelEnumName")
+                    .or_else(|| s.get("client_model_enum_name"))
+            })
+            .and_then(Value::as_str)
+        {
+            used_slots.insert(slot.trim().to_ascii_uppercase());
+        }
+        if let Some(model_obj) = exp.get("model").and_then(Value::as_object) {
+            if !disabled
+                && let Some(disp) = model_obj
+                    .get("displayName")
+                    .or_else(|| model_obj.get("display_name"))
+                    .and_then(Value::as_str)
+            {
+                used_labels.insert(disp.trim().to_ascii_lowercase());
+            }
+            if !exp_lower.starts_with("custom-")
+                && let Some(icon) = model_obj
+                    .get("iconDetails")
+                    .or_else(|| model_obj.get("icon_details"))
+                    .filter(|v| is_valid_icon_details(v))
+            {
+                let stripped = exp_lower.strip_suffix("-disabled").unwrap_or(&exp_lower);
+                live_icons
+                    .by_exact
+                    .entry(stripped.to_owned())
+                    .or_insert_with(|| icon.clone());
+                live_icons
+                    .by_base
+                    .entry(canonical_icon_base(stripped))
+                    .or_insert_with(|| icon.clone());
+                let provider = infer_model_provider(stripped);
+                live_icons
+                    .by_provider
+                    .entry(provider.to_owned())
+                    .or_insert_with(|| icon.clone());
+            }
+        }
+    }
+
+    let mut effective_icons = cached_icons.cloned().unwrap_or_default();
+    effective_icons.merge_from(&live_icons);
+
+    let enabled_remotes: HashSet<&str> = cfg
+        .remotes
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+    let mut picker_models: Vec<&CustomModelConfig> = Vec::new();
+    for m in &cfg.models {
+        if !m.enabled || !enabled_remotes.contains(m.remote_id.as_str()) {
+            continue;
+        }
+        let has_native_role = !m.native_roles.is_empty();
+        let norm = m
+            .upstream_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        if is_disabled_model_id(&norm) || is_disabled_model_id(&m.id) {
+            continue;
+        }
+        let is_worker = is_native_worker_id(&norm);
+        if !m.show_in_picker && !has_native_role && !is_worker {
+            continue;
+        }
+        if cfg.master_mode == MasterMode::Remote
+            && cfg.hide_mapped_duplicates_in_picker
+            && cfg.auto_map_native
+            && existing_base_models.contains_key(&norm)
+            && matches!(
+                crate::routing::resolve_route(cfg, &norm, false),
+                crate::routing::RouteDecision::Remote { .. }
+            )
+        {
+            continue;
+        }
+        picker_models.push(m);
+    }
+
+    let mut sticky_by_model: HashMap<&str, (u32, String)> = HashMap::new();
+    if let Some(slots) = existing_slots {
+        for (slot_key, model_id) in slots {
+            if let Some((num, upper)) = parse_allocatable_placeholder(slot_key)
+                && !used_slots.contains(&upper)
+            {
+                sticky_by_model
+                    .entry(model_id.as_str())
+                    .and_modify(|cur| {
+                        if num < cur.0 {
+                            *cur = (num, upper.clone());
+                        }
+                    })
+                    .or_insert((num, upper));
+            }
+        }
+    }
+
+    let mut explicit_effort_groups: HashSet<String> = HashSet::new();
+    for model in &cfg.models {
+        if !model.enabled
+            || !enabled_remotes.contains(model.remote_id.as_str())
+            || is_disabled_model_id(&model.id)
+            || is_disabled_model_id(&model.upstream_model)
+        {
+            continue;
+        }
+        let norm = crate::routing::strip_models_prefix(&model.upstream_model).to_ascii_lowercase();
+        if is_native_orchestrator_id(&norm) || is_native_worker_id(&norm) {
+            continue;
+        }
+        let slug = catalog_slug(model);
+        if let Some((prefix, _)) = parse_slug_effort(&slug) {
+            explicit_effort_groups.insert(resolved_effort_group_slug(model, prefix));
+        }
+    }
+
+    struct PlannedBaicEntry<'a> {
+        model: &'a CustomModelConfig,
+        norm: String,
+        is_worker: bool,
+        is_agent_native: bool,
+        slug: String,
+        slot_target: String,
+        virtual_effort: Option<EffortMeta>,
+    }
+
+    let mut planned: Vec<PlannedBaicEntry<'_>> = Vec::with_capacity(picker_models.len());
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    for model in &picker_models {
+        let norm = crate::routing::strip_models_prefix(&model.upstream_model).to_ascii_lowercase();
+        let is_orch = is_native_orchestrator_id(&norm);
+        let is_worker = is_native_worker_id(&norm);
+        let is_agent_native = is_orch || is_worker;
+        let base_slug = if is_agent_native {
+            norm.clone()
+        } else {
+            catalog_slug(model)
+        };
+        let virtual_group_key = resolved_effort_group_slug(model, &base_slug);
+        let virtual_metas = if cfg.group_thinking_levels
+            && !is_agent_native
+            && parse_slug_effort(&base_slug).is_none()
+            && !explicit_effort_groups.contains(&virtual_group_key)
+        {
+            resolve_thinking_level_metas(&model.thinking_levels)
+        } else {
+            Vec::new()
+        };
+
+        if virtual_metas.len() >= 2 {
+            for meta in virtual_metas {
+                let slug = format!("{virtual_group_key}-{}", meta.suffix);
+                if !seen_slugs.insert(slug.clone()) {
+                    continue;
+                }
+                planned.push(PlannedBaicEntry {
+                    model,
+                    norm: norm.clone(),
+                    is_worker: false,
+                    is_agent_native: false,
+                    slug,
+                    slot_target: encode_slot_target(&model.id, Some(meta.suffix)),
+                    virtual_effort: Some(meta),
+                });
+            }
+        } else {
+            let final_slug = if !is_agent_native
+                && let Some((prefix, meta)) = parse_slug_effort(&base_slug)
+            {
+                let group_key = resolved_effort_group_slug(model, prefix);
+                format!("{group_key}-{}", meta.suffix)
+            } else {
+                base_slug
+            };
+            if !seen_slugs.insert(final_slug.clone()) {
+                continue;
+            }
+            planned.push(PlannedBaicEntry {
+                model,
+                norm,
+                is_worker,
+                is_agent_native,
+                slug: final_slug,
+                slot_target: model.id.clone(),
+                virtual_effort: None,
+            });
+        }
+    }
+
+    let mut resolved_slots: Vec<Option<String>> = vec![None; planned.len()];
+    for (idx, item) in planned.iter().enumerate() {
+        if item.is_agent_native
+            && let Some(pref) = preferred_native_slot(&item.norm)
+            && used_slots.insert(pref.to_owned())
+        {
+            resolved_slots[idx] = Some(pref.to_owned());
+        } else if let Some((_, sticky)) = sticky_by_model.get(item.slot_target.as_str())
+            && used_slots.insert(sticky.clone())
+        {
+            resolved_slots[idx] = Some(sticky.clone());
+        }
+    }
+    for slot_opt in &mut resolved_slots {
+        if slot_opt.is_none() {
+            *slot_opt = next_free_placeholder(&mut used_slots);
+        }
+    }
+
+    let mut assigned_slots: HashMap<String, String> = HashMap::new();
+    let mut added_experiences: Vec<Value> = Vec::new();
+    let mut added_agent_names: Vec<String> = Vec::new();
+    let mut modified = false;
+
+    for (item, slot_opt) in planned.into_iter().zip(resolved_slots) {
+        let Some(slot) = slot_opt else {
+            continue;
+        };
+        if existing_names.contains(&item.slug.to_ascii_lowercase()) {
+            continue;
+        }
+        // Only persist custom/remote synthetic mappings into `catalog_slots.json`.
+        // Re-injecting a bare native orchestrator/worker identity must not steal its slot key
+        // away from custom models when `set_catalog_slots` replaces the slot index.
+        assigned_slots.insert(slot.to_ascii_lowercase(), item.slot_target);
+
+        let mut display = item.model.display_name.trim().to_owned();
+        if display.is_empty() {
+            display.clone_from(&item.model.upstream_model);
+        }
+        if let Some(meta) = item.virtual_effort {
+            let clean_base = strip_display_effort(&display);
+            let base = if clean_base.is_empty() {
+                item.model.upstream_model.trim()
+            } else {
+                clean_base.as_str()
+            };
+            display = format!("{base} ({})", meta.display_name);
+        }
+        if !item.is_agent_native && used_labels.contains(&display.to_ascii_lowercase()) {
+            let base_disp = display.clone();
+            display = format!("{base_disp} (Remote)");
+            let mut dup_idx = 2u32;
+            while used_labels.contains(&display.to_ascii_lowercase()) {
+                display = format!("{base_disp} (Remote #{dup_idx})");
+                dup_idx += 1;
+            }
+        }
+        used_labels.insert(display.to_ascii_lowercase());
+
+        let provider = infer_model_provider(&item.norm);
+        let icon_details = effective_icons.resolve(&item.norm, provider);
+        let exp = build_baic_experience_entry(
+            &item.slug,
+            &slot,
+            &display,
+            item.model.context_window,
+            item.model.max_output_tokens,
+            item.model.supports_images,
+            item.model.supports_thinking,
+            provider,
+            icon_details.as_ref(),
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
+            is_snake,
+        );
+        existing_names.insert(item.slug.to_ascii_lowercase());
+        added_experiences.push(exp);
+        if !item.is_worker || !item.model.native_roles.is_empty() {
+            added_agent_names.push(item.slug);
+        }
+    }
+
+    // Apply context window overrides & checkpointer/preset experiments to existing BAIC native
+    // experiences that are remote-routed or exceed `global_max_context_window`.
+    if let Some(exp_arr) = root.get_mut(exp_list_key).and_then(Value::as_array_mut) {
+        for exp in exp_arr.iter_mut() {
+            let exp_name = exp
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if exp_name.is_empty() || exp_name.to_ascii_lowercase().starts_with("custom-") {
+                continue;
+            }
+            let in_key = if is_snake { "input_token_limit" } else { "inputTokenLimit" };
+            let out_key = if is_snake { "output_token_limit" } else { "outputTokenLimit" };
+            let (native_cw, native_out) = {
+                let Some(model_obj) = exp.get("model").and_then(Value::as_object) else {
+                    continue;
+                };
+                let cw = model_obj
+                    .get(in_key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let out_tok = model_obj
+                    .get(out_key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| 65_536u32.min(cw / 2).max(1_024));
+                (cw, out_tok)
+            };
+            let target_limits = if let crate::routing::RouteDecision::Remote { chain, .. } =
+                crate::routing::resolve_route(cfg, &exp_name, false)
+            {
+                chain
+                    .first()
+                    .map(|p| (p.model.context_window, p.model.max_output_tokens))
+            } else if let Some(cap) = cfg.global_max_context_window
+                && native_cw > cap
+            {
+                Some((native_cw, native_out))
+            } else {
+                None
+            };
+            if let Some((cw, out_tok)) = target_limits {
+                let mut temp = Map::new();
+                apply_context_window_override(
+                    &mut temp,
+                    cw,
+                    out_tok,
+                    cfg.global_max_context_window,
+                    cfg.global_context_cap_mode,
+                );
+                if let Some(model_obj) = exp.get_mut("model").and_then(Value::as_object_mut) {
+                    if let Some(new_in) = temp.get("maxTokens").and_then(Value::as_u64)
+                        && model_obj.get(in_key).and_then(Value::as_u64) != Some(new_in)
+                    {
+                        model_obj.insert(in_key.to_owned(), json!(new_in));
+                        modified = true;
+                    }
+                    if let Some(new_out) = temp.get("maxOutputTokens").and_then(Value::as_u64)
+                        && model_obj.get(out_key).and_then(Value::as_u64) != Some(new_out)
+                    {
+                        model_obj.insert(out_key.to_owned(), json!(new_out));
+                        modified = true;
+                    }
+                }
+                if let Some(ccpa_exps) = temp
+                    .get("modelExperiments")
+                    .and_then(|m| m.get("experiments"))
+                    .and_then(Value::as_object)
+                {
+                    let surface_key_local = if is_snake { "surface_config" } else { "surfaceConfig" };
+                    let mexp_key = if is_snake { "model_experiments" } else { "modelExperiments" };
+                    let str_val_key = if is_snake { "string_value" } else { "stringValue" };
+                    if let Some(exp_obj) = exp.as_object_mut()
+                        && let Some(sc_obj) = exp_obj
+                            .entry(surface_key_local.to_owned())
+                            .or_insert_with(|| Value::Object(Map::new()))
+                            .as_object_mut()
+                        && let Some(mexp_obj) = sc_obj
+                            .entry(mexp_key.to_owned())
+                            .or_insert_with(|| Value::Object(Map::new()))
+                            .as_object_mut()
+                    {
+                        for (k, v) in ccpa_exps {
+                            if let Some(s) = v.get("stringValue").and_then(Value::as_str) {
+                                let desired = json!({ str_val_key: s });
+                                if mexp_obj.get(k) != Some(&desired) {
+                                    mexp_obj.insert(k.clone(), desired);
+                                    modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let orch_rule_active = has_matching_remote_rule(cfg, "gemini-pro-orchestrator");
+    let orch_role_active = has_enabled_role(cfg, NativeRole::Orchestrator);
+    let wants_orch = orch_rule_active || orch_role_active;
+    if ((wants_orch && !has_active_orch) || (orch_rule_active && !has_exact_orch))
+        && !existing_names.contains("gemini-pro-orchestrator")
+        && let Some(slot) = preferred_native_slot("gemini-pro-orchestrator")
+            .filter(|s| used_slots.insert((*s).to_owned()))
+            .map(ToOwned::to_owned)
+            .or_else(|| next_free_placeholder(&mut used_slots))
+    {
+        let (orch_cw, orch_out) = resolve_target_token_limits(cfg, "gemini-pro-orchestrator");
+        let icon = effective_icons.resolve("gemini-pro-orchestrator", "MODEL_PROVIDER_GOOGLE");
+        added_experiences.push(build_baic_experience_entry(
+            "gemini-pro-orchestrator",
+            &slot,
+            "Orchestrator (Carbon)",
+            orch_cw,
+            orch_out,
+            true,
+            true,
+            "MODEL_PROVIDER_GOOGLE",
+            icon.as_ref(),
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
+            is_snake,
+        ));
+        assigned_slots.insert(
+            slot.to_ascii_lowercase(),
+            "gemini-pro-orchestrator".to_owned(),
+        );
+        added_agent_names.insert(0, "gemini-pro-orchestrator".to_owned());
+    }
+
+    let wants_worker = wants_orch
+        || has_matching_remote_rule(cfg, "gemini-flash-worker-agy")
+        || has_enabled_role(cfg, NativeRole::Executor);
+    if wants_worker
+        && !has_active_worker
+        && !existing_names.contains("gemini-flash-worker-agy")
+        && let Some(slot) = preferred_native_slot("gemini-flash-worker-agy")
+            .filter(|s| used_slots.insert((*s).to_owned()))
+            .map(ToOwned::to_owned)
+            .or_else(|| next_free_placeholder(&mut used_slots))
+    {
+        let (worker_cw, worker_out) = resolve_target_token_limits(cfg, "gemini-flash-worker-agy");
+        let icon = effective_icons.resolve("gemini-flash-worker-agy", "MODEL_PROVIDER_GOOGLE");
+        added_experiences.push(build_baic_experience_entry(
+            "gemini-flash-worker-agy",
+            &slot,
+            "Worker (Hydrogen)",
+            worker_cw,
+            worker_out,
+            true,
+            true,
+            "MODEL_PROVIDER_GOOGLE",
+            icon.as_ref(),
+            cfg.global_max_context_window,
+            cfg.global_context_cap_mode,
+            is_snake,
+        ));
+        assigned_slots.insert(
+            slot.to_ascii_lowercase(),
+            "gemini-flash-worker-agy".to_owned(),
+        );
+    }
+
+    if !added_experiences.is_empty()
+        && let Some(exp_arr) = root.get_mut(exp_list_key).and_then(Value::as_array_mut)
+    {
+        exp_arr.extend(added_experiences);
+        modified = true;
+    }
+
+    if !added_agent_names.is_empty() {
+        let surface_obj = root
+            .entry(surface_key.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(surface_map) = surface_obj.as_object_mut() {
+            let group_obj = surface_map
+                .entry(agent_key.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(group_map) = group_obj.as_object_mut() {
+                let names_arr = group_map
+                    .entry(names_key.to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                modified |= append_unique_strings(Some(names_arr), &added_agent_names);
+            }
+        }
+    }
+
+    (assigned_slots, live_icons, modified)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_baic_experience_entry(
+    name: &str,
+    slot: &str,
+    display_name: &str,
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_images: bool,
+    supports_thinking: bool,
+    provider: &str,
+    icon_details: Option<&Value>,
+    global_cap: Option<u32>,
+    cap_mode: ContextCapMode,
+    is_snake: bool,
+) -> Value {
+    let mut temp = Map::new();
+    apply_context_window_override(&mut temp, context_window, max_output_tokens, global_cap, cap_mode);
+    let input_limit = temp
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(context_window.max(1_024)));
+    let output_limit = temp
+        .get("maxOutputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(max_output_tokens.max(1_024)));
+
+    let mut features = vec!["FUNCTION_CALLING", "JSON_SCHEMA_OUTPUT"];
+    let mut mime_types = vec!["text/plain"];
+    if supports_images {
+        features.push("IMAGE_INPUT");
+        mime_types.extend(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    }
+    if supports_thinking {
+        features.push("THINKING");
+    }
+    let baic_provider = match provider {
+        "MODEL_PROVIDER_GOOGLE" => "GOOGLE",
+        "MODEL_PROVIDER_ANTHROPIC" => "ANTHROPIC",
+        "MODEL_PROVIDER_OPENAI" => "OPENAI",
+        _ => "OTHER",
+    };
+
+    let mut model_obj = Map::new();
+    if is_snake {
+        model_obj.insert("model_id".to_owned(), Value::String(name.to_owned()));
+        model_obj.insert("display_name".to_owned(), Value::String(display_name.to_owned()));
+        model_obj.insert("input_token_limit".to_owned(), json!(input_limit));
+        model_obj.insert("output_token_limit".to_owned(), json!(output_limit));
+        model_obj.insert("supported_features".to_owned(), json!(features));
+        model_obj.insert("model_provider".to_owned(), Value::String(baic_provider.to_owned()));
+        model_obj.insert("supported_mime_types".to_owned(), json!(mime_types));
+        if let Some(icon) = icon_details {
+            let mut baic_icon = Map::new();
+            if let Some(u) = icon.get("uri").and_then(Value::as_str) {
+                baic_icon.insert("uri".to_owned(), Value::String(u.to_owned()));
+            }
+            if let Some(du) = icon.get("darkUri").and_then(Value::as_str) {
+                baic_icon.insert("dark_uri".to_owned(), Value::String(du.to_owned()));
+            }
+            if !baic_icon.is_empty() {
+                model_obj.insert("icon_details".to_owned(), Value::Object(baic_icon));
+            }
+        }
+    } else {
+        model_obj.insert("modelId".to_owned(), Value::String(name.to_owned()));
+        model_obj.insert("displayName".to_owned(), Value::String(display_name.to_owned()));
+        model_obj.insert("inputTokenLimit".to_owned(), json!(input_limit));
+        model_obj.insert("outputTokenLimit".to_owned(), json!(output_limit));
+        model_obj.insert("supportedFeatures".to_owned(), json!(features));
+        model_obj.insert("modelProvider".to_owned(), Value::String(baic_provider.to_owned()));
+        model_obj.insert("supportedMimeTypes".to_owned(), json!(mime_types));
+        if let Some(icon) = icon_details {
+            model_obj.insert("iconDetails".to_owned(), icon.clone());
+        }
+    }
+
+    let mut exp_map = Map::new();
+    let bool_val_key = if is_snake { "bool_value" } else { "boolValue" };
+    let str_val_key = if is_snake { "string_value" } else { "stringValue" };
+    exp_map.insert(
+        "supports_thought_circulation".to_owned(),
+        json!({ bool_val_key: supports_thinking }),
+    );
+    if let Some(ccpa_exps) = temp
+        .get("modelExperiments")
+        .and_then(|m| m.get("experiments"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in ccpa_exps {
+            if let Some(s) = v.get("stringValue").and_then(Value::as_str) {
+                exp_map.insert(k.clone(), json!({ str_val_key: s }));
+            }
+        }
+    }
+    let mut surface_obj = Map::new();
+    if is_snake {
+        surface_obj.insert("client_model_enum_name".to_owned(), Value::String(slot.to_owned()));
+        surface_obj.insert("model_experiments".to_owned(), Value::Object(exp_map));
+        json!({
+            "name": name,
+            "model": Value::Object(model_obj),
+            "surface_config": Value::Object(surface_obj)
+        })
+    } else {
+        surface_obj.insert("clientModelEnumName".to_owned(), Value::String(slot.to_owned()));
+        surface_obj.insert("modelExperiments".to_owned(), Value::Object(exp_map));
+        json!({
+            "name": name,
+            "model": Value::Object(model_obj),
+            "surfaceConfig": Value::Object(surface_obj)
+        })
+    }
+}
+
 /// Merge opted-in Orchestrator/Executor IDs, disable AICode routing handoff flags, and enable
 /// orchestrator model selection in Cloud Code `/v1internal:listExperiments` (`flags`) or
 /// AICode/BAIC `:fetchConfig` / `:fetchDefaultConfig` (`experimentConfig.experimentFlags`).
@@ -2349,6 +3051,75 @@ mod tests {
             .expect("snake_flags");
         assert_eq!(snake_flags.len(), 1);
         assert_eq!(snake_flags[0]["bool_value"], false);
+    }
+
+    #[test]
+    fn merges_custom_models_and_roles_into_baic_fetch_config() {
+        let mut cfg = sample_cfg();
+        cfg.global_max_context_window = Some(512_000);
+        let mut baic = json!({
+            "availableExperiences": [{
+                "name": "gemini-4-neon-high",
+                "model": {
+                    "modelId": "gemini-4-neon-high",
+                    "displayName": "Gemini 4 Neon (High)",
+                    "inputTokenLimit": 1000000,
+                    "outputTokenLimit": 65536,
+                    "modelProvider": "GOOGLE"
+                },
+                "surfaceConfig": {
+                    "clientModelEnumName": "MODEL_PLACEHOLDER_M100",
+                    "modelExperiments": {}
+                }
+            }],
+            "agySurfaceConfig": {
+                "agentExperiences": {
+                    "experienceNames": ["gemini-4-neon-high"],
+                    "defaultExperience": "gemini-4-neon-high"
+                }
+            },
+            "experimentConfig": {
+                "experimentFlags": [
+                    { "name": "use-aicode-mendel", "boolValue": true },
+                    {
+                        "name": "orchestrator-model-roles",
+                        "stringValue": "{\"orchestrators\":[\"gemini-4-neon\"],\"executors\":[\"gemini-4-hydrogen\"]}"
+                    }
+                ]
+            }
+        });
+
+        let (slots, _, modified) = merge_baic_config_catalog(&mut baic, &cfg, None, None);
+        assert!(modified);
+        assert!(!slots.is_empty());
+
+        let exps = baic["availableExperiences"].as_array().expect("exps");
+        assert!(exps.iter().any(|e| e["name"] == "custom-cpa-claude-opus-5-5-high"));
+        assert!(exps.iter().any(|e| e["name"] == "gemini-pro-orchestrator"));
+        assert!(exps.iter().any(|e| e["name"] == "gemini-flash-worker-agy"));
+        assert_eq!(
+            exps[0]["model"]["inputTokenLimit"],
+            effective_model_max_tokens(512_000, 65_536)
+        );
+        assert!(
+            exps[0]["surfaceConfig"]["modelExperiments"]
+                .get(CHECKPOINTER_EXPERIMENT_KEY)
+                .is_some()
+        );
+
+        let agent_names = baic["agySurfaceConfig"]["agentExperiences"]["experienceNames"]
+            .as_array()
+            .expect("agent_names");
+        assert!(agent_names.contains(&json!("custom-cpa-claude-opus-5-5-high")));
+        assert!(agent_names.contains(&json!("gemini-pro-orchestrator")));
+        assert!(!agent_names.contains(&json!("gemini-flash-worker-agy")));
+
+        assert!(merge_orchestrator_roles(&mut baic, &cfg));
+        let flags = baic["experimentConfig"]["experimentFlags"].as_array().expect("flags");
+        assert_eq!(
+            flags.iter().find(|f| f["name"] == "use-aicode-mendel").expect("mendel")["boolValue"],
+            false
+        );
     }
 
     #[test]

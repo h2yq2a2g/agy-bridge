@@ -16,8 +16,9 @@ use url::Url;
 
 use crate::{AppState, CLOUD_CODE_DAILY, CLOUD_CODE_PROD};
 use crate::catalog::{
-    extract_native_catalog_models, extract_native_upstream_slots, is_background_model,
-    merge_catalog_with_icons, merge_orchestrator_roles,
+    extract_baic_native_slots, extract_native_catalog_models, extract_native_upstream_slots,
+    is_background_model, merge_baic_config_catalog, merge_catalog_with_icons,
+    merge_orchestrator_roles,
 };
 use crate::config::{AuthStyle, BridgeConfig, ModelDisableReason, RemoteConfig};
 use crate::routing::{RemoteCandidate, RouteDecision, resolve_route, resolve_virtual_thinking_level};
@@ -85,6 +86,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 body_bytes,
                 &[CLOUD_CODE_DAILY, CLOUD_CODE_PROD],
                 true,
+                false,
                 started,
             )
             .await;
@@ -101,7 +103,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 &headers,
                 body_bytes,
                 is_stream,
-                true,
+                GenerationWire::CloudCode,
                 started,
             )
             .await;
@@ -129,6 +131,23 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     // 2. AICode routes (/v1alpha:..., /v1main:...)
     if is_aicode_path(path) {
         state.traffic.set_detected_route("aicode");
+        if method == Method::POST
+            && (path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent"))
+        {
+            let is_stream = path.ends_with(":streamGenerateContent")
+                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+            return handle_generation(
+                state,
+                path_and_query,
+                None,
+                &headers,
+                body_bytes,
+                is_stream,
+                GenerationWire::Aicode,
+                started,
+            )
+            .await;
+        }
         if is_config_experiments_path(path) {
             return handle_experiments_mutate(
                 state,
@@ -137,6 +156,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 &headers,
                 body_bytes,
                 &[AICODE_ORIGIN],
+                false,
                 false,
                 started,
             )
@@ -160,11 +180,28 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         .await;
     }
 
-    // 2b. Business AI Code (BAIC) management routes (/v1beta:fetchDefaultConfig, /v1beta/projects/...:fetchConfig, etc.)
+    // 2b. Business AI Code (BAIC) routes (/v1beta:fetchDefaultConfig, /v1beta/projects/...:{fetchConfig,generateContent,streamGenerateContent}, etc.)
     if is_baic_path(path) {
         state.traffic.set_detected_route("baic");
         let owned_upstreams = baic_upstreams_for_path(path);
         let upstream_refs: Vec<&str> = owned_upstreams.iter().map(String::as_str).collect();
+        if method == Method::POST
+            && (path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent"))
+        {
+            let is_stream = path.ends_with(":streamGenerateContent")
+                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+            return handle_generation(
+                state,
+                path_and_query,
+                None,
+                &headers,
+                body_bytes,
+                is_stream,
+                GenerationWire::Baic,
+                started,
+            )
+            .await;
+        }
         if is_config_experiments_path(path) {
             return handle_experiments_mutate(
                 state,
@@ -174,6 +211,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 body_bytes,
                 &upstream_refs,
                 false,
+                true,
                 started,
             )
             .await;
@@ -221,7 +259,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
                 &headers,
                 body_bytes,
                 is_stream,
-                false,
+                GenerationWire::Gemini,
                 started,
             )
             .await;
@@ -505,9 +543,9 @@ async fn handle_experiments_mutate(
     body: Bytes,
     default_upstreams: &[&str],
     is_cloud_code: bool,
+    is_baic: bool,
     started: Instant,
 ) -> Response<Body> {
-    let cfg = state.config_snapshot();
     let cc_upstreams = state.cloud_code_upstreams();
     let upstreams: &[&str] = if is_cloud_code {
         &cc_upstreams
@@ -516,7 +554,23 @@ async fn handle_experiments_mutate(
     };
     let timeout = Some(Duration::from_secs(10));
 
-    let (resp, origin) = match send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout).await {
+    let (upstream_res, _) = if is_baic {
+        tokio::join!(
+            send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout),
+            state.sync_remotes_if_stale(
+                "antigravity-baic-catalog",
+                crate::CATALOG_SYNC_COOLDOWN,
+                Duration::from_secs(4),
+            ),
+        )
+    } else {
+        (
+            send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout).await,
+            false,
+        )
+    };
+    let cfg = state.config_snapshot();
+    let (resp, origin) = match upstream_res {
         Ok(pair) => pair,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("experiments upstream error: {err}")),
     };
@@ -547,8 +601,28 @@ async fn handle_experiments_mutate(
         {
             obj.insert("flags".to_owned(), json!([]));
         }
+
+        let mut modified = false;
+        if is_baic {
+            let native_baic_slots = extract_baic_native_slots(&doc);
+            if !native_baic_slots.is_empty() {
+                state.set_native_upstream_slots(native_baic_slots);
+            }
+            let cached_icons = state.catalog_icons();
+            let saved_slots = state.catalog_slots();
+            let (assigned_slots, live_icons, baic_cat_changed) =
+                merge_baic_config_catalog(&mut doc, &cfg, Some(&cached_icons), Some(&saved_slots));
+            state.merge_catalog_icons(&live_icons);
+            if !assigned_slots.is_empty() {
+                state.set_catalog_slots(assigned_slots);
+            }
+            modified |= baic_cat_changed;
+        }
         if merge_orchestrator_roles(&mut doc, &cfg) {
             info!(path = %redact_path_query(path_and_query), "injected orchestrator/executor roles into experiments");
+            modified = true;
+        }
+        if modified {
             serde_json::to_vec(&doc).unwrap_or(raw)
         } else {
             raw
@@ -575,6 +649,14 @@ async fn handle_experiments_mutate(
     build_passthrough_response(status, &resp_headers, out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationWire {
+    CloudCode,
+    Aicode,
+    Baic,
+    Gemini,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_generation(
     state: Arc<AppState>,
@@ -583,9 +665,10 @@ async fn handle_generation(
     headers: &HeaderMap,
     body: Bytes,
     is_stream: bool,
-    wrap_cloud_code: bool,
+    wire: GenerationWire,
     started: Instant,
 ) -> Response<Body> {
+    let wrap_cloud_code = wire == GenerationWire::CloudCode;
     let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json body: {err}")),
@@ -655,15 +738,23 @@ async fn handle_generation(
             drop(parsed);
             debug!(model = %requested_model, rule = ?matched_rule, "routing to native Google account");
             let cc_upstreams = state.cloud_code_upstreams();
-            let upstreams: &[&str] = if wrap_cloud_code {
-                &cc_upstreams
+            let owned_baic = if wire == GenerationWire::Baic {
+                baic_upstreams_for_path(path_and_query.split('?').next().unwrap_or(path_and_query))
             } else {
-                &[GEMINI_PUBLIC_ORIGIN]
+                Vec::new()
+            };
+            let baic_refs: Vec<&str> = owned_baic.iter().map(String::as_str).collect();
+            let upstreams: &[&str] = match wire {
+                GenerationWire::CloudCode => &cc_upstreams,
+                GenerationWire::Aicode => &[AICODE_ORIGIN],
+                GenerationWire::Baic => &baic_refs,
+                GenerationWire::Gemini => &[GEMINI_PUBLIC_ORIGIN],
             };
             stream_account_passthrough(
                 state,
                 &cfg,
                 upstreams,
+                wire == GenerationWire::CloudCode,
                 &Method::POST,
                 path_and_query,
                 headers,
@@ -1394,6 +1485,7 @@ async fn stream_account_passthrough(
     state: Arc<AppState>,
     cfg: &BridgeConfig,
     upstreams: &[&str],
+    is_cloud_code: bool,
     method: &Method,
     path_and_query: &str,
     headers: &HeaderMap,
@@ -1437,7 +1529,7 @@ async fn stream_account_passthrough(
             return json_error(StatusCode::BAD_GATEWAY, &format!("google upstream error: {err}"));
         }
     };
-    if upstreams.len() > 1 && resp.status().is_success() {
+    if is_cloud_code && resp.status().is_success() {
         state.set_preferred_cloud_code(&origin);
     }
 
@@ -2159,11 +2251,18 @@ fn extract_model_from_json(parsed: &Value) -> Option<String> {
         .or_else(|| parsed.get("model_id").and_then(Value::as_str))
         .or_else(|| {
             parsed
+                .get("aicode")
+                .and_then(|a| a.get("experience"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            parsed
                 .get("request")
                 .and_then(|r| {
                     r.get("model")
                         .or_else(|| r.get("modelId"))
                         .or_else(|| r.get("model_id"))
+                        .or_else(|| r.get("aicode").and_then(|a| a.get("experience")))
                 })
                 .and_then(Value::as_str)
         })
@@ -2171,7 +2270,10 @@ fn extract_model_from_json(parsed: &Value) -> Option<String> {
             parsed
                 .get("generateContentRequest")
                 .or_else(|| parsed.get("generate_content_request"))
-                .and_then(|r| r.get("model"))
+                .and_then(|r| {
+                    r.get("model")
+                        .or_else(|| r.get("aicode").and_then(|a| a.get("experience")))
+                })
                 .and_then(Value::as_str)
         })
         .map(str::trim)
@@ -3425,6 +3527,16 @@ mod tests {
         assert_eq!(
             baic_upstreams_for_path("/v1beta/projects/my-proj/locations/evil.example:fetchConfig"),
             vec![BAICODE_ORIGIN.to_owned()]
+        );
+
+        // Extract model from AICode / BAIC `aicode.experience` payloads as well as `model`.
+        assert_eq!(
+            extract_model_from_json(&json!({
+                "aicode": { "experience": "custom-cpa-gpt-6-3-astra-high" },
+                "contents": []
+            }))
+            .as_deref(),
+            Some("custom-cpa-gpt-6-3-astra-high")
         );
     }
 }
