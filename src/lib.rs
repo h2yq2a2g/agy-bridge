@@ -534,6 +534,7 @@ impl AppState {
             &self.proxy_url(),
             Some(Arc::clone(&self.logs)),
             chosen_cdp,
+            cfg.hook_aicode_endpoint,
         )?;
 
         self.reset_auto_sync_cooldown();

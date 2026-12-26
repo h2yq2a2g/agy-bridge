@@ -329,6 +329,8 @@ pub struct BridgeConfig {
     pub group_thinking_levels: bool,
     /// Automatically re-launch an unhooked running Antigravity Desktop instance via agy-bridge.
     pub auto_hook_antigravity: bool,
+    /// Override `AICODE_ENDPOINT_URL` when launching Antigravity (disable if Voice Dictation / gRPC-TLS fails with HTTP proxy).
+    pub hook_aicode_endpoint: bool,
     /// Automatically download, verify, and silently install new releases in the background on installed Windows builds.
     pub auto_update: bool,
     /// Optional global maximum context window cap in tokens (`None` = unlimited / use each model's limit).
@@ -358,6 +360,7 @@ impl Default for BridgeConfig {
             mirror_remote_catalog: true,
             group_thinking_levels: true,
             auto_hook_antigravity: true,
+            hook_aicode_endpoint: true,
             auto_update: true,
             global_max_context_window: None,
             global_context_cap_mode: ContextCapMode::HardCap,
