@@ -562,6 +562,20 @@
           </div>
         </label>
         <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-hook-aicode" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.hookAicode">Redirect AICode endpoint (advanced)</strong>
+            <span class="muted" data-i18n="opt.hookAicodeSub">Override AICODE_ENDPOINT_URL on launch. Keep OFF for Voice Dictation (avoids gRPC TLS mismatch); only needed if forcing USE_AICODE=1.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
+          <input type="checkbox" id="chk-hook-baicode-pred" />
+          <div class="setting-toggle-copy">
+            <strong data-i18n="opt.hookBaicodePred">Redirect Business AI Code prediction endpoint</strong>
+            <span class="muted" data-i18n="opt.hookBaicodePredSub">Override BAICODE_PREDICTION_ENDPOINT_URL on launch for Business/PAYG custom model chat. Turn OFF if Business Voice Dictation hits a gRPC TLS error.</span>
+          </div>
+        </label>
+        <label class="setting-toggle-item">
           <input type="checkbox" id="chk-auto-map" />
           <div class="setting-toggle-copy">
             <strong data-i18n="opt.autoMap">Auto-match models with the same name to Remote</strong>

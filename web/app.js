@@ -96,6 +96,10 @@
       'opt.autoUpdateSub': 'Download, SHA-256 verify, wait until chats are idle, and silently upgrade installed Windows builds without clicking.',
       'opt.autoHook': 'Auto-hook Antigravity when launched directly',
       'opt.autoHookSub': 'Automatically restart and attach bridge + visual hooks if Antigravity starts without agy-bridge.',
+      'opt.hookAicode': 'Redirect AICode endpoint (advanced)',
+      'opt.hookAicodeSub': 'Override AICODE_ENDPOINT_URL on launch. Keep OFF for Voice Dictation (avoids gRPC TLS mismatch); only needed if forcing USE_AICODE=1.',
+      'opt.hookBaicodePred': 'Redirect Business AI Code prediction endpoint',
+      'opt.hookBaicodePredSub': 'Override BAICODE_PREDICTION_ENDPOINT_URL on launch for Business/PAYG custom model chat. Turn OFF if Business Voice Dictation hits a gRPC TLS error.',
       'opt.autoMap': 'Auto-match models with the same name to Remote',
       'opt.autoMapSub': 'Route native Antigravity models automatically when your remote server has the exact same ID.',
       'opt.groupThinkingSub': 'Collapse Low / Medium / High variants into one submenu entry in Antigravity.',
@@ -435,6 +439,10 @@
       'opt.autoUpdateSub': 'Tự tải, kiểm tra SHA-256, đợi hết lượt chat đang stream rồi tự cài lại bản Windows đã cài đặt mà không cần bấm.',
       'opt.autoHook': 'Tự động hook khi Antigravity tự mở bên ngoài',
       'opt.autoHookSub': 'Tự khởi động lại và gắn bridge + hiệu ứng nền/mascot nếu Antigravity đang chạy mà chưa đi qua agy-bridge.',
+      'opt.hookAicode': 'Chuyển hướng AICode endpoint (nâng cao)',
+      'opt.hookAicodeSub': 'Ghi đè AICODE_ENDPOINT_URL khi mở Antigravity. Nên TẮT để dùng Voice Dictation (tránh lỗi gRPC TLS); chỉ bật nếu ép chạy USE_AICODE=1.',
+      'opt.hookBaicodePred': 'Chuyển hướng BAIC prediction endpoint (Business/PAYG)',
+      'opt.hookBaicodePredSub': 'Ghi đè BAICODE_PREDICTION_ENDPOINT_URL để chat model ngoài trên nick Business/PAYG. TẮT nếu Voice Dictation của nick Business bị lỗi gRPC TLS.',
       'opt.autoMap': 'Tự động khớp model trùng tên sang Remote',
       'opt.autoMapSub': 'Tự động điều hướng sang Remote khi server ngoài có đúng mã model mà Antigravity gọi.',
       'opt.groupThinkingSub': 'Gom các bản Low / Medium / High thành một mục chọn mức thinking trong menu Antigravity.',
@@ -3366,6 +3374,8 @@
     if (!config) return;
     if ($('chk-auto-update')) $('chk-auto-update').checked = config.autoUpdate !== false;
     if ($('chk-auto-hook')) $('chk-auto-hook').checked = config.autoHookAntigravity !== false;
+    if ($('chk-hook-aicode')) $('chk-hook-aicode').checked = !!config.hookAicodeEndpoint;
+    if ($('chk-hook-baicode-pred')) $('chk-hook-baicode-pred').checked = config.hookBaicodePredictionEndpoint !== false;
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
@@ -3661,6 +3671,22 @@
     try {
       await saveConfig(next);
       setTimeout(refreshAntigravity, 600);
+    } catch (err) { showToast(err.message); }
+  });
+  $('chk-hook-aicode')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.hookAicodeEndpoint = e.target.checked;
+    try {
+      await saveConfig(next);
+      showToast(t('toast.relaunchHint') || 'Saved. Relaunch Antigravity to apply.');
+    } catch (err) { showToast(err.message); }
+  });
+  $('chk-hook-baicode-pred')?.addEventListener('change', async (e) => {
+    const next = structuredClone(config);
+    next.hookBaicodePredictionEndpoint = e.target.checked;
+    try {
+      await saveConfig(next);
+      showToast(t('toast.relaunchHint') || 'Saved. Relaunch Antigravity to apply.');
     } catch (err) { showToast(err.message); }
   });
   $('chk-auto-map').addEventListener('change', async (e) => {

@@ -115,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
                 None,
                 None,
                 cfg.hook_aicode_endpoint,
+                cfg.hook_baicode_prediction_endpoint,
             )?;
             println!("Launched {} -> {proxy_url}", launched.executable);
             Ok(())

@@ -535,6 +535,7 @@ impl AppState {
             Some(Arc::clone(&self.logs)),
             chosen_cdp,
             cfg.hook_aicode_endpoint,
+            cfg.hook_baicode_prediction_endpoint,
         )?;
 
         self.reset_auto_sync_cooldown();

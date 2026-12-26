@@ -202,7 +202,7 @@ fn detect_status_inner(
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
 pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
-    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None, true)
+    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None, false, true)
         .map(|r| r.executable)
 }
 
@@ -437,6 +437,7 @@ pub fn launch_with_proxy_detailed(
     logs: Option<Arc<RuntimeLog>>,
     cdp_port: Option<u16>,
     hook_aicode_endpoint: bool,
+    hook_baicode_prediction_endpoint: bool,
 ) -> Result<LaunchResult> {
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
@@ -451,11 +452,18 @@ pub fn launch_with_proxy_detailed(
     let mut cmd = Command::new(&exe);
     cmd.env("CLOUD_CODE_URL", proxy_url)
         .env("BAICODE_MANAGEMENT_ENDPOINT_URL", proxy_url)
-        .env("BAICODE_PREDICTION_ENDPOINT_URL", proxy_url)
         .env("GOOGLE_GEMINI_BASE_URL", proxy_url)
         .stdin(Stdio::null());
     if hook_aicode_endpoint {
         cmd.env("AICODE_ENDPOINT_URL", proxy_url);
+    } else {
+        // Ensure a stale parent-shell AICODE_ENDPOINT_URL does not break gRPC-TLS Voice Dictation.
+        cmd.env_remove("AICODE_ENDPOINT_URL");
+    }
+    if hook_baicode_prediction_endpoint {
+        cmd.env("BAICODE_PREDICTION_ENDPOINT_URL", proxy_url);
+    } else {
+        cmd.env_remove("BAICODE_PREDICTION_ENDPOINT_URL");
     }
     #[cfg(windows)]
     {
@@ -466,7 +474,11 @@ pub fn launch_with_proxy_detailed(
             .map(|(_, v)| v);
         cmd.env(
             "WSLENV",
-            build_wslenv_value_with_aicode(existing_wslenv.as_deref(), hook_aicode_endpoint),
+            build_wslenv_value_with_flags(
+                existing_wslenv.as_deref(),
+                hook_aicode_endpoint,
+                hook_baicode_prediction_endpoint,
+            ),
         );
     }
     if let Some(port) = cdp_port.filter(|&p| p > 0) {
@@ -875,16 +887,30 @@ fn default_ls_log_path() -> Option<PathBuf> {
 /// Build a `WSLENV` string preserving existing entries while ensuring bridge proxy vars use `/u`.
 #[must_use]
 pub fn build_wslenv_value(existing: Option<&str>) -> String {
-    build_wslenv_value_with_aicode(existing, true)
+    build_wslenv_value_with_flags(existing, true, true)
 }
 
 /// Build a `WSLENV` string, optionally omitting `AICODE_ENDPOINT_URL/u` when AICode hooking is disabled.
 #[must_use]
 pub fn build_wslenv_value_with_aicode(existing: Option<&str>, include_aicode: bool) -> String {
+    build_wslenv_value_with_flags(existing, include_aicode, true)
+}
+
+/// Build a `WSLENV` string, optionally omitting `AICODE_ENDPOINT_URL/u` and/or
+/// `BAICODE_PREDICTION_ENDPOINT_URL/u` when gRPC-TLS Voice Dictation endpoints are left direct.
+#[must_use]
+pub fn build_wslenv_value_with_flags(
+    existing: Option<&str>,
+    include_aicode: bool,
+    include_baicode_prediction: bool,
+) -> String {
     let required_entries: Vec<&str> = WSL_PROXY_ENV_ENTRIES
         .iter()
         .copied()
-        .filter(|entry| include_aicode || *entry != "AICODE_ENDPOINT_URL/u")
+        .filter(|entry| {
+            (include_aicode || *entry != "AICODE_ENDPOINT_URL/u")
+                && (include_baicode_prediction || *entry != "BAICODE_PREDICTION_ENDPOINT_URL/u")
+        })
         .collect();
     let required_names: Vec<&str> = required_entries
         .iter()
@@ -901,6 +927,13 @@ pub fn build_wslenv_value_with_aicode(existing: Option<&str>, include_aicode: bo
             if required_names
                 .iter()
                 .any(|req| req.eq_ignore_ascii_case(var_name))
+            {
+                continue;
+            }
+            // Also drop stale forwarded entries for disabled proxy overrides so WSL matches Windows.
+            if (!include_aicode && var_name.eq_ignore_ascii_case("AICODE_ENDPOINT_URL"))
+                || (!include_baicode_prediction
+                    && var_name.eq_ignore_ascii_case("BAICODE_PREDICTION_ENDPOINT_URL"))
             {
                 continue;
             }
@@ -1347,6 +1380,14 @@ mod tests {
         assert_eq!(
             build_wslenv_value_with_aicode(Some("WT_SESSION:CLOUD_CODE_URL/u:"), false),
             "WT_SESSION:CLOUD_CODE_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
+        );
+        assert_eq!(
+            build_wslenv_value_with_flags(
+                Some("WT_SESSION:AICODE_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u"),
+                false,
+                false
+            ),
+            "WT_SESSION:CLOUD_CODE_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
     }
 
