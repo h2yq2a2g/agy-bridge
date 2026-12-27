@@ -68,20 +68,29 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
     }
 
     // 4. Bucket enabled native model pattern rules: exact (3), wildcard Account (2), wildcard Remote (2), catch-all * (1).
+    // Among wildcard matches (specificity 2), prefer the pattern with more literal (non-`*`) characters.
     let mut exact_rule: Option<&crate::config::InterceptRule> = None;
-    let mut wildcard_account: Option<&crate::config::InterceptRule> = None;
-    let mut wildcard_remote: Option<&crate::config::InterceptRule> = None;
+    let mut wildcard_account: Option<(&crate::config::InterceptRule, usize)> = None;
+    let mut wildcard_remote: Option<(&crate::config::InterceptRule, usize)> = None;
     let mut catch_all: Option<&crate::config::InterceptRule> = None;
     for rule in &cfg.rules {
         if !rule.enabled || rule.kind != RuleKind::ModelPattern {
             continue;
         }
-        match rule_specificity(normalized, &rule.pattern) {
+        let (spec, lit_len) = rule_match_rank(normalized, &rule.pattern);
+        match spec {
             3 if exact_rule.is_none() => exact_rule = Some(rule),
             2 => match rule.target {
-                RouteTarget::Account if wildcard_account.is_none() => wildcard_account = Some(rule),
-                RouteTarget::Remote if wildcard_remote.is_none() => wildcard_remote = Some(rule),
-                _ => {}
+                RouteTarget::Account => {
+                    if wildcard_account.is_none_or(|(_, best)| lit_len > best) {
+                        wildcard_account = Some((rule, lit_len));
+                    }
+                }
+                RouteTarget::Remote => {
+                    if wildcard_remote.is_none_or(|(_, best)| lit_len > best) {
+                        wildcard_remote = Some((rule, lit_len));
+                    }
+                }
             },
             1 if catch_all.is_none() => catch_all = Some(rule),
             _ => {}
@@ -93,7 +102,7 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
     }
 
     // 5. Explicit group Account rules (e.g. `*flash*, tab_* -> Account`) win over 1:1 auto-map.
-    if let Some(rule) = wildcard_account {
+    if let Some((rule, _)) = wildcard_account {
         return apply_rule(cfg, rule, normalized);
     }
 
@@ -127,7 +136,7 @@ pub fn resolve_route(cfg: &BridgeConfig, requested_model: &str, is_web_search: b
     }
 
     // 8. Wildcard Remote rules act as fallback when 1:1 auto-map / role fallback found no match.
-    if let Some(rule) = wildcard_remote {
+    if let Some((rule, _)) = wildcard_remote {
         return apply_rule(cfg, rule, normalized);
     }
 
@@ -156,7 +165,7 @@ pub fn has_enabled_exact_rule(cfg: &BridgeConfig, native_id: &str) -> bool {
 /// Classify how `decision` matched `native_id`: `"exact"`, `"manual"`, `"fallback"`, or `"account"`.
 #[must_use]
 pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &RouteDecision) -> &'static str {
-    let RouteDecision::Remote { chain, matched_rule } = decision else {
+    let RouteDecision::Remote { matched_rule, .. } = decision else {
         return "account";
     };
     if let Some(exact_rule) = cfg.rules.iter().find(|r| {
@@ -184,13 +193,7 @@ pub fn classify_native_match(cfg: &BridgeConfig, native_id: &str, decision: &Rou
             "fallback"
         };
     }
-    if matched_rule.is_none()
-        || matched_rule.as_deref() == Some("auto-map")
-        || chain.first().is_some_and(|c| {
-            strip_models_prefix(&c.model.upstream_model)
-                .eq_ignore_ascii_case(strip_models_prefix(native_id))
-        })
-    {
+    if matched_rule.is_none() || matched_rule.as_deref() == Some("auto-map") {
         "exact"
     } else {
         "fallback"
@@ -296,9 +299,29 @@ fn is_image_model(upstream_lower: &str) -> bool {
 #[must_use]
 pub fn is_non_text_model(upstream_lower: &str) -> bool {
     is_image_model(upstream_lower)
-        || ["tts", "audio", "embedding", "veo"]
+        || ["tts", "audio", "embedding", "veo", "video"]
             .iter()
             .any(|kw| upstream_lower.contains(kw))
+}
+
+fn contains_word_token(haystack: &str, token: &str) -> bool {
+    let h = haystack.as_bytes();
+    let t = token.as_bytes();
+    if t.is_empty() || h.len() < t.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + t.len();
+        let left_ok = idx == 0 || !h[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn find_image_candidate<'a>(
@@ -354,14 +377,19 @@ fn pick_family_candidate<'a>(
         ("pro", &[]),
     ];
     for (needle, hints) in GEMINI_FAMILIES {
-        if native_lower.contains(needle) {
+        let matched = if *needle == "pro" {
+            contains_word_token(native_lower, needle)
+        } else {
+            native_lower.contains(needle)
+        };
+        if matched {
             for hint in *hints {
                 if let Some(found) = find_text_candidate(candidates, |u| u.contains(hint) && !u.contains("flash")) {
                     return Some(found);
                 }
             }
             if *needle != "hydrogen" {
-                return find_text_candidate(candidates, |u| u.contains("pro") && !u.contains("flash"));
+                return find_text_candidate(candidates, |u| contains_word_token(u, "pro") && !u.contains("flash"));
             }
             return None;
         }
@@ -429,11 +457,13 @@ fn matches_exact_custom_model_identifier(
     may_be_slug: bool,
 ) -> bool {
     let id_clean = strip_models_prefix(&m.id);
+    if !may_be_slug {
+        // Only match namespaced internal IDs (e.g. `cpa/foo` decoded from a placeholder slot)
+        // so a manually disabled bare custom ID cannot shadow native Google models.
+        return id_clean.contains('/') && id_clean.eq_ignore_ascii_case(normalized);
+    }
     if id_clean.eq_ignore_ascii_case(normalized) {
         return true;
-    }
-    if !may_be_slug {
-        return false;
     }
     let slug = catalog_slug(m);
     if slug.eq_ignore_ascii_case(normalized) {
@@ -456,7 +486,7 @@ fn matches_exact_custom_model_identifier(
 }
 
 fn match_virtual_thinking_level_slug(m: &CustomModelConfig, normalized: &str) -> Option<&'static str> {
-    if m.thinking_levels.len() < 2 {
+    if !m.supports_thinking || m.thinking_levels.len() < 2 {
         return None;
     }
     let slug = catalog_slug(m);
@@ -580,33 +610,39 @@ pub fn build_fallback_chain<'a>(
     chain
 }
 
-/// Compute highest specificity match across a comma-separated pattern list.
-#[must_use]
-pub fn rule_specificity(selector: &str, patterns_csv: &str) -> u8 {
+/// Compute highest `(specificity, literal_len)` match across a comma-separated pattern list.
+fn rule_match_rank(selector: &str, patterns_csv: &str) -> (u8, usize) {
     let target = strip_models_prefix(selector).to_ascii_lowercase();
     if target.is_empty() || target.starts_with("custom-") {
-        return 0;
+        return (0, 0);
     }
-    let mut best = 0u8;
+    let mut best = (0u8, 0usize);
     for raw in patterns_csv.split(',') {
         let pattern = strip_models_prefix(raw).to_ascii_lowercase();
         if pattern.is_empty() {
             continue;
         }
+        let lit_len = pattern.bytes().filter(|&b| b != b'*').count();
         let rank = if !pattern.contains('*') {
-            u8::from(target == pattern) * 3
-        } else if pattern.bytes().all(|b| b == b'*') {
-            1
+            if target == pattern { (3, lit_len) } else { (0, 0) }
+        } else if lit_len == 0 {
+            (1, 0)
         } else if glob_match(&pattern, &target) {
-            2
+            (2, lit_len)
         } else {
-            0
+            (0, 0)
         };
         if rank > best {
             best = rank;
         }
     }
     best
+}
+
+/// Compute highest specificity match across a comma-separated pattern list.
+#[must_use]
+pub fn rule_specificity(selector: &str, patterns_csv: &str) -> u8 {
+    rule_match_rank(selector, patterns_csv).0
 }
 
 /// Simple iterative `*` wildcard matcher (case-insensitive inputs expected).
@@ -1475,5 +1511,173 @@ mod tests {
             RouteDecision::Account { matched_rule: None }
         ));
         assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-gemini-4-neon-xhigh"), None);
+    }
+
+    #[test]
+    fn routing_edge_cases_respect_thinking_video_word_boundary_glob_len_and_bare_ids() {
+        assert!(is_non_text_model("grok-imagine-video-1"));
+        assert!(!contains_word_token("proxy-provider-production", "pro"));
+        assert!(contains_word_token("gemini-2.5-pro-preview", "pro"));
+
+        let mut cfg = test_cfg();
+        // Wildcard tie-breaking prefers longer literal pattern before list order.
+        cfg.rules = vec![
+            InterceptRule {
+                id: "broad".to_owned(),
+                label: "Broad".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "*gemini*".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: Some("cpa/opus-high".to_owned()),
+            },
+            InterceptRule {
+                id: "narrow".to_owned(),
+                label: "Narrow".to_owned(),
+                enabled: true,
+                kind: RuleKind::ModelPattern,
+                pattern: "*gemini-special*".to_owned(),
+                target: RouteTarget::Remote,
+                target_model_id: Some("cpa/hydrogen-low".to_owned()),
+            },
+        ];
+        match resolve_route(&cfg, "gemini-special-v1", false) {
+            RouteDecision::Remote { chain, matched_rule } => {
+                assert_eq!(chain[0].model.id, "cpa/hydrogen-low");
+                assert_eq!(matched_rule.as_deref(), Some("Narrow"));
+            }
+            RouteDecision::Account { .. } => panic!("expected narrower wildcard rule"),
+        }
+
+        // Wildcard rule matching same upstream_model when auto_map_native=false is "fallback", not "exact".
+        cfg.auto_map_native = false;
+        cfg.rules = vec![InterceptRule {
+            id: "wc-same".to_owned(),
+            label: "WC".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "*opus*".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: Some("cpa/opus-high".to_owned()),
+        }];
+        let d_wc = resolve_route(&cfg, "claude-opus-5-5-high", false);
+        assert_eq!(classify_native_match(&cfg, "claude-opus-5-5-high", &d_wc), "fallback");
+
+        // Virtual thinking levels are ignored when supports_thinking is false.
+        cfg.models.push(CustomModelConfig {
+            id: "cpa/no-think".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "no-think".to_owned(),
+            display_name: "No Think".to_owned(),
+            enabled: true,
+            disabled_reason: None,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            custom_token_limits: false,
+            thinking_levels: vec!["low".to_owned(), "high".to_owned()],
+            supports_images: true,
+            supports_thinking: false,
+        });
+        assert_eq!(resolve_virtual_thinking_level(&cfg, "custom-cpa-no-think-high"), None);
+        assert!(matches!(
+            resolve_route(&cfg, "custom-cpa-no-think-high", false),
+            RouteDecision::Account { .. }
+        ));
+
+        // Disabled bare custom ID (no '/') must not shadow native model rules/auto-map.
+        cfg.auto_map_native = true;
+        cfg.models.push(CustomModelConfig {
+            id: "gemini-4-native-shadow".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "gemini-4-native-shadow".to_owned(),
+            display_name: "Shadow".to_owned(),
+            enabled: false,
+            disabled_reason: Some(crate::config::ModelDisableReason::User),
+            show_in_picker: false,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 200_000,
+            max_output_tokens: 65_536,
+            custom_token_limits: false,
+            thinking_levels: vec![],
+            supports_images: true,
+            supports_thinking: true,
+        });
+        cfg.rules = vec![InterceptRule {
+            id: "acc-shadow".to_owned(),
+            label: "Shadow Rule".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "gemini-4-native-shadow".to_owned(),
+            target: RouteTarget::Account,
+            target_model_id: None,
+        }];
+        match resolve_route(&cfg, "gemini-4-native-shadow", false) {
+            RouteDecision::Account { matched_rule } => {
+                assert_eq!(matched_rule.as_deref(), Some("Shadow Rule"));
+            }
+            RouteDecision::Remote { .. } => panic!("expected native rule to apply"),
+        }
+
+        // `proxy-model` must not fall back to a `provider-model` via raw `"pro"` substring.
+        let mut pro_cfg = test_cfg();
+        pro_cfg.models = vec![
+            CustomModelConfig {
+                id: "cpa/provider-chat".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "provider-chat".to_owned(),
+                display_name: "Provider Chat".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: vec![],
+                supports_images: true,
+                supports_thinking: true,
+            },
+            CustomModelConfig {
+                id: "cpa/gemini-2.5-flash".to_owned(),
+                remote_id: "cpa".to_owned(),
+                upstream_model: "gemini-2.5-flash".to_owned(),
+                display_name: "Flash".to_owned(),
+                enabled: true,
+                disabled_reason: None,
+                show_in_picker: true,
+                effort_group: None,
+                native_roles: vec![],
+                fallback_models: vec![],
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                custom_token_limits: false,
+                thinking_levels: vec![],
+                supports_images: true,
+                supports_thinking: true,
+            },
+        ];
+        pro_cfg.rules = vec![InterceptRule {
+            id: "all".to_owned(),
+            label: "All".to_owned(),
+            enabled: true,
+            kind: RuleKind::ModelPattern,
+            pattern: "*".to_owned(),
+            target: RouteTarget::Remote,
+            target_model_id: None,
+        }];
+        match resolve_route(&pro_cfg, "proxy-router", false) {
+            RouteDecision::Remote { chain, .. } => {
+                assert_eq!(chain[0].model.id, "cpa/gemini-2.5-flash");
+            }
+            RouteDecision::Account { .. } => panic!("expected flash fallback instead of false pro match"),
+        }
     }
 }

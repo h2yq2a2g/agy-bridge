@@ -104,6 +104,9 @@ pub enum ModelDisableReason {
     User,
 }
 
+/// Maximum accepted upstream request timeout in seconds.
+pub const MAX_UPSTREAM_TIMEOUT_SEC: u64 = 600;
+
 /// Minimum accepted per-model context window size in tokens.
 pub const MIN_CONTEXT_WINDOW: u32 = 4_096;
 /// Maximum accepted per-model context window size in tokens.
@@ -422,10 +425,18 @@ impl BridgeConfig {
         if self.server.port == 0 {
             return Err(BridgeError::InvalidConfig("server port must be >= 1".to_owned()));
         }
-        if !matches!(self.server.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        if !matches!(
+            self.server.host.trim(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        ) {
             return Err(BridgeError::InvalidConfig(
                 "server host must bind to loopback (127.0.0.1, localhost, or ::1)".to_owned(),
             ));
+        }
+        if self.server.upstream_timeout_sec > MAX_UPSTREAM_TIMEOUT_SEC {
+            return Err(BridgeError::InvalidConfig(format!(
+                "server upstreamTimeoutSec must be <= {MAX_UPSTREAM_TIMEOUT_SEC}"
+            )));
         }
 
         let mut remote_ids = std::collections::HashSet::with_capacity(self.remotes.len());
@@ -439,12 +450,37 @@ impl BridgeConfig {
                     remote.id
                 )));
             }
-            let parsed = Url::parse(remote.base_url.trim())
+            let raw_url = remote.base_url.trim();
+            let parsed = Url::parse(raw_url)
                 .map_err(|e| BridgeError::InvalidConfig(format!("invalid remote url '{}': {e}", remote.base_url)))?;
             if !matches!(parsed.scheme(), "http" | "https") {
                 return Err(BridgeError::InvalidConfig(format!(
                     "remote url '{}' must use http or https",
                     remote.base_url
+                )));
+            }
+            if parsed.host_str().is_none() {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "remote url '{}' is missing a host",
+                    remote.base_url
+                )));
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "remote '{}' baseUrl must not include embedded credentials",
+                    remote.id
+                )));
+            }
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "remote '{}' baseUrl must not include query parameters or fragments",
+                    remote.id
+                )));
+            }
+            if crate::proxy::is_self_loop_url(raw_url, self.server.port) {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "remote '{}' baseUrl cannot target agy-bridge's own listening port",
+                    remote.id
                 )));
             }
             let trimmed_key = remote.api_key.trim();
@@ -467,7 +503,15 @@ impl BridgeConfig {
                     || axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err()
                     || matches!(
                         k.to_ascii_lowercase().as_str(),
-                        "host" | "content-length" | "transfer-encoding" | "connection"
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "proxy-authorization"
+                            | "te"
+                            | "trailer"
+                            | "upgrade"
+                            | "keep-alive"
                     )
                 {
                     return Err(BridgeError::InvalidConfig(format!(
@@ -515,11 +559,27 @@ impl BridgeConfig {
                     model.id
                 )));
             }
+            if model.context_window > 0
+                && model.max_output_tokens > 0
+                && model.max_output_tokens > model.context_window
+            {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "model '{}' maxOutputTokens ({}) cannot exceed contextWindow ({})",
+                    model.id, model.max_output_tokens, model.context_window
+                )));
+            }
         }
 
+        let mut rule_ids = std::collections::HashSet::with_capacity(self.rules.len());
         for rule in &self.rules {
             if rule.id.trim().is_empty() {
                 return Err(BridgeError::InvalidConfig("rule id cannot be empty".to_owned()));
+            }
+            if !rule_ids.insert(rule.id.as_str()) {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "duplicate rule id: {}",
+                    rule.id
+                )));
             }
             if rule.enabled
                 && rule.target == RouteTarget::Remote
@@ -695,6 +755,7 @@ impl ConfigStore {
                 }
             }
         }
+        sanitize_loaded_config(&mut cfg);
         Ok(cfg)
     }
 
@@ -705,6 +766,12 @@ impl ConfigStore {
     pub fn save(&self, cfg: &BridgeConfig) -> Result<()> {
         cfg.validate()?;
         let mut on_disk = cfg.clone();
+        for model in &mut on_disk.models {
+            model.thinking_levels = normalize_thinking_levels(&model.thinking_levels);
+            if model.thinking_levels.len() < 2 {
+                model.thinking_levels.clear();
+            }
+        }
         for remote in &mut on_disk.remotes {
             remote.api_key = self.vault.encrypt(&remote.api_key)?;
             for (k, v) in &mut remote.custom_headers {
@@ -729,15 +796,27 @@ impl ConfigStore {
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp_path)?;
-            file.write_all(format!("{json}\n").as_bytes())?;
-            file.sync_all()?;
+            if let Err(err) = file
+                .write_all(format!("{json}\n").as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
         }
         #[cfg(not(unix))]
         {
             use std::io::Write;
             let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(format!("{json}\n").as_bytes())?;
-            let _ = file.sync_all();
+            if let Err(err) = file
+                .write_all(format!("{json}\n").as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
         }
         if let Err(err) = fs::rename(&tmp_path, &self.config_path) {
             let _ = fs::remove_file(&tmp_path);
@@ -746,29 +825,36 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Preserve existing decrypted API keys and sensitive custom headers when the UI sends back a
-    /// masked value, unless the remote's `base_url` host changed (preventing cross-host secret leaks).
+    /// Preserve existing decrypted API keys and sensitive custom headers when the UI sends back the
+    /// exact masked placeholder for the existing secret, unless the remote's `base_url` origin
+    /// changed (preventing cross-host secret leaks while never clobbering real keys containing `•`).
     pub fn merge_preserved_secrets(incoming: &mut BridgeConfig, existing: &BridgeConfig) {
         for remote in &mut incoming.remotes {
             let prev = existing.remotes.iter().find(|r| r.id == remote.id);
             let same_host = prev.is_some_and(|p| same_remote_origin(&remote.base_url, &p.base_url));
-            if remote.api_key.contains('•') {
-                if same_host && let Some(prev) = prev {
+            if let Some(prev) = prev
+                && !prev.api_key.is_empty()
+                && remote.api_key == Vault::mask(&prev.api_key)
+            {
+                if same_host {
                     remote.api_key.clone_from(&prev.api_key);
                 } else {
                     remote.api_key.clear();
                 }
             }
             for (k, v) in &mut remote.custom_headers {
-                if is_sensitive_header_name(k) && v.contains('•') {
-                    if same_host
-                        && let Some(prev_val) = prev.and_then(|p| {
-                            p.custom_headers
-                                .iter()
-                                .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                                .map(|(_, pv)| pv)
-                        })
-                    {
+                if !is_sensitive_header_name(k) {
+                    continue;
+                }
+                if let Some(prev_val) = prev.and_then(|p| {
+                    p.custom_headers
+                        .iter()
+                        .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        .map(|(_, pv)| pv)
+                }) && !prev_val.is_empty()
+                    && *v == Vault::mask(prev_val)
+                {
+                    if same_host {
                         v.clone_from(prev_val);
                     } else {
                         v.clear();
@@ -870,6 +956,22 @@ fn same_remote_origin(a: &str, b: &str) -> bool {
             .zip(ub.host_str())
             .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
         && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn sanitize_loaded_config(cfg: &mut BridgeConfig) {
+    let trimmed_host = cfg.server.host.trim();
+    if trimmed_host != cfg.server.host {
+        cfg.server.host = trimmed_host.to_owned();
+    }
+    for model in &mut cfg.models {
+        model.thinking_levels = normalize_thinking_levels(&model.thinking_levels);
+        if model.thinking_levels.len() < 2 {
+            model.thinking_levels.clear();
+        }
+    }
+    if let Err(err) = cfg.validate() {
+        tracing::warn!(error = %err, "loaded config has validation warning (continuing without lockout)");
+    }
 }
 
 fn validate_asset_filename(stem: &str, filename: &str, err_msg: &str) -> Result<()> {
@@ -1022,5 +1124,86 @@ mod tests {
         let mut g_high = make_cfg(1_000_000, 65_536);
         g_high.global_max_context_window = Some(10_000_001);
         assert!(g_high.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_config_defaults_keep_aicode_endpoint_disabled() {
+        let legacy = r#"{
+            "schemaVersion": 1,
+            "masterMode": "remote",
+            "remotes": []
+        }"#;
+        let cfg: BridgeConfig = serde_json::from_str(legacy).expect("deserialize legacy config");
+        assert!(!cfg.hook_aicode_endpoint);
+        assert!(cfg.hook_baicode_prediction_endpoint);
+        assert!(!BridgeConfig::default().hook_aicode_endpoint);
+        assert!(BridgeConfig::default().hook_baicode_prediction_endpoint);
+    }
+
+    #[test]
+    fn validate_tightens_host_timeout_urls_headers_rules_and_token_order() {
+        let mut ok = BridgeConfig::default();
+        ok.server.host = " [::1] ".to_owned();
+        ok.server.upstream_timeout_sec = MAX_UPSTREAM_TIMEOUT_SEC;
+        assert!(ok.validate().is_ok());
+
+        let mut bad_timeout = BridgeConfig::default();
+        bad_timeout.server.upstream_timeout_sec = MAX_UPSTREAM_TIMEOUT_SEC + 1;
+        assert!(bad_timeout.validate().is_err());
+
+        for bad_url in [
+            "http://user:pass@127.0.0.1:8317/v1beta",
+            "http://127.0.0.1:8317/v1beta?key=abc",
+            "http://127.0.0.1:8317/v1beta#frag",
+            "http://127.0.0.1:24190/v1beta",
+        ] {
+            let mut cfg = BridgeConfig::default();
+            cfg.remotes[0].base_url = bad_url.to_owned();
+            assert!(cfg.validate().is_err(), "expected url rejection for {bad_url}");
+        }
+
+        for bad_hdr in ["Proxy-Authorization", "TE", "Trailer", "Upgrade", "Keep-Alive"] {
+            let mut cfg = BridgeConfig::default();
+            cfg.remotes[0]
+                .custom_headers
+                .insert(bad_hdr.to_owned(), "value".to_owned());
+            assert!(cfg.validate().is_err(), "expected header rejection for {bad_hdr}");
+        }
+
+        let mut dup_rule = BridgeConfig::default();
+        let cloned = dup_rule.rules[0].clone();
+        dup_rule.rules.push(cloned);
+        assert!(dup_rule.validate().is_err());
+
+        let mut bad_tokens = BridgeConfig::default();
+        bad_tokens.models.push(CustomModelConfig {
+            id: "cpa/tiny".to_owned(),
+            remote_id: "cpa".to_owned(),
+            upstream_model: "tiny".to_owned(),
+            display_name: "Tiny".to_owned(),
+            enabled: true,
+            disabled_reason: None,
+            show_in_picker: true,
+            effort_group: None,
+            native_roles: vec![],
+            fallback_models: vec![],
+            context_window: 4_096,
+            max_output_tokens: 65_536,
+            custom_token_limits: true,
+            thinking_levels: vec![],
+            supports_images: false,
+            supports_thinking: false,
+        });
+        assert!(bad_tokens.validate().is_err());
+    }
+
+    #[test]
+    fn merge_preserved_secrets_keeps_literal_bullet_in_real_key() {
+        let mut existing = BridgeConfig::default();
+        existing.remotes[0].api_key = "sk-old-secret-1234".to_owned();
+        let mut incoming = existing.clone();
+        incoming.remotes[0].api_key = "sk-real•key-5678".to_owned();
+        ConfigStore::merge_preserved_secrets(&mut incoming, &existing);
+        assert_eq!(incoming.remotes[0].api_key, "sk-real•key-5678");
     }
 }

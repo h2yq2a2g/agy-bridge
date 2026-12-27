@@ -8,7 +8,7 @@ fn main() {
             res.set("ProductName", "agy-bridge");
             res.set("FileDescription", "Antigravity Gemini Control Plane & Local Proxy Bridge");
             if let Err(err) = res.compile() {
-                println!("cargo:warning=failed to embed Windows icon resource: {err}");
+                panic!("failed to embed Windows icon resource: {err}");
             }
         }
     }

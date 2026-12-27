@@ -17,9 +17,9 @@ pub mod wallpaper;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -52,6 +52,14 @@ const MAX_SESSION_ROUTE_ORIGINS: usize = 2_048;
 const SESSION_ROUTE_ORIGIN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const SESSION_ROUTE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Default)]
+struct JsonFileWriteState {
+    next_gen: HashMap<(PathBuf, String), u64>,
+    last_written_gen: HashMap<(PathBuf, String), u64>,
+}
+
+static JSON_FILE_WRITE_STATE: LazyLock<Mutex<JsonFileWriteState>> =
+    LazyLock::new(|| Mutex::new(JsonFileWriteState::default()));
 static JSON_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
@@ -365,10 +373,7 @@ impl AppState {
     /// O(1) lock-free-style snapshot of the current in-memory configuration.
     #[must_use]
     pub fn config_snapshot(&self) -> Arc<BridgeConfig> {
-        self.config
-            .read()
-            .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| Arc::new(BridgeConfig::default()))
+        Arc::clone(&self.config.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Transactionally read, mutate, validate, persist, and hot-reload configuration under
@@ -580,7 +585,8 @@ impl AppState {
             let mut cached_rev = 0_u64;
             let mut cached_js = String::new();
             let mut last_cdp_sync_at: Option<Instant> = None;
-            let mut last_auto_hook_pid: Option<u32> = None;
+            let mut auto_hook_attempted_pids: HashSet<u32> = HashSet::new();
+            let mut consecutive_auto_hooks: u32 = 0;
             let mut last_auto_hook_at: Option<Instant> = None;
             let mut prev_logged_state: Option<HookState> = None;
 
@@ -736,8 +742,15 @@ impl AppState {
                         )
                     };
                     let proxy_url_for_log = state.proxy_url();
+                    let hook_aicode = cfg.hook_aicode_endpoint;
+                    let hook_baicode_pred = cfg.hook_baicode_prediction_endpoint;
                     let (log_route, log_proxy) = tokio::task::spawn_blocking(move || {
-                        antigravity::inspect_ls_log_since(&proxy_url_for_log, min_log_time)
+                        antigravity::inspect_ls_log_since_with_flags(
+                            &proxy_url_for_log,
+                            min_log_time,
+                            hook_aicode,
+                            hook_baicode_pred,
+                        )
                     })
                     .await
                     .unwrap_or((None, None));
@@ -785,14 +798,23 @@ impl AppState {
                         prev_logged_state = Some(hook_state);
                     }
 
+                    if hook_state == HookState::Hooked {
+                        consecutive_auto_hooks = 0;
+                    }
                     let launch_in_flight = state.launch_in_flight.load(Ordering::Acquire);
-                    let in_cooldown =
-                        last_auto_hook_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+                    let cooldown = if consecutive_auto_hooks >= 1 {
+                        Duration::from_secs(120)
+                    } else {
+                        Duration::from_secs(30)
+                    };
+                    let in_cooldown = last_auto_hook_at.is_some_and(|t| t.elapsed() < cooldown);
+                    let already_attempted =
+                        auto_hook_attempted_pids.contains(&pid) || consecutive_auto_hooks >= 2;
                     let needs_visibility_check = should_trigger_auto_hook(
                         cfg.auto_hook_antigravity,
                         tracked_launched_by_bridge,
                         launch_in_flight,
-                        last_auto_hook_pid == Some(pid),
+                        already_attempted,
                         in_cooldown,
                         hook_state,
                         tracked_cdp_port.is_some(),
@@ -825,7 +847,11 @@ impl AppState {
                     }
 
                     if should_auto_hook {
-                        last_auto_hook_pid = Some(pid);
+                        if auto_hook_attempted_pids.len() >= 64 {
+                            auto_hook_attempted_pids.clear();
+                        }
+                        auto_hook_attempted_pids.insert(pid);
+                        consecutive_auto_hooks = consecutive_auto_hooks.saturating_add(1);
                         last_auto_hook_at = Some(Instant::now());
                         state.logs.push(
                             "bridge",
@@ -870,6 +896,9 @@ impl AppState {
                     cdp_targets = 0;
                     applied.clear();
                     last_cdp_sync_at = None;
+                    auto_hook_attempted_pids.clear();
+                    consecutive_auto_hooks = 0;
+                    last_auto_hook_at = None;
                     prev_logged_state = None;
                     if let Ok(mut mon) = state.live_monitor.write() {
                         *mon = LiveMonitorSnapshot::default();
@@ -879,7 +908,7 @@ impl AppState {
                 is_initial_scan = false;
                 tokio::select! {
                     _ = state.wallpaper_notify.notified() => {}
-                    _ = state.shutdown.notified() => break,
+                    () = state.wait_shutdown() => break,
                     _ = tokio::time::sleep(sleep_dur) => {}
                 }
             }
@@ -934,6 +963,30 @@ impl AppState {
         };
         if changed {
             save_json_file_async_friendly(self.store.data_dir(), CATALOG_SLOTS_FILE, slots);
+        }
+    }
+
+    /// Merge newly assigned `placeholder_slot -> custom_model.id` entries into the sticky slot
+    /// index without wiping entries populated by other endpoints (e.g. Cloud Code vs BAIC).
+    pub fn merge_catalog_slots(&self, slots: HashMap<String, String>) {
+        if slots.is_empty() {
+            return;
+        }
+        let snapshot = if let Ok(mut guard) = self.slots.write() {
+            let mut changed = false;
+            for (key, val) in slots {
+                guard.ever_assigned_slots.insert(key.clone());
+                if guard.catalog_slots.get(&key) != Some(&val) {
+                    guard.catalog_slots.insert(key, val);
+                    changed = true;
+                }
+            }
+            changed.then(|| guard.catalog_slots.clone())
+        } else {
+            None
+        };
+        if let Some(full_map) = snapshot {
+            save_json_file_async_friendly(self.store.data_dir(), CATALOG_SLOTS_FILE, full_map);
         }
     }
 
@@ -1347,15 +1400,24 @@ impl AppState {
         Some(session)
     }
 
-    /// Check whether a cookie session token is currently active.
+    /// Check whether a cookie session token is currently active, lazily pruning expired entries.
     #[must_use]
     pub fn verify_session(&self, token: &str) -> bool {
-        let Ok(guard) = self.sessions.read() else {
-            return false;
+        let now = Instant::now();
+        let (found_valid, needs_prune) = {
+            let Ok(guard) = self.sessions.read() else {
+                return false;
+            };
+            match guard.get(token) {
+                Some(exp) if *exp > now => (true, guard.len() >= MAX_SESSIONS / 2),
+                Some(_) => (false, true),
+                None => (false, guard.len() >= MAX_SESSIONS / 2),
+            }
         };
-        guard
-            .get(token)
-            .is_some_and(|exp| *exp > Instant::now())
+        if needs_prune && let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, exp| *exp > now);
+        }
+        found_valid
     }
 }
 
@@ -1465,6 +1527,21 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     let listener = TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
+    serve_with_listener(state, listener, shutdown).await
+}
+
+/// Serve `agy-bridge` on an already-bound [`TcpListener`] until `shutdown` or Ctrl+C fires.
+///
+/// # Errors
+/// Returns an error if reading the listener address or serving HTTP fails.
+pub async fn serve_with_listener(
+    state: Arc<AppState>,
+    listener: TcpListener,
+    shutdown: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let cfg = state.config_snapshot();
+    let actual_port = listener.local_addr()?.port();
+    state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
     state.server_ready_flag.store(true, Ordering::Release);
     state.server_ready.notify_waiters();
     state.trigger_auto_sync("startup");
@@ -1480,6 +1557,7 @@ pub async fn serve(state: Arc<AppState>, shutdown: Arc<Notify>) -> anyhow::Resul
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {
+                () = shutdown_state.wait_shutdown() => {}
                 _ = shutdown.notified() => {
                     shutdown_state.request_shutdown();
                 }
@@ -1542,23 +1620,52 @@ fn load_json_file<T: DeserializeOwned + Default>(data_dir: &Path, filename: &str
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+fn next_json_file_gen(data_dir: &Path, filename: &str) -> u64 {
+    let mut guard = JSON_FILE_WRITE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (data_dir.to_path_buf(), filename.to_owned());
+    let entry = guard.next_gen.entry(key).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
 fn save_json_file_async_friendly<T: Serialize + Send + 'static>(
     data_dir: &Path,
     filename: &'static str,
     value: T,
 ) {
     let dir = data_dir.to_path_buf();
+    let generation = next_json_file_gen(&dir, filename);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || save_json_file(&dir, filename, &value));
+        handle.spawn_blocking(move || save_json_file_with_gen(&dir, filename, &value, generation));
     } else {
-        save_json_file(&dir, filename, &value);
+        save_json_file_with_gen(&dir, filename, &value, generation);
     }
 }
 
-fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
+fn save_json_file_with_gen<T: Serialize>(
+    data_dir: &Path,
+    filename: &str,
+    value: &T,
+    generation: u64,
+) {
+    use std::io::Write;
+
     let _write_guard = JSON_FILE_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let key = (data_dir.to_path_buf(), filename.to_owned());
+    if let Some(&last_gen) = JSON_FILE_WRITE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_written_gen
+        .get(&key)
+        && generation < last_gen
+    {
+        return;
+    }
+
     let Ok(json) = serde_json::to_string_pretty(value) else {
         return;
     };
@@ -1569,17 +1676,46 @@ fn save_json_file<T: Serialize>(data_dir: &Path, filename: &str, value: &T) {
     let target = data_dir.join(filename);
     let nonce: u32 = rand::random();
     let tmp = data_dir.join(format!(".{filename}.{}.{nonce:08x}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, format!("{json}\n")) {
+    let write_res = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(format!("{json}\n").as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
         tracing::warn!(error = %err, file = %filename, "failed to write tmp file");
         return;
     }
-    if std::fs::rename(&tmp, &target).is_err() {
-        let _ = std::fs::remove_file(&target);
-        if let Err(err) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(error = %err, file = %filename, "failed to persist json file");
+
+    let mut rename_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(err) => {
+                rename_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
         }
     }
+    if let Some(err) = rename_err {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(error = %err, file = %filename, "failed to persist json file (existing target preserved)");
+        return;
+    }
+
+    JSON_FILE_WRITE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_written_gen
+        .insert(key, generation);
 }
 
 fn system_time_ms(t: SystemTime) -> u64 {
@@ -2349,5 +2485,60 @@ mod integration_tests {
             !trap_hit.load(Ordering::SeqCst),
             "redirect target must NEVER be contacted"
         );
+    }
+
+    #[test]
+    fn merge_catalog_slots_preserves_existing_cloud_code_slots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+
+        let mut cc_slots = HashMap::new();
+        cc_slots.insert("model_placeholder_m334".to_owned(), "cpa/alpha".to_owned());
+        state.set_catalog_slots(cc_slots);
+
+        let mut baic_slots = HashMap::new();
+        baic_slots.insert("model_placeholder_m801".to_owned(), "cpa/beta".to_owned());
+        state.merge_catalog_slots(baic_slots);
+
+        assert_eq!(
+            state.resolve_catalog_slot("MODEL_PLACEHOLDER_M334").as_deref(),
+            Some("cpa/alpha")
+        );
+        assert_eq!(
+            state.resolve_catalog_slot("MODEL_PLACEHOLDER_M801").as_deref(),
+            Some("cpa/beta")
+        );
+    }
+
+    #[test]
+    fn save_json_file_drops_stale_generation_and_preserves_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let filename = "order_test.json";
+        let g1 = next_json_file_gen(dir.path(), filename);
+        let g2 = next_json_file_gen(dir.path(), filename);
+        assert!(g2 > g1);
+
+        let mut newer = HashMap::new();
+        newer.insert("k", "new");
+        let mut older = HashMap::new();
+        older.insert("k", "old");
+
+        save_json_file_with_gen(dir.path(), filename, &newer, g2);
+        save_json_file_with_gen(dir.path(), filename, &older, g1);
+
+        let loaded: HashMap<String, String> = load_json_file(dir.path(), filename);
+        assert_eq!(loaded.get("k").map(String::as_str), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_returns_immediately_when_already_requested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+        state.request_shutdown();
+        tokio::time::timeout(Duration::from_millis(200), state.wait_shutdown())
+            .await
+            .expect("wait_shutdown must not hang on prior signal");
     }
 }

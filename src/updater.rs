@@ -43,6 +43,12 @@ const MAX_IDLE_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Maximum automatic background install retries for the same release version before backing off.
 #[cfg(windows)]
 const MAX_AUTO_ATTEMPTS_PER_VERSION: u8 = 3;
+/// Maximum allowed installer download size (100 MiB).
+#[cfg(windows)]
+const MAX_INSTALLER_BYTES: u64 = 100 * 1024 * 1024;
+/// Total wall-clock deadline for downloading an installer.
+#[cfg(windows)]
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Lifecycle state of the auto-updater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -259,8 +265,8 @@ impl Updater {
         }
     }
 
-    /// Download the Windows installer from GitHub, verify SHA-256 against `SHA256SUMS.txt` when
-    /// published, and run a silent upgrade immediately before triggering graceful shutdown.
+    /// Download the Windows installer from GitHub, verify SHA-256 against `SHA256SUMS.txt`,
+    /// and run a silent upgrade immediately before triggering graceful shutdown.
     ///
     /// If a background auto-update has already downloaded & verified the installer and is currently
     /// in `UpdateState::WaitingIdle`, this promotes it immediately to `UpdateState::Installing`.
@@ -342,17 +348,15 @@ impl Updater {
         if !is_trusted_github_download(&download_url) {
             return Err("refused untrusted update download host".to_owned());
         }
-        let checksums_url = snap.checksums_url.clone();
-        if background_auto {
-            let Some(ref url) = checksums_url else {
-                return Err("release SHA256SUMS.txt not yet published; deferring silent auto-update".to_owned());
-            };
-            if !is_trusted_github_download(url) {
-                return Err("refused untrusted SHA256SUMS download host".to_owned());
-            }
-        } else if let Some(ref url) = checksums_url
-            && !is_trusted_github_download(url)
-        {
+        let Some(checksums_url) = snap.checksums_url.clone() else {
+            return Err(if background_auto {
+                "release SHA256SUMS.txt not yet published; deferring silent auto-update".to_owned()
+            } else {
+                "release SHA256SUMS.txt is missing; refusing unverified installer download"
+                    .to_owned()
+            });
+        };
+        if !is_trusted_github_download(&checksums_url) {
             return Err("refused untrusted SHA256SUMS download host".to_owned());
         }
 
@@ -382,9 +386,16 @@ impl Updater {
         let handle = tokio::spawn(async move {
             let mut reset_guard = InstallResetGuard::new(Arc::clone(&updater));
 
-            let installer_name = format!("agy-bridge-setup-{version_tag}.exe");
-            let installer_path = std::env::temp_dir().join(&installer_name);
-            let _ = cleanup_stale_installers_in(&std::env::temp_dir(), Some(&installer_name));
+            let private_dir = app_state.data_dir().join("updates");
+            let installer_dir = if std::fs::create_dir_all(&private_dir).is_ok() {
+                private_dir
+            } else {
+                std::env::temp_dir()
+            };
+            let nonce: u64 = rand::random();
+            let installer_name = format!("agy-bridge-setup-{version_tag}-{nonce:016x}.exe");
+            let installer_path = installer_dir.join(&installer_name);
+            let _ = cleanup_stale_installers_in(&installer_dir, Some(&installer_name));
 
             let gh_client = match build_github_download_client() {
                 Ok(c) => c,
@@ -395,29 +406,23 @@ impl Updater {
                 }
             };
 
-            // Fail closed whenever SHA256SUMS.txt is published in the release (for both automatic
-            // and manual installs); only legacy releases without SHA256SUMS.txt allow manual install.
-            let expected_sha256 = match checksums_url.as_deref() {
-                Some(url) => {
-                    let target_name = asset_name.as_deref().unwrap_or(&installer_name);
-                    match fetch_expected_sha256(&gh_client, url, target_name).await {
-                        Ok(Some(hash)) => Some(hash),
-                        Ok(None) => {
-                            let err = format!(
-                                "SHA256SUMS.txt does not contain an entry for {target_name}"
-                            );
-                            updater.set_error(&err);
-                            reset_guard.disarm();
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            updater.set_error(&err);
-                            reset_guard.disarm();
-                            return Err(err);
-                        }
-                    }
+            // Fail closed whenever SHA256SUMS.txt is missing or lacks an entry (both auto and manual).
+            let target_name = asset_name.as_deref().unwrap_or(&installer_name);
+            let expected_sha256 = match fetch_expected_sha256(&gh_client, &checksums_url, target_name).await {
+                Ok(Some(hash)) => hash,
+                Ok(None) => {
+                    let err = format!(
+                        "SHA256SUMS.txt does not contain an entry for {target_name}"
+                    );
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
                 }
-                None => None,
+                Err(err) => {
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
+                }
             };
 
             let computed_sha256 = match download_to_file(&gh_client, &download_url, &installer_path).await {
@@ -429,9 +434,7 @@ impl Updater {
                 }
             };
 
-            if let Some(ref expected) = expected_sha256
-                && !computed_sha256.eq_ignore_ascii_case(expected)
-            {
+            if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
                 let _ = tokio::fs::remove_file(&installer_path).await;
                 let err = "installer SHA-256 checksum mismatch; aborted upgrade".to_owned();
                 updater.set_error(&err);
@@ -455,6 +458,7 @@ impl Updater {
                 match proceed {
                     IdleWaitResult::Proceed => {}
                     IdleWaitResult::DeferredBusy => {
+                        let _ = tokio::fs::remove_file(&installer_path).await;
                         if let Ok(mut guard) = updater.status.write() {
                             guard.state = UpdateState::Available;
                             guard.error = None;
@@ -463,6 +467,7 @@ impl Updater {
                         return Ok(AutoInstallOutcome::DeferredBusy);
                     }
                     IdleWaitResult::DisabledByUser => {
+                        let _ = tokio::fs::remove_file(&installer_path).await;
                         if let Ok(mut guard) = updater.status.write() {
                             guard.state = UpdateState::Available;
                             guard.error = None;
@@ -478,8 +483,36 @@ impl Updater {
                 guard.error = None;
             }
 
+            // Re-verify SHA-256 while holding a read-only handle that blocks writes/deletes
+            // across CreateProcessW to eliminate TOCTOU swapping during WaitingIdle.
+            let verify_path = installer_path.clone();
+            let verify_expected = expected_sha256.clone();
+            let locked_handle = match tokio::task::spawn_blocking(move || {
+                open_and_verify_sha256_locked(&verify_path, &verify_expected)
+            })
+            .await
+            {
+                Ok(Ok(file)) => file,
+                Ok(Err(err)) => {
+                    let _ = tokio::fs::remove_file(&installer_path).await;
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    let _ = tokio::fs::remove_file(&installer_path).await;
+                    let err = format!("installer re-verification task failed: {join_err}");
+                    updater.set_error(&err);
+                    reset_guard.disarm();
+                    return Err(err);
+                }
+            };
+
             let install_dir = current_install_dir_if_inno();
-            if let Err(err) = spawn_silent_installer(&installer_path, install_dir.as_deref()) {
+            let spawn_res = spawn_silent_installer(&installer_path, install_dir.as_deref());
+            drop(locked_handle);
+            if let Err(err) = spawn_res {
+                let _ = tokio::fs::remove_file(&installer_path).await;
                 updater.set_error(&err);
                 reset_guard.disarm();
                 return Err(err);
@@ -489,7 +522,7 @@ impl Updater {
             tracing::info!(
                 version = %version_tag,
                 installer = %installer_path.display(),
-                sha256_verified = expected_sha256.is_some(),
+                sha256_verified = true,
                 "launched silent installer; shutting down agy-bridge for upgrade"
             );
 
@@ -716,11 +749,14 @@ pub fn spawn_background_checks(state: Arc<AppState>) {
     tokio::spawn(async move {
         #[cfg(windows)]
         {
-            let removed = tokio::task::spawn_blocking(cleanup_stale_installers)
-                .await
-                .unwrap_or(0);
+            let updates_dir = state.data_dir().join("updates");
+            let removed = tokio::task::spawn_blocking(move || {
+                cleanup_stale_installers() + cleanup_stale_installers_in(&updates_dir, None)
+            })
+            .await
+            .unwrap_or(0);
             if removed > 0 {
-                tracing::info!(removed, "cleaned stale agy-bridge installers from temp dir");
+                tracing::info!(removed, "cleaned stale agy-bridge installers");
             }
         }
 
@@ -813,16 +849,19 @@ pub fn spawn_background_checks(state: Arc<AppState>) {
                 tracing::debug!(error = %err, "background update check skipped");
             }
 
-            tokio::select! {
-                biased;
-                () = state.wait_shutdown() => return,
-                () = state.updater.config_changed_notify.notified() => {
-                    // Only wake early when the user turns auto_update ON while an update is available.
-                    if !state.config_snapshot().auto_update {
-                        continue;
+            let sleep_until = tokio::time::Instant::now() + next_sleep;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = state.wait_shutdown() => return,
+                    () = state.updater.config_changed_notify.notified() => {
+                        // Only wake early when the user turns auto_update ON.
+                        if state.config_snapshot().auto_update {
+                            break;
+                        }
                     }
+                    () = tokio::time::sleep_until(sleep_until) => break,
                 }
-                () = tokio::time::sleep(next_sleep) => {}
             }
         }
     });
@@ -873,8 +912,7 @@ async fn fetch_latest_release(
     })
 }
 
-#[cfg(windows)]
-async fn fetch_expected_sha256(
+pub(crate) async fn fetch_expected_sha256(
     gh_client: &reqwest::Client,
     checksums_url: &str,
     asset_name: &str,
@@ -972,6 +1010,12 @@ async fn download_to_file(
     if !is_trusted_github_download(resp.url().as_str()) {
         return Err("installer redirect pointed to untrusted host".to_owned());
     }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_INSTALLER_BYTES)
+    {
+        return Err("installer download exceeds 100 MiB size limit; aborted".to_owned());
+    }
 
     let nonce: u32 = rand::random();
     let part_path = dest.with_extension(format!("exe.{}.{nonce:08x}.part", std::process::id()));
@@ -983,8 +1027,16 @@ async fn download_to_file(
     let mut written: u64 = 0;
     let mut magic = Vec::with_capacity(2);
     let mut hasher = Sha256::new();
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
     loop {
-        let next_chunk = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("installer download exceeded 180s deadline; please retry".to_owned());
+        }
+        let wait_dur = CHUNK_IDLE_TIMEOUT.min(deadline.saturating_duration_since(now));
+        let next_chunk = tokio::time::timeout(wait_dur, stream.next())
             .await
             .map_err(|_| "installer download stalled (timed out); please retry".to_owned());
         let chunk = match next_chunk {
@@ -1001,6 +1053,12 @@ async fn download_to_file(
                 return Err(err);
             }
         };
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if written.saturating_add(chunk_len) > MAX_INSTALLER_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("installer download exceeds 100 MiB size limit; aborted".to_owned());
+        }
         if magic.len() < 2 {
             let need = 2 - magic.len();
             magic.extend_from_slice(&chunk[..chunk.len().min(need)]);
@@ -1011,7 +1069,7 @@ async fn download_to_file(
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(format!("failed writing installer: {e}"));
         }
-        written += u64::try_from(chunk.len()).unwrap_or(0);
+        written += chunk_len;
     }
     if let Err(e) = file.flush().await {
         drop(file);
@@ -1033,6 +1091,38 @@ async fn download_to_file(
         }
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(windows)]
+fn open_and_verify_sha256_locked(
+    path: &Path,
+    expected_hex: &str,
+) -> std::result::Result<std::fs::File, String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|e| format!("failed to reopen installer for SHA-256 verification: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading installer for SHA-256 verification: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err("installer SHA-256 checksum mismatch prior to launch; aborted upgrade".to_owned());
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -1100,11 +1190,13 @@ fn select_windows_installer(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
         })
 }
 
+pub(crate) fn is_checksums_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "sha256sums.txt" || lower == "sha256sums"
+}
+
 fn select_checksums_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
-    assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower == "sha256sums.txt" || lower == "sha256sums"
-    })
+    assets.iter().find(|a| is_checksums_filename(&a.name))
 }
 
 /// Build a dedicated HTTP client for GitHub Release downloads that enforces
@@ -1130,53 +1222,122 @@ pub fn build_github_download_client() -> std::result::Result<reqwest::Client, St
         .map_err(|e| format!("github download client init failed: {e}"))
 }
 
-/// Validate that a download URL stays on official GitHub release hosts over HTTPS.
+/// Validate that a download URL stays on official GitHub release hosts over HTTPS,
+/// with empty userinfo and repository scoping on `github.com`.
 #[must_use]
 pub fn is_trusted_github_download(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    matches!(
-        parsed.host_str(),
-        Some(
-            "github.com"
-                | "objects.githubusercontent.com"
-                | "release-assets.githubusercontent.com"
-        )
-    )
+    match parsed.host_str() {
+        Some("github.com") => parsed.path().starts_with("/h2yq2a2g/agy-bridge/"),
+        Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
+        _ => false,
+    }
 }
 
 /// Compare two semver strings (`0.1.0` vs `v0.2.0`) and return `true` when `latest > current`.
+///
+/// Prerelease targets never beat or silently supersede a stable release (e.g. `1.0.32` -> `1.1.0-rc.1`
+/// returns `false`, and `1.1.0` -> `1.1.0-rc.1` returns `false`).
 #[must_use]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let Some((c_core, c_pre)) = parse_semver(current) else {
+    let Some(curr) = parse_semver(current) else {
         return false;
     };
-    let Some((l_core, l_pre)) = parse_semver(latest) else {
+    let Some(next) = parse_semver(latest) else {
         return false;
     };
-    match l_core.cmp(&c_core) {
+    if curr.pre.is_none() && next.pre.is_some() {
+        return false;
+    }
+    match (next.major, next.minor, next.patch).cmp(&(curr.major, curr.minor, curr.patch)) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => c_pre && !l_pre,
+        std::cmp::Ordering::Equal => match (&curr.pre, &next.pre) {
+            (Some(_), None) => true,
+            (Some(c_ids), Some(l_ids)) => compare_prerelease(l_ids, c_ids) == std::cmp::Ordering::Greater,
+            (None, None) | (None, Some(_)) => false,
+        },
     }
 }
 
-fn parse_semver(raw: &str) -> Option<((u64, u64, u64), bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<Vec<PreId>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Str(String),
+}
+
+fn compare_prerelease(a: &[PreId], b: &[PreId]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x, y) {
+            (PreId::Num(nx), PreId::Num(ny)) => nx.cmp(ny),
+            (PreId::Num(_), PreId::Str(_)) => std::cmp::Ordering::Less,
+            (PreId::Str(_), PreId::Num(_)) => std::cmp::Ordering::Greater,
+            (PreId::Str(sx), PreId::Str(sy)) => sx.cmp(sy),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next()?;
-    let (core, is_pre) = match without_build.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (without_build, false),
+    let without_build = match trimmed.split_once('+') {
+        Some((rest, build)) if !build.is_empty() => rest,
+        Some(_) => return None,
+        None => trimmed,
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, pre_raw)) => {
+            if pre_raw.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for part in pre_raw.split('.') {
+                if part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    ids.push(PreId::Num(part.parse::<u64>().ok()?));
+                } else {
+                    ids.push(PreId::Str(part.to_owned()));
+                }
+            }
+            (c, Some(ids))
+        }
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some(((major, minor, patch), is_pre))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
 fn now_epoch_ms() -> u64 {
@@ -1195,9 +1356,18 @@ mod tests {
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.0", "0.2.0"));
         assert!(is_newer_version("0.1.0-beta.1", "0.1.0"));
+        assert!(is_newer_version("1.1.0-alpha.1", "1.1.0-beta.1"));
+        assert!(is_newer_version("1.1.0-beta.2", "1.1.0-beta.10"));
+        assert!(is_newer_version("1.1.0-beta.1", "1.1.0-rc.1"));
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.1.0", "0.1.0-rc.1"));
+        assert!(!is_newer_version("1.0.32", "1.1.0-rc.1"));
+        assert!(!is_newer_version("1.1.0-beta.2", "1.1.0-beta.1"));
+        assert!(!is_newer_version("1.0.32", "1.0.33.1"));
+        assert!(!is_newer_version("1.0.32", "1.0.33-"));
+        assert!(!is_newer_version("1.0.32", "1.0.33+"));
+        assert!(is_newer_version("1.0.32", "1.0.33+build.1"));
     }
 
     #[test]
@@ -1208,8 +1378,23 @@ mod tests {
         assert!(is_trusted_github_download(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         ));
+        assert!(is_trusted_github_download(
+            "https://release-assets.githubusercontent.com/asset/123"
+        ));
         assert!(!is_trusted_github_download(
             "http://github.com/h2yq2a2g/agy-bridge/releases/download/v0.2.0/setup.exe"
+        ));
+        assert!(!is_trusted_github_download(
+            "https://user:pass@github.com/h2yq2a2g/agy-bridge/releases/download/v0.2.0/setup.exe"
+        ));
+        assert!(!is_trusted_github_download(
+            "https://user@objects.githubusercontent.com/asset/123"
+        ));
+        assert!(!is_trusted_github_download(
+            "https://github.com/other/repo/releases/download/v0.2.0/setup.exe"
+        ));
+        assert!(!is_trusted_github_download(
+            "https://github.com/h2yq2a2g/agy-bridge/../../other/repo/releases/download/v0.2.0/setup.exe"
         ));
         assert!(!is_trusted_github_download("https://evil.example/setup.exe"));
     }
@@ -1374,5 +1559,47 @@ mod tests {
         updater.manual_install_requested.store(true, Ordering::Release);
         updater.manual_install_notify.notify_waiters();
         assert!(matches!(h2.await.expect("join"), IdleWaitResult::Proceed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_and_verify_sha256_locked_rejects_tampered_file_and_accepts_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agy-bridge-setup-test.exe");
+        let payload = b"hello world";
+        std::fs::write(&path, payload).expect("write payload");
+        let expected = hex::encode(Sha256::digest(payload));
+
+        let locked = open_and_verify_sha256_locked(&path, &expected).expect("matching sha256");
+        // Another writer must not be able to overwrite while the read-only lock handle is held.
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        drop(locked);
+
+        assert!(open_and_verify_sha256_locked(&path, &"0".repeat(64)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn manual_install_fails_closed_when_checksums_manifest_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+        if let Ok(mut guard) = state.updater.status.write() {
+            guard.update_available = true;
+            guard.latest_version = Some("9.9.9".to_owned());
+            guard.download_url = Some(
+                "https://github.com/h2yq2a2g/agy-bridge/releases/download/v9.9.9/agy-bridge-setup-v9.9.9.exe"
+                    .to_owned(),
+            );
+            guard.checksums_url = None;
+            guard.state = UpdateState::Available;
+        }
+        let err = state
+            .updater
+            .install_latest(&state)
+            .await
+            .expect_err("must reject missing SHA256SUMS.txt");
+        assert!(err.contains("SHA256SUMS.txt"));
+        assert_eq!(state.updater.snapshot().state, UpdateState::Available);
     }
 }

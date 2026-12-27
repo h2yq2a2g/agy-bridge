@@ -179,15 +179,19 @@ fn remove_blurred_variants(data_dir: &Path) {
     }
 }
 
-fn remove_prefixed_media_variants(data_dir: &Path, stem: &str) {
+fn remove_prefixed_media_variants(data_dir: &Path, stem: &str, keep_filename: Option<&str>) {
     for ext in WALLPAPER_EXTENSIONS {
-        let candidate = data_dir.join(format!("{stem}.{ext}"));
+        let name = format!("{stem}.{ext}");
+        if keep_filename == Some(name.as_str()) {
+            continue;
+        }
+        let candidate = data_dir.join(name);
         let _ = fs::remove_file(candidate);
     }
 }
 
-fn remove_all_wallpaper_variants(data_dir: &Path) {
-    remove_prefixed_media_variants(data_dir, "wallpaper");
+fn remove_all_wallpaper_variants(data_dir: &Path, keep_filename: Option<&str>) {
+    remove_prefixed_media_variants(data_dir, "wallpaper", keep_filename);
     remove_blurred_variants(data_dir);
 }
 
@@ -243,14 +247,13 @@ fn save_prefixed_media_asset(data_dir: &Path, stem: &str, mime: &str, bytes: &[u
     )?;
 
     fs::create_dir_all(data_dir)?;
-    if stem == "wallpaper" {
-        remove_all_wallpaper_variants(data_dir);
-    } else {
-        remove_prefixed_media_variants(data_dir, stem);
-    }
-
     let filename = format!("{stem}.{ext}");
     write_atomic_bytes(data_dir, &filename, bytes)?;
+    if stem == "wallpaper" {
+        remove_all_wallpaper_variants(data_dir, Some(&filename));
+    } else {
+        remove_prefixed_media_variants(data_dir, stem, Some(&filename));
+    }
     Ok(filename)
 }
 
@@ -325,12 +328,12 @@ pub fn find_blurred_wallpaper(data_dir: &Path, blur_px: u8) -> Option<(PathBuf, 
 
 /// Remove stored wallpaper file(s) from `data_dir`.
 pub fn delete_wallpaper_file(data_dir: &Path, _filename: Option<&str>) {
-    remove_all_wallpaper_variants(data_dir);
+    remove_all_wallpaper_variants(data_dir, None);
 }
 
 /// Remove stored mascot file(s) from `data_dir`.
 pub fn delete_mascot_file(data_dir: &Path, _filename: Option<&str>) {
-    remove_prefixed_media_variants(data_dir, "mascot");
+    remove_prefixed_media_variants(data_dir, "mascot", None);
 }
 
 fn filter_css(blur: u8) -> String {
@@ -1147,20 +1150,123 @@ fn encode_client_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     out
 }
 
-fn validate_loopback_ws_url(ws_url: &str) -> std::result::Result<(String, u16, String), String> {
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = u64::try_from(data.len()).unwrap_or(0).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 9 + (64 - (data.len() + 9) % 64) % 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (dst, src) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*src);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip([h0, h1, h2, h3, h4]) {
+        *dst = word.to_be_bytes();
+    }
+    out
+}
+
+fn ws_accept_key(sec_key: &str) -> String {
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut combined = String::with_capacity(sec_key.len() + WS_GUID.len());
+    combined.push_str(sec_key.trim());
+    combined.push_str(WS_GUID);
+    STANDARD.encode(sha1_digest(combined.as_bytes()))
+}
+
+fn decode_server_text_frame(buf: &[u8]) -> Option<&[u8]> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    if opcode != 0x01 || masked {
+        return None;
+    }
+    let short_len = usize::from(buf[1] & 0x7F);
+    let (payload_len, hdr_len): (usize, usize) = if short_len < 126 {
+        (short_len, 2)
+    } else if short_len == 126 {
+        if buf.len() < 4 {
+            return None;
+        }
+        (usize::from(u16::from_be_bytes([buf[2], buf[3]])), 4)
+    } else {
+        if buf.len() < 10 {
+            return None;
+        }
+        let len_u64 = u64::from_be_bytes([
+            buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+        ]);
+        (usize::try_from(len_u64).ok()?, 10)
+    };
+    let end = hdr_len.checked_add(payload_len)?;
+    buf.get(hdr_len..end)
+}
+
+fn validate_loopback_ws_url(ws_url: &str) -> std::result::Result<(String, String, String), String> {
     let parsed = Url::parse(ws_url).map_err(|e| format!("invalid ws url: {e}"))?;
     if parsed.scheme() != "ws" {
         return Err("only ws:// scheme is permitted for loopback CDP".to_owned());
     }
-    let Some(host) = parsed.host_str() else {
-        return Err("missing CDP host".to_owned());
-    };
-    if !matches!(host, "127.0.0.1" | "localhost") {
-        return Err(format!("refusing non-loopback CDP host {host}"));
-    }
     let port = parsed
         .port()
         .ok_or_else(|| "missing CDP port".to_owned())?;
+    let (connect_addr, host_header) = match parsed.host() {
+        Some(url::Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost") => {
+            (format!("127.0.0.1:{port}"), format!("{domain}:{port}"))
+        }
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => {
+            (format!("{ip}:{port}"), format!("{ip}:{port}"))
+        }
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => {
+            (format!("[{ip}]:{port}"), format!("[{ip}]:{port}"))
+        }
+        Some(other) => return Err(format!("refusing non-loopback CDP host {other}")),
+        None => return Err("missing CDP host".to_owned()),
+    };
     let mut path = parsed.path().to_owned();
     if path.is_empty() {
         path.push('/');
@@ -1169,8 +1275,7 @@ fn validate_loopback_ws_url(ws_url: &str) -> std::result::Result<(String, u16, S
         path.push('?');
         path.push_str(q);
     }
-    let host_header = format!("{host}:{port}");
-    Ok((host_header, port, path))
+    Ok((connect_addr, host_header, path))
 }
 
 /// Evaluate a JavaScript `expression` on one loopback CDP target over RFC-6455 WebSocket.
@@ -1178,8 +1283,7 @@ fn validate_loopback_ws_url(ws_url: &str) -> std::result::Result<(String, u16, S
 /// # Errors
 /// Returns an error if the URL is non-loopback or the CDP handshake/write fails.
 pub async fn send_cdp_evaluate(ws_url: &str, expression: &str) -> std::result::Result<(), String> {
-    let (host_header, port, path) = validate_loopback_ws_url(ws_url)?;
-    let addr = format!("127.0.0.1:{port}");
+    let (addr, host_header, path) = validate_loopback_ws_url(ws_url)?;
     let mut stream = timeout(Duration::from_secs(3), TcpStream::connect(&addr))
         .await
         .map_err(|_| "CDP connect timeout".to_owned())?
@@ -1216,10 +1320,26 @@ pub async fn send_cdp_evaluate(ws_url: &str, expression: &str) -> std::result::R
         }
     };
 
-    let status_line = String::from_utf8_lossy(&resp_buf[..header_end]);
+    let resp_headers = String::from_utf8_lossy(&resp_buf[..header_end]);
+    let mut lines = resp_headers.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.1 101") && !status_line.starts_with("HTTP/1.0 101") {
-        let first = status_line.lines().next().unwrap_or("");
-        return Err(format!("CDP upgrade rejected: {first}"));
+        return Err(format!("CDP upgrade rejected: {status_line}"));
+    }
+    let expected_accept = ws_accept_key(&sec_key);
+    let mut accept_value = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+        {
+            accept_value = Some(val.trim());
+            break;
+        }
+    }
+    match accept_value {
+        Some(actual) if actual == expected_accept => {}
+        Some(_) => return Err("CDP handshake invalid Sec-WebSocket-Accept".to_owned()),
+        None => return Err("CDP handshake missing Sec-WebSocket-Accept".to_owned()),
     }
 
     let cdp_msg = json!({
@@ -1240,10 +1360,38 @@ pub async fn send_cdp_evaluate(ws_url: &str, expression: &str) -> std::result::R
         .map_err(|_| "CDP frame write timeout".to_owned())?
         .map_err(|e| format!("CDP frame write failed: {e}"))?;
 
-    // Wait briefly so Chromium processes the evaluation before we close the socket.
-    if resp_buf.len() == header_end {
-        let mut ack = [0_u8; 256];
-        let _ = timeout(Duration::from_secs(2), stream.read(&mut ack)).await;
+    // Wait briefly so Chromium processes the evaluation and capture any exceptionDetails for debug logging.
+    let mut ack_buf = Vec::with_capacity(512);
+    let mut ack_chunk = [0_u8; 1024];
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ack_buf.len() < 16 * 1024 {
+        let Some(remaining) = ack_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, stream.read(&mut ack_chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                ack_buf.extend_from_slice(&ack_chunk[..n]);
+                if ack_buf.len() >= 2 && (ack_buf[0] & 0x0F) != 0x01 {
+                    break;
+                }
+                if decode_server_text_frame(&ack_buf).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(payload) = decode_server_text_frame(&ack_buf)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload)
+    {
+        if let Some(exc) = val.get("result").and_then(|r| r.get("exceptionDetails")) {
+            tracing::debug!(exception = %exc, "CDP Runtime.evaluate threw exceptionDetails");
+        } else if let Some(err) = val.get("error") {
+            tracing::debug!(error = %err, "CDP Runtime.evaluate returned error");
+        }
     }
     let close_mask = [0_u8; 4];
     let _ = stream
@@ -1411,9 +1559,14 @@ pub async fn sync_cdp_targets(
         if !needs_eval {
             continue;
         }
-        if send_cdp_evaluate(ws_url, js).await.is_ok() {
-            applied.insert(target.id, (target.url, rev));
-            injected += 1;
+        match send_cdp_evaluate(ws_url, js).await {
+            Ok(()) => {
+                applied.insert(target.id, (target.url, rev));
+                injected += 1;
+            }
+            Err(err) => {
+                tracing::debug!(target_id = %target.id, error = %err, "CDP evaluate failed");
+            }
         }
     }
     applied.retain(|id, _| live_ids.contains(id));
@@ -1661,6 +1814,32 @@ mod tests {
         assert_eq!(f_large.len(), 10 + 4 + 70_000);
     }
 
+    fn test_ws_accept_header(req: &str) -> String {
+        let key = req
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| val.trim())
+            })
+            .expect("Sec-WebSocket-Key header");
+        ws_accept_key(key)
+    }
+
+    #[test]
+    fn validates_ws_accept_and_ipv6_loopback_urls() {
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let (addr, host, path) =
+            validate_loopback_ws_url("ws://[::1]:9222/devtools/page/V6?foo=1").expect("v6 loopback");
+        assert_eq!(addr, "[::1]:9222");
+        assert_eq!(host, "[::1]:9222");
+        assert_eq!(path, "/devtools/page/V6?foo=1");
+    }
+
     #[tokio::test]
     async fn send_cdp_evaluate_roundtrip_over_loopback_ws() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1680,7 +1859,10 @@ mod tests {
                     break;
                 }
             }
-            let handshake_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+            let accept = test_ws_accept_header(&String::from_utf8_lossy(&req_buf));
+            let handshake_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
             sock.write_all(handshake_resp.as_bytes())
                 .await
                 .expect("write 101");
@@ -1725,6 +1907,33 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // Server returning an invalid Sec-WebSocket-Accept must be rejected.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bad");
+        let bad_port = bad_listener.local_addr().expect("bad addr").port();
+        let bad_server = tokio::spawn(async move {
+            let (mut sock, _) = bad_listener.accept().await.expect("accept bad");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0_u8; 512];
+            loop {
+                let n = sock.read(&mut tmp).await.expect("read bad");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let bad_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+            let _ = sock.write_all(bad_resp.as_bytes()).await;
+        });
+        assert!(
+            send_cdp_evaluate(&format!("ws://127.0.0.1:{bad_port}/devtools/page/BAD"), "1")
+                .await
+                .is_err()
+        );
+        bad_server.await.expect("bad server join");
     }
 
     fn make_target(id: &str, kind: &str, title: &str, url: &str) -> CdpTarget {
@@ -1918,7 +2127,10 @@ mod tests {
                 let first_line = req_str.lines().next().unwrap_or("").to_owned();
                 ws_paths.push(first_line);
 
-                let handshake_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+                let accept = test_ws_accept_header(&req_str);
+                let handshake_resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
                 sock.write_all(handshake_resp.as_bytes())
                     .await
                     .expect("write 101");

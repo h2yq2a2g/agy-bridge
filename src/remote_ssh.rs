@@ -14,17 +14,22 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use url::Url;
 
 use crate::config::BridgeConfig;
-use crate::updater::is_trusted_github_download;
+use crate::updater::{fetch_expected_sha256, is_checksums_filename, is_trusted_github_download};
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/h2yq2a2g/agy-bridge/releases/latest";
 const DEFAULT_SSH_TIMEOUT: Duration = Duration::from_secs(20);
 const INSTALL_SSH_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_ELF_BYTES: u64 = 64 * 1024;
+const MAX_LINUX_BIN_BYTES: u64 = 100 * 1024 * 1024;
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_CACHED_BINARIES_PER_ARCH: usize = 2;
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 
 /// Discovered SSH host from `~/.ssh/config` or Antigravity's recent SSH list.
@@ -744,7 +749,12 @@ pub async fn install_ssh_host(
     .map_err(|e| format!("failed importing config on remote host: {e}"))?;
 
     // 3. Hook shell env, start/restart background service, and optionally restart stale LS
-    let setup_script = build_setup_service_and_env_script(port, restart_ls);
+    let setup_script = build_setup_service_and_env_script(
+        port,
+        restart_ls,
+        cfg.hook_aicode_endpoint,
+        cfg.hook_baicode_prediction_endpoint,
+    );
     let setup_out = run_ssh_command(&target, "sh -s", setup_script.as_bytes(), DEFAULT_SSH_TIMEOUT)
         .await
         .map_err(|e| format!("failed starting remote agy-bridge service: {e}"))?;
@@ -806,7 +816,12 @@ pub async fn sync_ssh_host_config(
     .await
     .map_err(|e| format!("failed importing config on remote host: {e}"))?;
 
-    let setup_script = build_setup_service_and_env_script(port, restart_ls);
+    let setup_script = build_setup_service_and_env_script(
+        port,
+        restart_ls,
+        cfg.hook_aicode_endpoint,
+        cfg.hook_baicode_prediction_endpoint,
+    );
     let setup_out = run_ssh_command(&target, "sh -s", setup_script.as_bytes(), DEFAULT_SSH_TIMEOUT)
         .await
         .map_err(|e| format!("failed restarting remote agy-bridge service: {e}"))?;
@@ -849,8 +864,25 @@ pub async fn uninstall_ssh_host(
     Ok(probe_ssh_host(host, port).await)
 }
 
-fn build_setup_service_and_env_script(port: u16, restart_ls: bool) -> String {
+fn build_setup_service_and_env_script(
+    port: u16,
+    restart_ls: bool,
+    hook_aicode_endpoint: bool,
+    hook_baicode_prediction_endpoint: bool,
+) -> String {
     let restart_flag = if restart_ls { 1 } else { 0 };
+    let mut env_lines = vec![
+        r#"export CLOUD_CODE_URL="$URL""#,
+        r#"export BAICODE_MANAGEMENT_ENDPOINT_URL="$URL""#,
+        r#"export GOOGLE_GEMINI_BASE_URL="$URL""#,
+    ];
+    if hook_aicode_endpoint {
+        env_lines.push(r#"export AICODE_ENDPOINT_URL="$URL""#);
+    }
+    if hook_baicode_prediction_endpoint {
+        env_lines.push(r#"export BAICODE_PREDICTION_ENDPOINT_URL="$URL""#);
+    }
+    let env_block = env_lines.join("\n");
     format!(
         r##"#!/bin/sh
 set -e
@@ -873,43 +905,68 @@ mkdir -p "$STATE_DIR"
 upsert_env_block() {{
   TARGET_FILE="$1"
   PREPEND="$2"
-  TMP_FILE="$STATE_DIR/rc.tmp.$$"
+  DEST_FILE="$TARGET_FILE"
+  if [ -L "$TARGET_FILE" ]; then
+    RESOLVED=$(readlink -f "$TARGET_FILE" 2>/dev/null || true)
+    if [ -n "$RESOLVED" ]; then DEST_FILE="$RESOLVED"; fi
+  fi
+  TMP_FILE="$DEST_FILE.agy-bridge.tmp.$$"
   CLEAN_FILE="$STATE_DIR/rc.clean.$$"
-  if [ -f "$TARGET_FILE" ]; then
-    if grep -Fqx "# >>> agy-bridge >>>" "$TARGET_FILE" 2>/dev/null && grep -Fqx "# <<< agy-bridge <<<" "$TARGET_FILE" 2>/dev/null; then
-      awk '
+  if [ -f "$DEST_FILE" ]; then
+    cp -p "$DEST_FILE" "$TMP_FILE"
+    if grep -Fqx "# >>> agy-bridge >>>" "$DEST_FILE" 2>/dev/null && grep -Fqx "# <<< agy-bridge <<<" "$DEST_FILE" 2>/dev/null; then
+      if ! awk '
         /^# >>> agy-bridge >>>$/ {{ skip=1; next }}
         /^# <<< agy-bridge <<<$/ {{ skip=0; next }}
         !skip {{ print }}
-      ' "$TARGET_FILE" > "$CLEAN_FILE"
+      ' "$DEST_FILE" > "$CLEAN_FILE"; then
+        rm -f "$TMP_FILE" "$CLEAN_FILE"
+        return 1
+      fi
     else
-      cat "$TARGET_FILE" > "$CLEAN_FILE"
+      if ! cat "$DEST_FILE" > "$CLEAN_FILE"; then
+        rm -f "$TMP_FILE" "$CLEAN_FILE"
+        return 1
+      fi
     fi
   else
+    : > "$TMP_FILE"
     : > "$CLEAN_FILE"
   fi
   if [ "$PREPEND" = "1" ]; then
-    cat > "$TMP_FILE" <<EOF
+    if ! cat <<EOF > "$TMP_FILE"
 # >>> agy-bridge >>>
-export CLOUD_CODE_URL="$URL"
-export AICODE_ENDPOINT_URL="$URL"
-export GOOGLE_GEMINI_BASE_URL="$URL"
+{env_block}
 # <<< agy-bridge <<<
 EOF
-    cat "$CLEAN_FILE" >> "$TMP_FILE"
+    then
+      rm -f "$TMP_FILE" "$CLEAN_FILE"
+      return 1
+    fi
+    if ! cat "$CLEAN_FILE" >> "$TMP_FILE"; then
+      rm -f "$TMP_FILE" "$CLEAN_FILE"
+      return 1
+    fi
   else
-    cat "$CLEAN_FILE" > "$TMP_FILE"
-    cat >> "$TMP_FILE" <<EOF
+    if ! cat "$CLEAN_FILE" > "$TMP_FILE"; then
+      rm -f "$TMP_FILE" "$CLEAN_FILE"
+      return 1
+    fi
+    if ! cat <<EOF >> "$TMP_FILE"
 # >>> agy-bridge >>>
-export CLOUD_CODE_URL="$URL"
-export AICODE_ENDPOINT_URL="$URL"
-export GOOGLE_GEMINI_BASE_URL="$URL"
+{env_block}
 # <<< agy-bridge <<<
 EOF
+    then
+      rm -f "$TMP_FILE" "$CLEAN_FILE"
+      return 1
+    fi
   fi
-  # Write in-place to preserve symlink targets and existing file permissions.
-  cat "$TMP_FILE" > "$TARGET_FILE"
-  rm -f "$TMP_FILE" "$CLEAN_FILE"
+  if ! mv -f "$TMP_FILE" "$DEST_FILE"; then
+    rm -f "$TMP_FILE" "$CLEAN_FILE"
+    return 1
+  fi
+  rm -f "$CLEAN_FILE"
 }}
 
 upsert_env_block "$HOME/.profile" 0
@@ -1090,15 +1147,24 @@ done
 strip_env_block() {
   TARGET_FILE="$1"
   [ -f "$TARGET_FILE" ] || return 0
-  grep -Fqx "# >>> agy-bridge >>>" "$TARGET_FILE" 2>/dev/null || return 0
-  grep -Fqx "# <<< agy-bridge <<<" "$TARGET_FILE" 2>/dev/null || return 0
-  TMP_FILE="$TARGET_FILE.agy-bridge.tmp.$$"
-  awk '
+  DEST_FILE="$TARGET_FILE"
+  if [ -L "$TARGET_FILE" ]; then
+    RESOLVED=$(readlink -f "$TARGET_FILE" 2>/dev/null || true)
+    if [ -n "$RESOLVED" ]; then DEST_FILE="$RESOLVED"; fi
+  fi
+  [ -f "$DEST_FILE" ] || return 0
+  grep -Fqx "# >>> agy-bridge >>>" "$DEST_FILE" 2>/dev/null || return 0
+  grep -Fqx "# <<< agy-bridge <<<" "$DEST_FILE" 2>/dev/null || return 0
+  TMP_FILE="$DEST_FILE.agy-bridge.tmp.$$"
+  if cp -p "$DEST_FILE" "$TMP_FILE" && awk '
     /^# >>> agy-bridge >>>$/ { skip=1; next }
     /^# <<< agy-bridge <<<$/ { skip=0; next }
     !skip { print }
-  ' "$TARGET_FILE" > "$TMP_FILE" && cat "$TMP_FILE" > "$TARGET_FILE"
-  rm -f "$TMP_FILE"
+  ' "$DEST_FILE" > "$TMP_FILE" && mv -f "$TMP_FILE" "$DEST_FILE"; then
+    :
+  else
+    rm -f "$TMP_FILE"
+  fi
 }
 
 strip_env_block "$HOME/.profile"
@@ -1208,6 +1274,20 @@ async fn resolve_linux_binary(
         return Err("refusing untrusted GitHub asset download URL".to_owned());
     }
 
+    let checksums_asset = release
+        .assets
+        .iter()
+        .find(|a| is_checksums_filename(&a.name))
+        .ok_or_else(|| {
+            format!(
+                "release ({}) is missing SHA256SUMS.txt; refusing unverified Linux binary download",
+                release.tag_name
+            )
+        })?;
+    if !is_trusted_github_download(&checksums_asset.browser_download_url) {
+        return Err("refusing untrusted SHA256SUMS download URL".to_owned());
+    }
+
     let safe_tag: String = release
         .tag_name
         .chars()
@@ -1222,6 +1302,13 @@ async fn resolve_linux_binary(
     }
 
     let gh_client = crate::updater::build_github_download_client()?;
+    let expected_sha256 =
+        fetch_expected_sha256(&gh_client, &checksums_asset.browser_download_url, &asset_name)
+            .await?
+            .ok_or_else(|| {
+                format!("SHA256SUMS.txt does not contain an entry for {asset_name}")
+            })?;
+
     let dl = tokio::time::timeout(
         Duration::from_secs(30),
         gh_client
@@ -1242,6 +1329,12 @@ async fn resolve_linux_binary(
     if !is_trusted_github_download(dl.url().as_str()) {
         return Err("Linux binary redirect pointed to untrusted host".to_owned());
     }
+    if dl
+        .content_length()
+        .is_some_and(|len| len > MAX_LINUX_BIN_BYTES)
+    {
+        return Err("Linux binary download exceeds 100 MiB size limit; aborted".to_owned());
+    }
 
     let nonce: u32 = rand::random();
     let tmp = cache_dir.join(format!(
@@ -1254,8 +1347,18 @@ async fn resolve_linux_binary(
     let mut stream = dl.bytes_stream();
     let mut header = Vec::with_capacity(20);
     let mut written: u64 = 0;
+    #[cfg(windows)]
+    let mut hasher = Sha256::new();
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
     loop {
-        let next_chunk = tokio::time::timeout(Duration::from_secs(25), stream.next())
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("Linux binary download exceeded 180s deadline; aborted".to_owned());
+        }
+        let chunk_timeout = Duration::from_secs(25).min(deadline.saturating_duration_since(now));
+        let next_chunk = tokio::time::timeout(chunk_timeout, stream.next())
             .await
             .map_err(|_| "Linux binary download stalled (timed out)".to_owned());
         let bytes = match next_chunk {
@@ -1272,17 +1375,27 @@ async fn resolve_linux_binary(
                 return Err(err);
             }
         };
+        let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if written.saturating_add(chunk_len) > MAX_LINUX_BIN_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("Linux binary download exceeded 100 MiB size limit; aborted".to_owned());
+        }
         if header.len() < 20 {
             let need = 20 - header.len();
             header.extend_from_slice(&bytes[..bytes.len().min(need)]);
         }
+        #[cfg(windows)]
+        hasher.update(&bytes);
         if let Err(e) = file.write_all(&bytes).await {
+            drop(file);
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(format!("failed writing cache file: {e}"));
         }
-        written += u64::try_from(bytes.len()).unwrap_or(0);
+        written += chunk_len;
     }
     if let Err(e) = file.flush().await {
+        drop(file);
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("failed flushing cache file: {e}"));
     }
@@ -1299,12 +1412,121 @@ async fn resolve_linux_binary(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(err);
     }
+
+    #[cfg(windows)]
+    let computed_sha256 = hex::encode(hasher.finalize());
+    #[cfg(not(windows))]
+    let computed_sha256 = match compute_file_sha256_unix(&tmp).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+    };
+    if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("downloaded Linux binary SHA-256 checksum mismatch; aborted".to_owned());
+    }
+
     if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("failed finalizing cached binary: {e}"));
     }
 
+    let _ = prune_cached_linux_binaries(&cache_dir, &asset_name, &dest, MAX_CACHED_BINARIES_PER_ARCH);
+
     Ok((dest, format!("GitHub Release {}", release.tag_name)))
+}
+
+#[cfg(not(windows))]
+async fn compute_file_sha256_unix(path: &Path) -> std::result::Result<String, String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("sha256sum", &["--"]),
+        ("shasum", &["-a", "256", "--"]),
+    ];
+    let mut last_err = String::new();
+    for (tool, args) in candidates {
+        let mut cmd = Command::new(tool);
+        cmd.args(*args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(hash) = stdout.split_whitespace().next()
+                    && hash.len() == 64
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Ok(hash.to_ascii_lowercase());
+                }
+                return Err(format!("{tool} returned unexpected output"));
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                last_err = format!("{tool} failed: {}", stderr.trim());
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                last_err = format!("{tool} not found");
+            }
+            Ok(Err(err)) => {
+                last_err = format!("failed running {tool}: {err}");
+            }
+            Err(_) => {
+                last_err = format!("{tool} timed out");
+            }
+        }
+    }
+    Err(format!(
+        "cannot verify Linux binary SHA-256 ({last_err}); aborted"
+    ))
+}
+
+fn prune_cached_linux_binaries(
+    cache_dir: &Path,
+    asset_name: &str,
+    keep_path: &Path,
+    keep_count: usize,
+) -> usize {
+    let prefix = format!("{asset_name}-");
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut matches: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            if !name.starts_with(&prefix) {
+                return None;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+
+    // Always keep `keep_path` first, then the newest remaining entries up to `keep_count`.
+    matches.sort_by(|a, b| {
+        let a_keep = a.1 == keep_path;
+        let b_keep = b.1 == keep_path;
+        b_keep.cmp(&a_keep).then_with(|| b.0.cmp(&a.0))
+    });
+
+    let mut removed = 0usize;
+    for (_, path) in matches.into_iter().skip(keep_count) {
+        if path != keep_path && fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 struct SshOutput {
@@ -1576,5 +1798,53 @@ SYSTEMD_USER=0\n";
         assert!(probe.ls_running);
         assert!(!probe.ls_hooked);
         assert!(!probe.has_systemd_user);
+    }
+
+    #[test]
+    fn setup_script_honors_endpoint_hook_flags_and_uses_atomic_rc_replace() {
+        let script_default = build_setup_service_and_env_script(41990, false, false, true);
+        assert!(script_default.contains(r#"export CLOUD_CODE_URL="$URL""#));
+        assert!(script_default.contains(r#"export BAICODE_MANAGEMENT_ENDPOINT_URL="$URL""#));
+        assert!(script_default.contains(r#"export GOOGLE_GEMINI_BASE_URL="$URL""#));
+        assert!(!script_default.contains("AICODE_ENDPOINT_URL"));
+        assert!(script_default.contains(r#"export BAICODE_PREDICTION_ENDPOINT_URL="$URL""#));
+        assert!(script_default.contains("cp -p \"$DEST_FILE\" \"$TMP_FILE\""));
+        assert!(script_default.contains("mv -f \"$TMP_FILE\" \"$DEST_FILE\""));
+        assert!(!script_default.contains("cat \"$TMP_FILE\" > \"$TARGET_FILE\""));
+
+        let script_aicode = build_setup_service_and_env_script(41990, true, true, false);
+        assert!(script_aicode.contains(r#"export CLOUD_CODE_URL="$URL""#));
+        assert!(script_aicode.contains(r#"export BAICODE_MANAGEMENT_ENDPOINT_URL="$URL""#));
+        assert!(script_aicode.contains(r#"export GOOGLE_GEMINI_BASE_URL="$URL""#));
+        assert!(script_aicode.contains(r#"export AICODE_ENDPOINT_URL="$URL""#));
+        assert!(!script_aicode.contains("BAICODE_PREDICTION_ENDPOINT_URL"));
+        assert!(script_aicode.contains("RESTART_LS=1"));
+
+        let uninstall = build_uninstall_script();
+        assert!(uninstall.contains("cp -p \"$DEST_FILE\" \"$TMP_FILE\""));
+        assert!(uninstall.contains("mv -f \"$TMP_FILE\" \"$DEST_FILE\""));
+        assert!(!uninstall.contains("cat \"$TMP_FILE\" > \"$TARGET_FILE\""));
+    }
+
+    #[test]
+    fn prune_cached_linux_binaries_keeps_latest_two_per_arch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = dir.path().join("agy-bridge-linux-x86_64-v1.0.1");
+        let p2 = dir.path().join("agy-bridge-linux-x86_64-v1.0.2");
+        let p3 = dir.path().join("agy-bridge-linux-x86_64-v1.0.3");
+        let other = dir.path().join("agy-bridge-linux-aarch64-v1.0.1");
+        fs::write(&p1, b"1").expect("write p1");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&p2, b"2").expect("write p2");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&p3, b"3").expect("write p3");
+        fs::write(&other, b"arm").expect("write other");
+
+        let removed = prune_cached_linux_binaries(dir.path(), "agy-bridge-linux-x86_64", &p3, 2);
+        assert_eq!(removed, 1);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        assert!(p3.exists());
+        assert!(other.exists());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "agy-bridge"
-version = "1.0.32"
+version = "1.0.33"
 edition = "2024"
 rust-version = "1.88"
 description = "Local Gemini-wire proxy bridge and embedded web control plane for Google Antigravity Desktop"
@@ -59,6 +59,7 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 
+# Keep default unwinding (do not set panic = "abort"); updater InstallResetGuard relies on Drop.
 [profile.release]
 lto = true
 codegen-units = 1

@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,9 @@ use crate::error::{BridgeError, Result};
 use crate::logs::RuntimeLog;
 
 static LAUNCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LAUNCH_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUNTIME_HOOK_FILE: &str = "runtime_hook.json";
 const WSL_PROXY_ENV_ENTRIES: [&str; 5] = [
     "CLOUD_CODE_URL/u",
@@ -194,35 +197,60 @@ fn detect_status_inner(
     }
 }
 
-/// Launch Antigravity Desktop with 0-patch environment variables pointing to `proxy_url`.
-///
-/// Stops any existing Electron/language-server process from the same installation first so
-/// Electron's single-instance lock does not drop the injected `CLOUD_CODE_URL` environment.
-///
-/// # Errors
-/// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
-pub fn launch_with_proxy(explicit_resources: Option<&str>, proxy_url: &str) -> Result<String> {
-    launch_with_proxy_detailed(explicit_resources, proxy_url, None, None, false, true)
-        .map(|r| r.executable)
-}
+/// Tuple of `(detected_log_route, proxy_connected)` extracted from `language_server.log`.
+pub type LogInspect = (Option<String>, Option<bool>);
 
 /// Persist the latest bridge launch PID & CDP port so restarts can seamlessly re-attach.
 pub fn save_runtime_hook(data_dir: &Path, record: &RuntimeHookRecord) {
-    let Ok(json) = serde_json::to_string_pretty(record) else {
-        return;
+    let json = match serde_json::to_string_pretty(record) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(error = %err, file = RUNTIME_HOOK_FILE, "failed to serialize runtime hook");
+            return;
+        }
     };
-    let _ = fs::create_dir_all(data_dir);
+    if let Err(err) = fs::create_dir_all(data_dir) {
+        tracing::warn!(error = %err, file = RUNTIME_HOOK_FILE, "failed to create data_dir");
+        return;
+    }
     let target = data_dir.join(RUNTIME_HOOK_FILE);
-    let nonce: u32 = rand::random();
+    let nonce: u64 = rand::random();
     let tmp = data_dir.join(format!(
-        ".{RUNTIME_HOOK_FILE}.{}.{nonce:08x}.tmp",
+        ".{RUNTIME_HOOK_FILE}.{}.{nonce:016x}.tmp",
         std::process::id()
     ));
-    if fs::write(&tmp, format!("{json}\n")).is_ok() && fs::rename(&tmp, &target).is_err() {
-        let _ = fs::remove_file(&target);
-        if fs::rename(&tmp, &target).is_err() {
-            let _ = fs::remove_file(&tmp);
+    let mut bytes = json.into_bytes();
+    bytes.push(b'\n');
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        tracing::warn!(error = %err, file = RUNTIME_HOOK_FILE, "failed to write runtime hook tmp file");
+        return;
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3_u8 {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
+                }
+            }
         }
+    }
+    let _ = fs::remove_file(&tmp);
+    if let Some(err) = last_err {
+        tracing::warn!(error = %err, file = RUNTIME_HOOK_FILE, "failed to atomically replace runtime hook");
     }
 }
 
@@ -230,7 +258,11 @@ pub fn save_runtime_hook(data_dir: &Path, record: &RuntimeHookRecord) {
 #[must_use]
 pub fn load_runtime_hook(data_dir: &Path) -> Option<RuntimeHookRecord> {
     let raw = fs::read_to_string(data_dir.join(RUNTIME_HOOK_FILE)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let record: RuntimeHookRecord = serde_json::from_str(&raw).ok()?;
+    if record.pid == 0 || record.proxy_url.trim().is_empty() || record.cdp_port == Some(0) {
+        return None;
+    }
+    Some(record)
 }
 
 /// Choose the root Electron `Antigravity.exe` PID from `(pid, parent_pid)` tuples.
@@ -389,17 +421,119 @@ pub fn process_has_visible_window(pid: u32) -> bool {
     }
 }
 
-/// Extract `--remote-debugging-port=<N>` from a process command line if present.
+fn tokenize_cmdline(cmdline: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut backslashes = 0_usize;
+    let mut token_started = false;
+
+    for ch in cmdline.chars() {
+        if ch == '\\' && in_quote == Some('"') {
+            backslashes += 1;
+            continue;
+        }
+        if backslashes > 0 {
+            if ch == '"' && in_quote == Some('"') {
+                current.extend(std::iter::repeat_n('\\', backslashes / 2));
+                let is_escaped = backslashes % 2 == 1;
+                backslashes = 0;
+                if is_escaped {
+                    current.push('"');
+                } else {
+                    in_quote = None;
+                }
+                continue;
+            }
+            current.extend(std::iter::repeat_n('\\', backslashes));
+            backslashes = 0;
+        }
+        match in_quote {
+            Some(q) => {
+                if ch == q {
+                    in_quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_ascii_whitespace() {
+                    if token_started {
+                        tokens.push(std::mem::take(&mut current));
+                        token_started = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    in_quote = Some(ch);
+                    token_started = true;
+                } else {
+                    current.push(ch);
+                    token_started = true;
+                }
+            }
+        }
+    }
+    if backslashes > 0 {
+        current.extend(std::iter::repeat_n('\\', backslashes));
+    }
+    if token_started {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn parse_strict_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Extract `--remote-debugging-port=<N>` (or space-separated form) from a process command line.
+/// Matches whole tokens only, rejects trailing junk, and applies Chromium's last-wins semantics.
 #[must_use]
 pub fn parse_cdp_port_from_cmdline(cmdline: &str) -> Option<u16> {
-    let needle = "--remote-debugging-port=";
-    let (_, rest) = cmdline.split_once(needle)?;
-    let digits: String = rest
-        .trim_start_matches(['"', '\''])
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse::<u16>().ok().filter(|&p| p > 0)
+    const FLAG: &str = "--remote-debugging-port";
+    let tokens = tokenize_cmdline(cmdline);
+    let mut last_port: Option<u16> = None;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let token = &tokens[idx];
+        if let Some(value) = token.strip_prefix("--remote-debugging-port=") {
+            last_port = parse_strict_port(value);
+        } else if token == FLAG {
+            if let Some(next) = tokens.get(idx + 1)
+                && !next.starts_with("--")
+            {
+                last_port = parse_strict_port(next);
+                idx += 1;
+            } else {
+                last_port = None;
+            }
+        }
+        idx += 1;
+    }
+    last_port
+}
+
+#[cfg(windows)]
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// Perform a one-shot command-line inspection for `pid` to recover its loopback CDP port.
@@ -408,17 +542,61 @@ pub fn inspect_process_cdp_port(pid: u32) -> Option<u16> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        #[derive(Deserialize)]
+        struct WinProcessInfo {
+            #[serde(default)]
+            exe: Option<String>,
+            #[serde(default)]
+            cmd: Option<String>,
+        }
+
+        if pid == 0 {
+            return None;
+        }
         let ps = format!(
-            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             try {{ \
+               $p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; \
+               if (-not $p) {{ exit 1 }}; \
+               [PSCustomObject]@{{ exe = $p.ExecutablePath; cmd = $p.CommandLine }} | ConvertTo-Json -Compress \
+             }} catch {{ exit 1 }}"
         );
-        let output = Command::new("powershell")
+        let mut child = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_cdp_port_from_cmdline(&stdout)
+        let stdout_pipe = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.take(128 * 1024).read_to_end(&mut buf);
+            buf
+        });
+        let Some(status) = wait_child_with_timeout(&mut child, Duration::from_secs(5)) else {
+            tracing::warn!(pid, "inspect_process_cdp_port timed out after 5s");
+            return None;
+        };
+        if !status.success() {
+            return None;
+        }
+        let bytes = reader.join().ok()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        let info: WinProcessInfo =
+            serde_json::from_str(raw.trim().trim_start_matches('\u{FEFF}')).ok()?;
+        if let Some(exe) = info.exe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let file_name = Path::new(exe)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if !file_name.eq_ignore_ascii_case("antigravity.exe") {
+                return None;
+            }
+        }
+        parse_cdp_port_from_cmdline(info.cmd.as_deref()?)
     }
     #[cfg(not(windows))]
     {
@@ -428,6 +606,10 @@ pub fn inspect_process_cdp_port(pid: u32) -> Option<u16> {
 }
 
 /// Launch Antigravity Desktop silently and return both executable path and child PID.
+///
+/// Serializes concurrent launches so temp log files and stop/spawn steps do not race.
+/// Note: relaunch does not forward original user CLI arguments (workspace, profile, or deep-link
+/// args) because the bridge does not capture them from prior sessions.
 ///
 /// # Errors
 /// Returns [`BridgeError::Antigravity`] if the executable cannot be found or spawned.
@@ -439,6 +621,7 @@ pub fn launch_with_proxy_detailed(
     hook_aicode_endpoint: bool,
     hook_baicode_prediction_endpoint: bool,
 ) -> Result<LaunchResult> {
+    let _launch_guard = LAUNCH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let Some((exe, _, _)) = locate_antigravity(explicit_resources) else {
         return Err(BridgeError::Antigravity(
             "Antigravity Desktop executable not found; set antigravityResources in config".to_owned(),
@@ -469,9 +652,8 @@ pub fn launch_with_proxy_detailed(
     {
         // Forward bridge proxy env vars across the Windows -> WSL boundary;
         // Antigravity appends its own entries to WSLENV without overwriting ours.
-        let existing_wslenv = std::env::vars()
-            .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
-            .map(|(_, v)| v);
+        let existing_wslenv =
+            std::env::var_os("WSLENV").map(|v| v.to_string_lossy().into_owned());
         cmd.env(
             "WSLENV",
             build_wslenv_value_with_flags(
@@ -489,14 +671,17 @@ pub fn launch_with_proxy_detailed(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    let mut fallback_paths: Vec<PathBuf> = Vec::new();
     let (mut out_reader, mut err_reader) = if logs.is_some() {
         let out_reader = match open_child_log_pair("stdout") {
-            Some((writer, reader)) => {
+            Some((writer, reader, fallback_path)) => {
                 cmd.stdout(Stdio::from(writer));
+                if let Some(path) = fallback_path {
+                    fallback_paths.push(path);
+                }
                 Some(reader)
             }
             None => {
@@ -505,8 +690,11 @@ pub fn launch_with_proxy_detailed(
             }
         };
         let err_reader = match open_child_log_pair("stderr") {
-            Some((writer, reader)) => {
+            Some((writer, reader, fallback_path)) => {
                 cmd.stderr(Stdio::from(writer));
+                if let Some(path) = fallback_path {
+                    fallback_paths.push(path);
+                }
                 Some(reader)
             }
             None => {
@@ -520,9 +708,21 @@ pub fn launch_with_proxy_detailed(
         (None, None)
     };
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| BridgeError::Antigravity(format!("failed to launch {}: {e}", exe.display())))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(cmd);
+            drop(out_reader);
+            drop(err_reader);
+            for path in &fallback_paths {
+                let _ = fs::remove_file(path);
+            }
+            return Err(BridgeError::Antigravity(format!(
+                "failed to launch {}: {e}",
+                exe.display()
+            )));
+        }
+    };
     let child_pid = child.id();
 
     if let Some(log_buf) = logs {
@@ -532,7 +732,7 @@ pub fn launch_with_proxy_detailed(
             std::thread::spawn(move || {
                 let mut out_pending = Vec::new();
                 let mut err_pending = Vec::new();
-                loop {
+                let exited = loop {
                     if let Some(file) = out_reader.as_mut() {
                         drain_log_file(file, &mut out_pending, &log_buf, "OUT", false);
                     }
@@ -540,21 +740,47 @@ pub fn launch_with_proxy_detailed(
                         drain_log_file(file, &mut err_pending, &log_buf, "WARN", false);
                     }
                     let superseded = LAUNCH_GENERATION.load(Ordering::Acquire) != generation;
-                    let exited = matches!(child.try_wait(), Ok(Some(_)));
-                    if superseded || exited {
+                    let has_exited = matches!(child.try_wait(), Ok(Some(_)));
+                    if superseded || has_exited {
                         if let Some(file) = out_reader.as_mut() {
                             drain_log_file(file, &mut out_pending, &log_buf, "OUT", true);
                         }
                         if let Some(file) = err_reader.as_mut() {
                             drain_log_file(file, &mut err_pending, &log_buf, "WARN", true);
                         }
-                        break;
+                        break has_exited;
                     }
                     std::thread::sleep(Duration::from_millis(250));
+                };
+                drop(out_reader);
+                drop(err_reader);
+                for path in &fallback_paths {
+                    let _ = fs::remove_file(path);
                 }
+                #[cfg(not(windows))]
+                if !exited {
+                    let _ = child.wait();
+                }
+                #[cfg(windows)]
+                let _ = exited;
+            });
+            return Ok(LaunchResult {
+                executable: exe.display().to_string(),
+                pid: child_pid,
             });
         }
     }
+
+    drop(cmd);
+    drop(out_reader);
+    drop(err_reader);
+    for path in &fallback_paths {
+        let _ = fs::remove_file(path);
+    }
+    #[cfg(not(windows))]
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     Ok(LaunchResult {
         executable: exe.display().to_string(),
@@ -562,32 +788,39 @@ pub fn launch_with_proxy_detailed(
     })
 }
 
-fn open_child_log_pair(stream_name: &str) -> Option<(File, File)> {
+fn open_child_log_pair(stream_name: &str) -> Option<(File, File, Option<PathBuf>)> {
     let temp_dir = std::env::temp_dir();
     let primary = temp_dir.join(format!("agy-bridge-antigravity-{stream_name}.log"));
-    let (chosen_path, write_file) = match OpenOptions::new()
+    let (chosen_path, write_file, is_fallback) = match OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&primary)
     {
-        Ok(file) => (primary, file),
+        Ok(file) => (primary, file, false),
         Err(_) => {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let fallback = temp_dir.join(format!("agy-bridge-antigravity-{stream_name}-{nonce}.log"));
+            let nonce: u32 = rand::random();
+            let fallback = temp_dir.join(format!(
+                "agy-bridge-antigravity-{stream_name}-{}-{nonce:08x}.log",
+                std::process::id()
+            ));
             let file = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
                 .open(&fallback)
                 .ok()?;
-            (fallback, file)
+            (fallback, file, true)
         }
     };
-    let read_file = File::open(&chosen_path).ok()?;
-    Some((write_file, read_file))
+    let Ok(read_file) = File::open(&chosen_path) else {
+        drop(write_file);
+        if is_fallback {
+            let _ = fs::remove_file(&chosen_path);
+        }
+        return None;
+    };
+    let fallback_path = is_fallback.then_some(chosen_path);
+    Some((write_file, read_file, fallback_path))
 }
 
 fn drain_log_file(
@@ -623,18 +856,92 @@ fn drain_log_file(
     }
 }
 
+#[cfg(windows)]
+fn format_windows_dir_prefix(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(ToOwned::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        stripped
+    } else {
+        format!("{trimmed}\\")
+    }
+}
+
 fn stop_existing_desktop_instances(install_dir: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const PS_SCRIPT: &str = "$p = $env:AGY_TARGET_DIR; if ($p) { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }";
-        let _ = Command::new("powershell")
-            .env("AGY_TARGET_DIR", install_dir)
+        const PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$raw = $env:AGY_TARGET_DIR
+if (-not $raw) { exit 0 }
+[uint32]$selfPid = 0
+[void][uint32]::TryParse($env:AGY_SELF_PID, [ref]$selfPid)
+try { $p = [System.IO.Path]::GetFullPath($raw).TrimEnd('\', '/') + '\' } catch { exit 2 }
+function Get-TargetPids {
+  param([string]$Prefix, [uint32]$SkipPid)
+  Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+    if (-not $_.ExecutablePath -or $_.ProcessId -eq $PID -or ($SkipPid -ne 0 -and $_.ProcessId -eq $SkipPid)) { return $false }
+    try { $full = [System.IO.Path]::GetFullPath($_.ExecutablePath) } catch { return $false }
+    return $full.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)
+  } | ForEach-Object { [uint32]$_.ProcessId }
+}
+try { $pids = @(Get-TargetPids -Prefix $p -SkipPid $selfPid) } catch { exit 1 }
+if ($pids.Count -eq 0) { exit 0 }
+foreach ($id in $pids) {
+  $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
+  if ($proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) { [void]$proc.CloseMainWindow() }
+}
+$graceDeadline = (Get-Date).AddMilliseconds(1500)
+while ((Get-Date) -lt $graceDeadline) {
+  $alive = @($pids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  if ($alive.Count -eq 0) { exit 0 }
+  Start-Sleep -Milliseconds 150
+}
+$alive = @($pids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+foreach ($id in $alive) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+$exitDeadline = (Get-Date).AddMilliseconds(2500)
+while ((Get-Date) -lt $exitDeadline) {
+  $remaining = @($alive | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  if ($remaining.Count -eq 0) { break }
+  Start-Sleep -Milliseconds 150
+}
+try { $stillAlive = @(Get-TargetPids -Prefix $p -SkipPid $selfPid) } catch { exit 1 }
+if ($stillAlive.Count -gt 0) { exit 3 }
+exit 0
+"#;
+        let target_dir = format_windows_dir_prefix(install_dir);
+        let self_pid = std::process::id().to_string();
+        let mut child = match Command::new("powershell")
+            .env("AGY_TARGET_DIR", &target_dir)
+            .env("AGY_SELF_PID", self_pid)
             .args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        std::thread::sleep(std::time::Duration::from_millis(600));
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(error = %err, dir = %target_dir, "failed to spawn stop_existing_desktop_instances helper");
+                return;
+            }
+        };
+        match wait_child_with_timeout(&mut child, Duration::from_secs(8)) {
+            Some(status) if status.success() => {}
+            Some(status) => {
+                tracing::warn!(dir = %target_dir, code = ?status.code(), "stop_existing_desktop_instances exited non-zero");
+            }
+            None => {
+                tracing::warn!(dir = %target_dir, "stop_existing_desktop_instances timed out after 8s");
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -656,12 +963,12 @@ fn locate_antigravity(explicit_resources: Option<&str>) -> Option<(PathBuf, Path
 
     #[cfg(windows)]
     {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local_p = PathBuf::from(local);
             candidates.push(local_p.join("Programs").join("Antigravity"));
             candidates.push(local_p.join("Antigravity"));
         }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
             candidates.push(PathBuf::from(pf).join("Antigravity"));
         }
     }
@@ -669,7 +976,7 @@ fn locate_antigravity(explicit_resources: Option<&str>) -> Option<(PathBuf, Path
     #[cfg(target_os = "macos")]
     {
         candidates.push(PathBuf::from("/Applications/Antigravity.app"));
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = std::env::var_os("HOME") {
             candidates.push(PathBuf::from(home).join("Applications/Antigravity.app"));
         }
     }
@@ -722,6 +1029,12 @@ fn probe_install_root(root: &Path) -> Option<(PathBuf, PathBuf, Option<String>)>
         }
         None
     }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = root;
+        None
+    }
 }
 
 struct LsLogCache {
@@ -729,23 +1042,37 @@ struct LsLogCache {
     len: u64,
     modified: Option<SystemTime>,
     proxy_url: String,
-    result: (Option<String>, Option<bool>),
+    hook_aicode_endpoint: bool,
+    hook_baicode_prediction_endpoint: bool,
+    result: LogInspect,
 }
 
 static LS_LOG_CACHE: std::sync::Mutex<Option<LsLogCache>> = std::sync::Mutex::new(None);
 
-fn inspect_ls_log(proxy_url: &str) -> (Option<String>, Option<bool>) {
+fn inspect_ls_log(proxy_url: &str) -> LogInspect {
     inspect_ls_log_since(proxy_url, None)
 }
 
 /// Inspect the tail (up to 256 KiB) of Antigravity's `language_server.log`,
-/// returning `(None, None)` if the file predates `min_mtime`.
-/// Caches the parsed result by `(path, len, mtime, proxy_url)` to avoid redundant 256 KiB reads.
+/// returning `(None, None)` if the file predates `min_mtime` (or mtime cannot be read when
+/// `min_mtime` is set). Uses default Voice Dictation flags (`hook_aicode_endpoint = false`,
+/// `hook_baicode_prediction_endpoint = true`).
 #[must_use]
-pub fn inspect_ls_log_since(
+pub fn inspect_ls_log_since(proxy_url: &str, min_mtime: Option<SystemTime>) -> LogInspect {
+    inspect_ls_log_since_with_flags(proxy_url, min_mtime, false, true)
+}
+
+/// Inspect the tail (up to 256 KiB) of Antigravity's `language_server.log` with explicit
+/// endpoint hook flags so direct Voice Dictation logs do not trigger false bypass detections.
+/// Caches the parsed result by `(path, len, mtime, proxy_url, hook_aicode_endpoint,
+/// hook_baicode_prediction_endpoint)`.
+#[must_use]
+pub fn inspect_ls_log_since_with_flags(
     proxy_url: &str,
     min_mtime: Option<SystemTime>,
-) -> (Option<String>, Option<bool>) {
+    hook_aicode_endpoint: bool,
+    hook_baicode_prediction_endpoint: bool,
+) -> LogInspect {
     use std::io::{Seek, SeekFrom};
     const TAIL_BYTES: u64 = 256 * 1024;
 
@@ -756,11 +1083,11 @@ pub fn inspect_ls_log_since(
         return (None, None);
     };
     let modified = meta.modified().ok();
-    if let Some(since) = min_mtime
-        && let Some(mtime) = modified
-        && mtime < since
-    {
-        return (None, None);
+    if let Some(since) = min_mtime {
+        match modified {
+            Some(mtime) if mtime >= since => {}
+            _ => return (None, None),
+        }
     }
     let len = meta.len();
     if let Ok(guard) = LS_LOG_CACHE.lock()
@@ -769,6 +1096,8 @@ pub fn inspect_ls_log_since(
         && cached.len == len
         && cached.modified == modified
         && cached.proxy_url == proxy_url
+        && cached.hook_aicode_endpoint == hook_aicode_endpoint
+        && cached.hook_baicode_prediction_endpoint == hook_baicode_prediction_endpoint
     {
         return cached.result.clone();
     }
@@ -785,13 +1114,20 @@ pub fn inspect_ls_log_since(
         return (None, None);
     }
     let raw = String::from_utf8_lossy(&buf);
-    let result = inspect_ls_log_str(&raw, proxy_url);
+    let result = inspect_ls_log_str_with_flags(
+        &raw,
+        proxy_url,
+        hook_aicode_endpoint,
+        hook_baicode_prediction_endpoint,
+    );
     if let Ok(mut guard) = LS_LOG_CACHE.lock() {
         *guard = Some(LsLogCache {
             path: log_path,
             len,
             modified,
             proxy_url: proxy_url.to_owned(),
+            hook_aicode_endpoint,
+            hook_baicode_prediction_endpoint,
             result: result.clone(),
         });
     }
@@ -802,23 +1138,82 @@ fn matches_proxy_url_prefix(candidate: &str, base: &str) -> bool {
     if base.is_empty() {
         return false;
     }
-    let Some(rest) = candidate.strip_prefix(base) else {
+    let Some(prefix) = candidate.get(..base.len()) else {
         return false;
     };
+    if !prefix.eq_ignore_ascii_case(base) {
+        return false;
+    }
+    let rest = &candidate[base.len()..];
     rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
 }
 
-fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<bool>) {
-    let proxy_base = proxy_url.trim().trim_end_matches('/');
-    let alt_proxy_base = if proxy_base.contains("127.0.0.1") {
-        Some(proxy_base.replace("127.0.0.1", "localhost"))
-    } else if proxy_base.contains("[::1]") {
-        Some(proxy_base.replace("[::1]", "localhost"))
-    } else if proxy_base.contains("localhost") {
-        Some(proxy_base.replace("localhost", "127.0.0.1"))
-    } else {
-        None
+fn loopback_proxy_bases(proxy_base: &str) -> Vec<String> {
+    let mut bases = vec![proxy_base.to_owned()];
+    let Some((scheme, rest)) = proxy_base.split_once("://") else {
+        return bases;
     };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let (host, port_part) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(close) = after_bracket.find(']') else {
+            return bases;
+        };
+        (&authority[..=close + 1], &authority[close + 2..])
+    } else if let Some((h, _)) = authority.rsplit_once(':') {
+        (h, &authority[h.len()..])
+    } else {
+        (authority, "")
+    };
+    let alternates: &[&str] = if host == "127.0.0.1" {
+        &["localhost", "[::1]"]
+    } else if host == "[::1]" {
+        &["127.0.0.1", "localhost"]
+    } else if host.eq_ignore_ascii_case("localhost") {
+        &["127.0.0.1", "[::1]"]
+    } else {
+        &[]
+    };
+    for alt in alternates {
+        bases.push(format!("{scheme}://{alt}{port_part}{suffix}"));
+    }
+    bases
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        Some(&host_port[..=close])
+    } else {
+        Some(host_port.split(':').next().unwrap_or(host_port))
+    }
+}
+
+fn host_matches_google_endpoint(host_lower: &str, domain: &str) -> bool {
+    if host_lower == domain {
+        return true;
+    }
+    host_lower
+        .strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.') || prefix.ends_with('-'))
+}
+
+/// Parse `language_server.log` content and determine route and proxy connectivity, only treating
+/// direct `aicode.googleapis.com` / `businessaicode.googleapis.com` URLs as bypassed when the
+/// corresponding hook flag is enabled.
+#[must_use]
+pub fn inspect_ls_log_str_with_flags(
+    raw: &str,
+    proxy_url: &str,
+    hook_aicode_endpoint: bool,
+    hook_baicode_prediction_endpoint: bool,
+) -> LogInspect {
+    let proxy_base = proxy_url.trim().trim_end_matches('/');
+    let proxy_bases = loopback_proxy_bases(proxy_base);
 
     let mut detected_route: Option<String> = None;
     let mut proxy_connected: Option<bool> = None;
@@ -843,16 +1238,24 @@ fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<boo
                 });
             if let Some(token) = candidate {
                 let clean = token.trim_matches(['"', '\'']);
-                if matches_proxy_url_prefix(clean, proxy_base)
-                    || alt_proxy_base
-                        .as_deref()
-                        .is_some_and(|alt| matches_proxy_url_prefix(clean, alt))
+                if proxy_bases
+                    .iter()
+                    .any(|base| matches_proxy_url_prefix(clean, base))
                 {
                     proxy_connected = Some(true);
-                } else if clean.contains("cloudcode-pa.googleapis.com")
-                    || clean.contains("aicode.googleapis.com")
-                    || clean.contains("businessaicode.googleapis.com")
-                    || clean.contains("generativelanguage.googleapis.com")
+                } else if let Some(host_lower) = extract_url_host(clean).map(str::to_ascii_lowercase)
+                    && (host_matches_google_endpoint(&host_lower, "cloudcode-pa.googleapis.com")
+                        || host_matches_google_endpoint(
+                            &host_lower,
+                            "generativelanguage.googleapis.com",
+                        )
+                        || (hook_aicode_endpoint
+                            && host_matches_google_endpoint(&host_lower, "aicode.googleapis.com"))
+                        || (hook_baicode_prediction_endpoint
+                            && host_matches_google_endpoint(
+                                &host_lower,
+                                "businessaicode.googleapis.com",
+                            )))
                 {
                     proxy_connected = Some(false);
                 }
@@ -869,31 +1272,23 @@ fn inspect_ls_log_str(raw: &str, proxy_url: &str) -> (Option<String>, Option<boo
 fn default_ls_log_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let appdata = std::env::var("APPDATA").ok()?;
+        let appdata = std::env::var_os("APPDATA")?;
         Some(PathBuf::from(appdata).join("Antigravity/logs/language_server.log"))
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").ok()?;
+        let home = std::env::var_os("HOME")?;
         Some(PathBuf::from(home).join("Library/Logs/Antigravity/language_server.log"))
     }
     #[cfg(target_os = "linux")]
     {
-        let home = std::env::var("HOME").ok()?;
+        let home = std::env::var_os("HOME")?;
         Some(PathBuf::from(home).join(".config/Antigravity/logs/language_server.log"))
     }
-}
-
-/// Build a `WSLENV` string preserving existing entries while ensuring bridge proxy vars use `/u`.
-#[must_use]
-pub fn build_wslenv_value(existing: Option<&str>) -> String {
-    build_wslenv_value_with_flags(existing, true, true)
-}
-
-/// Build a `WSLENV` string, optionally omitting `AICODE_ENDPOINT_URL/u` when AICode hooking is disabled.
-#[must_use]
-pub fn build_wslenv_value_with_aicode(existing: Option<&str>, include_aicode: bool) -> String {
-    build_wslenv_value_with_flags(existing, include_aicode, true)
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Build a `WSLENV` string, optionally omitting `AICODE_ENDPOINT_URL/u` and/or
@@ -990,8 +1385,6 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use std::time::Instant;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let Some(cfg_path) = default_wslconfig_path() else {
             return Err(BridgeError::Antigravity(
@@ -1050,23 +1443,8 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
                 .stderr(Stdio::null())
                 .spawn()
         {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        wsl_shutdown_ran = status.success();
-                        break;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
+            wsl_shutdown_ran = wait_child_with_timeout(&mut child, Duration::from_secs(15))
+                .is_some_and(|status| status.success());
         }
 
         Ok(WslMirroredResult {
@@ -1086,19 +1464,19 @@ pub fn enable_wsl_mirrored(shutdown_wsl: bool) -> Result<WslMirroredResult> {
 
 #[cfg(windows)]
 fn default_wsl_exe_path() -> PathBuf {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    PathBuf::from(sys_root).join("System32").join("wsl.exe")
+    let sys_root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    sys_root.join("System32").join("wsl.exe")
 }
 
 #[cfg(windows)]
 fn default_wsl_state_path() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
+    let appdata = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(appdata).join("Antigravity/wsl_state.json"))
 }
 
 #[cfg(windows)]
 fn default_wslconfig_path() -> Option<PathBuf> {
-    let profile = std::env::var("USERPROFILE").ok()?;
+    let profile = std::env::var_os("USERPROFILE")?;
     Some(PathBuf::from(profile).join(".wslconfig"))
 }
 
@@ -1224,8 +1602,6 @@ pub fn upsert_wsl_mirrored_config(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
 
     #[test]
@@ -1287,19 +1663,24 @@ mod tests {
     fn inspect_ls_log_detects_connected_and_bypassed_proxy() {
         let connected = "http_helpers.go:816] URL: http://127.0.0.1:24190/v1internal:streamGenerateContent?alt=sse\n";
         assert_eq!(
-            inspect_ls_log_str(connected, "http://127.0.0.1:24190"),
+            inspect_ls_log_str_with_flags(connected, "http://127.0.0.1:24190", false, true),
             (None, Some(true))
         );
 
         let bypassed = "I1204 URL: http://127.0.0.1:24190/v1internal:fetchAvailableModels\n\
                         I1204 URL: https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments\n";
         assert_eq!(
-            inspect_ls_log_str(bypassed, "http://127.0.0.1:24190"),
+            inspect_ls_log_str_with_flags(bypassed, "http://127.0.0.1:24190", false, true),
             (Some("cloud_code".to_owned()), Some(false))
         );
 
         assert_eq!(
-            inspect_ls_log_str("unrelated log line", "http://127.0.0.1:24190"),
+            inspect_ls_log_str_with_flags(
+                "unrelated log line",
+                "http://127.0.0.1:24190",
+                false,
+                true
+            ),
             (None, None)
         );
 
@@ -1310,8 +1691,49 @@ mod tests {
             noisy.push_str(&format!("W1209 extract_searchable_content.go:{i} noise\n"));
         }
         assert_eq!(
-            inspect_ls_log_str(&noisy, "http://127.0.0.1:24190"),
+            inspect_ls_log_str_with_flags(&noisy, "http://127.0.0.1:24190", false, true),
             (None, Some(true))
+        );
+    }
+
+    #[test]
+    fn inspect_ls_log_str_with_flags_respects_voice_endpoint_flags() {
+        let direct_aicode = "I1204 URL: http://127.0.0.1:24190/v1internal:fetchAvailableModels\n\
+                             I1204 URL: https://aicode.googleapis.com/v1/dictate\n";
+        assert_eq!(
+            inspect_ls_log_str_with_flags(direct_aicode, "http://127.0.0.1:24190", false, true),
+            (None, Some(true))
+        );
+        assert_eq!(
+            inspect_ls_log_str_with_flags(direct_aicode, "http://127.0.0.1:24190", true, false),
+            (None, Some(false))
+        );
+
+        let direct_baicode = "I1204 URL: http://127.0.0.1:24190/v1internal:fetchAvailableModels\n\
+                              I1204 URL: https://businessaicode.googleapis.com/v1/predict\n";
+        assert_eq!(
+            inspect_ls_log_str_with_flags(direct_baicode, "http://127.0.0.1:24190", true, false),
+            (None, Some(true))
+        );
+        assert_eq!(
+            inspect_ls_log_str_with_flags(direct_baicode, "http://127.0.0.1:24190", false, true),
+            (None, Some(false))
+        );
+
+        let ipv6_log = "I1204 URL: HTTP://[::1]:24190/v1internal:streamGenerateContent\n";
+        assert_eq!(
+            inspect_ls_log_str_with_flags(ipv6_log, "http://127.0.0.1:24190", false, true),
+            (None, Some(true))
+        );
+        let ipv4_log = "I1204 URL: http://127.0.0.1:24190/v1internal:streamGenerateContent\n";
+        assert_eq!(
+            inspect_ls_log_str_with_flags(ipv4_log, "http://[::1]:24190", false, true),
+            (None, Some(true))
+        );
+        let wrong_port = "I1204 URL: http://127.0.0.1:241909/v1internal:streamGenerateContent\n";
+        assert_eq!(
+            inspect_ls_log_str_with_flags(wrong_port, "http://127.0.0.1:24190", false, true),
+            (None, None)
         );
     }
 
@@ -1341,6 +1763,54 @@ mod tests {
             Some(54653)
         );
         assert_eq!(
+            parse_cdp_port_from_cmdline(r#"Antigravity.exe --remote-debugging-port="54653""#),
+            Some(54653)
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port 54653"),
+            Some(54653)
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline(
+                "Antigravity.exe --remote-debugging-port=11111 --remote-debugging-port=22222"
+            ),
+            Some(22222)
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline(
+                "Antigravity.exe --remote-debugging-port=11111 --remote-debugging-port=0"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port=12345abc"),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port 12345abc"),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline(
+                r#"Antigravity.exe --user-data-dir="C:\a b\--remote-debugging-port=54653""#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --foo--remote-debugging-port=54653"),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline(
+                "Antigravity.exe --remote-debugging-port=54653 --remote-debugging-port --other"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port=65536"),
+            None
+        );
+        assert_eq!(
             parse_cdp_port_from_cmdline("Antigravity.exe --remote-debugging-port=0"),
             None
         );
@@ -1364,21 +1834,62 @@ mod tests {
     }
 
     #[test]
+    fn save_runtime_hook_overwrites_and_load_validates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = RuntimeHookRecord {
+            pid: 10172,
+            cdp_port: Some(54653),
+            proxy_url: "http://127.0.0.1:24190".to_owned(),
+            launched_at_ms: 1_765_000_000_000,
+        };
+        let second = RuntimeHookRecord {
+            pid: 20480,
+            cdp_port: Some(59001),
+            proxy_url: "http://127.0.0.1:24191".to_owned(),
+            launched_at_ms: 1_765_000_001_000,
+        };
+        save_runtime_hook(dir.path(), &first);
+        save_runtime_hook(dir.path(), &second);
+        assert_eq!(load_runtime_hook(dir.path()), Some(second));
+
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let hook_path = dir.path().join(RUNTIME_HOOK_FILE);
+        for invalid in [
+            r#"{"pid":0,"cdpPort":54653,"proxyUrl":"http://127.0.0.1:24190","launchedAtMs":1}"#,
+            r#"{"pid":123,"cdpPort":54653,"proxyUrl":"   ","launchedAtMs":1}"#,
+            r#"{"pid":123,"cdpPort":0,"proxyUrl":"http://127.0.0.1:24190","launchedAtMs":1}"#,
+        ] {
+            fs::write(&hook_path, invalid).expect("write invalid hook");
+            assert_eq!(load_runtime_hook(dir.path()), None);
+        }
+    }
+
+    #[test]
     fn build_wslenv_value_preserves_existing_and_deduplicates() {
         assert_eq!(
-            build_wslenv_value(None),
+            build_wslenv_value_with_flags(None, true, true),
             "CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
-            build_wslenv_value(Some("WT_SESSION:CLOUD_CODE_URL/u:")),
+            build_wslenv_value_with_flags(Some("WT_SESSION:CLOUD_CODE_URL/u:"), true, true),
             "WT_SESSION:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
-            build_wslenv_value(Some("cloud_code_url/w:FOO/p:AICODE_ENDPOINT_URL/p")),
+            build_wslenv_value_with_flags(
+                Some("cloud_code_url/w:FOO/p:AICODE_ENDPOINT_URL/p"),
+                true,
+                true
+            ),
             "FOO/p:CLOUD_CODE_URL/u:AICODE_ENDPOINT_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(
-            build_wslenv_value_with_aicode(Some("WT_SESSION:CLOUD_CODE_URL/u:"), false),
+            build_wslenv_value_with_flags(Some("WT_SESSION:CLOUD_CODE_URL/u:"), false, true),
             "WT_SESSION:CLOUD_CODE_URL/u:BAICODE_MANAGEMENT_ENDPOINT_URL/u:BAICODE_PREDICTION_ENDPOINT_URL/u:GOOGLE_GEMINI_BASE_URL/u"
         );
         assert_eq!(

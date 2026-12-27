@@ -18,6 +18,8 @@
       'action.clear': 'Clear',
       'action.cancel': 'Cancel',
       'action.copy': 'Copy',
+      'action.confirm': 'Confirm',
+      'action.launching': 'Launching…',
       'action.save': 'Save',
       'action.edit': 'Edit',
       'action.done': 'Done',
@@ -34,6 +36,7 @@
       'banner.wslRelaunch': 'WSL2 shared networking is ready — relaunch Antigravity so WSL connects to agy-bridge.',
       'banner.wslManualShutdown': 'Saved WSL2 shared networking. Run "wsl --shutdown" once to apply.',
       'setup.title': 'Quick Setup',
+      'setup.show': 'Show setup guide',
       'setup.desc': 'Complete these 3 steps once to route Antigravity through your external models.',
       'setup.s1.title': 'Connect a provider',
       'setup.s1.sub': 'Add your API URL and key',
@@ -63,10 +66,55 @@
       'mismatch.accountState': 'Not on server · using Account quota',
       'mismatch.titleOne': '1 model not found on remote server',
       'mismatch.titleMany': '{n} models not found on remote server',
-      'chip.exact': 'Exact 1:1',
-      'chip.fallback': 'Fallback (missing on server)',
+      'chip.exact': 'Exact match',
+      'chip.fallback': 'Using backup',
       'chip.hiddenRemote': 'Hidden (not on server)',
       'chip.missingAccount': 'Not on server',
+      'chip.agent': 'Agent',
+      'chip.bg': 'Background',
+      'aria.language': 'Language',
+      'aria.masterMode': 'Default routing mode',
+      'aria.mainNav': 'Main sections',
+      'aria.dismiss': 'Dismiss',
+      'aria.dismissSetup': 'Dismiss setup guide',
+      'aria.close': 'Close',
+      'aria.closeLogs': 'Close logs',
+      'aria.filterModelGroup': 'Filter model group',
+      'aria.filterModelStatus': 'Filter model status',
+      'aria.filterByProvider': 'Filter by provider',
+      'aria.filterLogSource': 'Filter log source',
+      'aria.toggleAllModels': 'Toggle all visible models',
+      'aria.addOrchRole': 'Add model to Orchestrator picker',
+      'aria.addWorkerRole': 'Add model to Worker picker',
+      'aria.globalCtxInput': 'Global max context window tokens',
+      'aria.globalCtxSlider': 'Global max context window slider',
+      'aria.globalCtxPresets': 'Context window presets',
+      'aria.globalCtxMode': 'Global context limit behavior',
+      'aria.removeItem': 'Remove {name}',
+      'aria.resetAutoFor': 'Reset {name} to automatic routing',
+      'aria.routeFor': 'Route for {name}',
+      'aria.remoteModelFor': 'Remote model for {name}',
+      'aria.replacementFor': 'Replacement for {name}',
+      'aria.enableItem': 'Enable {name}',
+      'aria.sourceFor': 'Source for {name}',
+      'aria.targetModelFor': 'Target model for {name}',
+      'aria.ctxFor': 'Context window for {name}',
+      'aria.outFor': 'Max output tokens for {name}',
+      'aria.backupFor': 'Backup model for {name}',
+      'aria.moreActions': 'More actions for {name}',
+      'tip.masterMode': 'Switch default routing between external servers (Remote) and your Google quota (Account)',
+      'tip.modeRemote': 'Use models from your connected Remote servers',
+      'tip.modeAccount': 'Use your Google Antigravity account quota',
+      'ph.ruleName': 'Route Flash models',
+      'ph.rulePattern': '*flash*, tab_*',
+      'ph.agyFolder': 'C:\\Users\\...\\Programs\\Antigravity',
+      'ph.apiKey': 'API key',
+      'common.reqCount': '{n} req',
+      'common.undo': 'Undo',
+      'adv.ruleOne': '1 rule',
+      'adv.ruleMany': '{n} rules',
+      'adv.autoOn': 'Auto-match ON',
+      'adv.autoOff': 'Auto-match OFF',
       'roles.cardTitle': 'Extra Models in Agent Pickers',
       'roles.cardDesc': 'Models routed above auto-appear in Antigravity. Add extra synced models here if needed.',
       'roles.none': 'Auto from routing rules above',
@@ -93,25 +141,38 @@
       'col.speed': 'Speed',
       'adv.title': 'Custom Rules & Overrides',
       'opt.autoUpdate': 'Auto-update agy-bridge silently in the background',
-      'opt.autoUpdateSub': 'Download, SHA-256 verify, wait until chats are idle, and silently upgrade installed Windows builds without clicking.',
-      'opt.autoHook': 'Auto-hook Antigravity when launched directly',
-      'opt.autoHookSub': 'Automatically restart and attach bridge + visual hooks if Antigravity starts without agy-bridge.',
-      'opt.hookAicode': 'Redirect AICode endpoint (advanced)',
-      'opt.hookAicodeSub': 'Override AICODE_ENDPOINT_URL on launch. Keep OFF for Voice Dictation (avoids gRPC TLS mismatch); only needed if forcing USE_AICODE=1.',
-      'opt.hookBaicodePred': 'Redirect Business AI Code prediction endpoint',
-      'opt.hookBaicodePredSub': 'Override BAICODE_PREDICTION_ENDPOINT_URL on launch for Business/PAYG custom model chat. Turn OFF if Business Voice Dictation hits a gRPC TLS error.',
+      'opt.autoUpdateSub': 'Download, verify, wait until chats are idle, and silently upgrade installed Windows builds without clicking.',
+      'opt.autoHook': 'Auto-connect Antigravity when launched directly',
+      'opt.autoHookSub': 'Automatically restart and connect bridge + visual effects if Antigravity starts without agy-bridge.',
+      'opt.hookAicode': 'Route Voice Dictation endpoint through bridge',
+      'opt.hookAicodeSub': 'Leave OFF (default) so Voice Dictation connects directly with your signed-in Google account and avoids TLS errors. Turn ON only for legacy override setups (AICODE_ENDPOINT_URL / USE_AICODE=1).',
+      'opt.hookBaicodePred': 'Route Business account custom model chat through bridge',
+      'opt.hookBaicodePredSub': 'Keep ON (default) for custom models on Business or pay-as-you-go accounts. Turn OFF if Business Voice Dictation hits a TLS error (BAICODE_PREDICTION_ENDPOINT_URL).',
       'opt.autoMap': 'Auto-match models with the same name to Remote',
       'opt.autoMapSub': 'Route native Antigravity models automatically when your remote server has the exact same ID.',
       'opt.groupThinkingSub': 'Collapse Low / Medium / High variants into one submenu entry in Antigravity.',
-      'opt.hideBg': 'Hide background utility models from picker',
-      'opt.hideBgSub': 'Exclude tab autocomplete, sonar, tiered, and flash-lite helpers from the main chat menu.',
+      'opt.hideBg': 'Hide background helper models from picker',
+      'opt.hideBgSub': 'Keep autocomplete and lightweight internal helper models out of the main chat menu.',
       'opt.hideDups': 'Hide duplicate Remote items when auto-matched',
       'opt.hideDupsSub': 'Keep only the native item in Antigravity when a remote model shares the same ID.',
       'opt.mirrorRemote': 'Prioritize Remote catalog (hide Google-only models)',
-      'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps 1:1 matches, manual overrides, and Account routes).',
+      'opt.mirrorRemoteSub': 'When using Remote mode, hide Google chat models missing from your Remote server (keeps exact matches, manual overrides, and Account routes).',
+      'confirm.title': 'Confirm action',
       'confirm.resetPreset': 'Reset all routing rules to the default preset? Custom per-model rules will be removed.',
       'confirm.wslMirrored': 'Turn on WSL2 shared networking and restart WSL now? Any open WSL terminals will reconnect.',
       'confirm.deleteAllModels': 'Delete all {n} synced model(s)? You can re-import them anytime with Sync Models.',
+      'confirm.deleteRemoteTitle': 'Remove provider?',
+      'confirm.deleteRemoteBody': 'Remove "{name}" and its {n} synced model(s)? Any rules or backups referencing those models will be cleared.',
+      'confirm.clearRolesTitle': 'Clear all agent roles?',
+      'confirm.clearRolesBody': 'Remove all manually assigned Orchestrator and Worker models?',
+      'confirm.clearTrafficTitle': 'Clear activity history?',
+      'confirm.clearTrafficBody': 'Delete the recorded request list from this session?',
+      'confirm.clearLogsTitle': 'Clear console logs?',
+      'confirm.clearLogsBody': 'Delete all captured runtime console logs?',
+      'confirm.resetPresetTitle': 'Reset routing preset?',
+      'confirm.wslTitle': 'Enable WSL2 shared networking?',
+      'confirm.deleteAllTitle': 'Delete all synced models?',
+      'confirm.uninstallSshTitle': 'Uninstall from SSH server?',
       'rules.title': 'Pattern & Web Search Rules',
       'rules.desc': 'Route groups of models (like *flash*) or Web Search requests with one rule.',
       'rules.add': 'Add Rule',
@@ -122,7 +183,7 @@
       'rules.kind.search': 'Web Search',
       'rules.save': 'Save Rule',
       'prov.title': 'Remote Providers',
-      'prov.desc': 'Connect CLIProxyAPI or any Gemini-compatible server. Keys are stored encrypted on this device.',
+      'prov.desc': 'Connect an external model server (like CLIProxyAPI or any Gemini-compatible API). Keys are encrypted on this device.',
       'prov.add': 'Add Provider',
       'prov.f.name': 'Display Name',
       'prov.f.url': 'Server URL',
@@ -130,9 +191,12 @@
       'prov.f.key': 'API Key',
       'prov.save': 'Save Provider',
       'prov.sync': 'Sync Models',
+      'prov.syncing': 'Syncing…',
+      'prov.modelCountOne': '1 model',
+      'prov.modelCountMany': '{n} models',
       'prov.connected': 'Connected',
       'prov.offline': 'Offline',
-      'prov.checking': 'Checking...',
+      'prov.checking': 'Checking…',
       'prov.empty': 'No provider connected yet. Click Add Provider above to get started.',
       'ext.title': 'Synced Models',
       'ext.desc': 'Enable models to use them in Routing or show them in Antigravity\'s menu.',
@@ -159,17 +223,19 @@
       'ext.thinkingLevelsTip': 'Thinking levels from remote metadata (shown as Antigravity effort submenu)',
       'ext.tokenResetTip': 'Unlock so Sync Models can auto-update token limits',
       'globalCtx.title': 'Global Context Window Limit',
-      'globalCtx.desc': 'Cap every model\'s context window without inflating smaller models. Reload Antigravity after changing.',
+      'globalCtx.desc': 'Limit every model\'s context window without increasing smaller models. Reload Antigravity after changing.',
       'globalCtx.phAuto': 'Auto',
       'globalCtx.unlimited': 'Unlimited',
       'globalCtx.autoShort': 'Auto',
-      'globalCtx.modeHard': 'Hard Cap',
-      'globalCtx.modeSoft': 'Soft Default',
+      'globalCtx.modeHard': 'Max limit',
+      'globalCtx.modeSoft': 'Starting limit',
+      'globalCtx.badgeHard': '{cap} · Max limit',
+      'globalCtx.badgeSoft': '{cap} · Starting limit',
       'globalCtx.hintUnlimited': 'Each model uses its own configured context window.',
-      'globalCtx.hintHard': 'Strict ceiling ({cap}): caps both default context and Antigravity dropdown presets across all models.',
-      'globalCtx.hintSoft': 'New chats start at {cap} for speed & quality, while larger presets (e.g. 1M) remain selectable in Antigravity.',
-      'globalCtx.cappedChip': 'cap {n}',
-      'globalCtx.defaultChip': 'default {n}',
+      'globalCtx.hintHard': 'Maximum limit ({cap}): sets the ceiling for both new chats and Antigravity dropdown options on every model.',
+      'globalCtx.hintSoft': 'Starting limit ({cap}): new chats start at {cap} for faster replies, while larger options (e.g. 1M) stay selectable in Antigravity.',
+      'globalCtx.cappedChip': 'max {n}',
+      'globalCtx.defaultChip': 'start {n}',
       'globalCtx.invalid': 'Global context limit must be between 4,096 and 10,000,000 tokens (or blank for Unlimited).',
       'ext.empty': 'No synced models yet. Click Sync Models on a provider above.',
       'ext.noMatch': 'No models match your search.',
@@ -185,23 +251,31 @@
       'logs.clear': 'Clear Logs',
       'logs.empty': 'No console logs captured yet. Launch Antigravity or send a request to inspect live output.',
       'set.statusTitle': 'Status & Updates',
-      'set.statusDesc': 'App connection health and bridge software updates.',
+      'set.statusDesc': 'App connection health and bridge updates.',
       'set.menuTitle': 'Antigravity Menu & Auto-Match',
-      'set.menuDesc': 'Routing applies immediately. Reload Antigravity if you change menu options.',
-      'set.advTitle': 'Advanced & Bridge Settings',
+      'set.menuDesc': 'Routing changes apply immediately. Reload Antigravity if you change menu options.',
+      'set.advancedTitle': 'Advanced Settings',
+      'set.advancedDesc': 'Low-level endpoint overrides for troubleshooting. Leave these at default unless you hit a specific routing or Voice Dictation issue.',
+      'set.advancedDefault': 'Default',
+      'set.advancedCustom': 'Custom ({n})',
+      'set.advTitle': 'Bridge & Connection Settings',
+      'set.bridgeAddr': 'Local Bridge Address',
       'wp.title': 'Antigravity Background',
       'wp.desc': 'Display a custom image (PNG/APNG/JPG/WebP), animated GIF, or looping video (MP4/WebM) behind Antigravity without modifying its app files.',
       'wp.noImage': 'No media',
+      'wp.statusOn': 'On',
+      'wp.statusOff': 'Off',
       'wp.choose': 'Choose Image / Video',
       'wp.remove': 'Remove',
       'wp.enable': 'Enable background',
       'wp.opacity': 'Visibility',
       'wp.blur': 'Blur',
-      'wp.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject the background.',
-      'wp.savedHint': 'Background saved — click "Launch Antigravity" above to apply it.',
+      'wp.relaunchHint': 'Click "{btn}" above once after enabling so agy-bridge can apply the background.',
+      'wp.savedHint': 'Background saved — click "{btn}" above to apply it.',
       'fx.title': 'Chat Mascot & Effects',
       'fx.desc': 'Pin an animated mascot (APNG, GIF, WebP, PNG, WebM/MP4) onto Antigravity\'s chat box and customize or replace the falling snow effect.',
       'fx.noMascot': 'No mascot',
+      'fx.mascotBadge': 'Mascot',
       'fx.chooseMascot': 'Choose Mascot',
       'fx.mascotEnable': 'Show mascot',
       'fx.flipX': 'Flip horizontally',
@@ -220,10 +294,10 @@
       'fx.colorAuto': 'Auto',
       'fx.density': 'Density',
       'fx.speed': 'Speed',
-      'fx.relaunchHint': 'Click "Launch Antigravity" above once after enabling so agy-bridge can inject chat effects.',
-      'fx.savedHint': 'Chat effects saved — click "Launch Antigravity" above to apply them.',
+      'fx.relaunchHint': 'Click "{btn}" above once after enabling so agy-bridge can apply chat effects.',
+      'fx.savedHint': 'Chat effects saved — click "{btn}" above to apply them.',
       'set.export': 'Export Config',
-      'set.hookStatus': 'Hook Status',
+      'set.hookStatus': 'Connection Mode',
       'set.running': 'Running',
       'set.stopped': 'Stopped',
       'set.exe': 'App Path',
@@ -294,16 +368,19 @@
       'ssh.toastSyncedRestarted': 'Synced settings & restarted old Antigravity session on {host}',
       'ssh.toastUninstalled': 'Removed agy-bridge from {host}',
       'toast.copied': 'Copied: {cmd}',
+      'hook.checking': 'Antigravity: Checking…',
       'hook.off': 'Antigravity: OFF',
-      'hook.hooked': 'ON · Hooked',
+      'hook.hooked': 'ON · Connected',
       'hook.proxy_only': 'ON · Proxy only',
-      'hook.unhooked': 'ON · Unhooked',
-      'hook.hooking': 'Hooking...',
+      'hook.unhooked': 'ON · Not connected',
+      'hook.hooking': 'Connecting…',
+      'hook.windows': '{n} window(s)',
+      'hook.tray': 'tray',
       'hook.detail.off': 'Antigravity is not running',
-      'hook.detail.hooked': 'Proxy + Visual/CDP attached',
-      'hook.detail.proxy_only': 'Proxy attached (no CDP debugger port)',
-      'hook.detail.unhooked': 'Bypassing bridge (relaunch to hook)',
-      'hook.detail.hooking': 'Attaching bridge & CDP...',
+      'hook.detail.hooked': 'Proxy + background & mascot effects connected',
+      'hook.detail.proxy_only': 'Proxy connected (effects unavailable — relaunch to enable)',
+      'hook.detail.unhooked': 'Bypassing bridge (relaunch to connect)',
+      'hook.detail.hooking': 'Connecting bridge and visual effects…',
       'set.detected': 'Detected',
       'set.notFound': 'Not found',
       'set.port': 'Local Port (restart required)',
@@ -315,7 +392,6 @@
       'update.install': 'Update & Restart',
       'update.installNow': 'Install Now',
       'update.downloading': 'Downloading...',
-      'update.waiting_idle': 'Waiting for chats...',
       'update.installing': 'Installing...',
       'update.autoIneligible': 'Only available on installed Windows builds (portable/dev builds update manually).',
       'update.notes': 'Release Notes',
@@ -326,13 +402,35 @@
       'update.st.downloading': 'Downloading & verifying...',
       'update.st.waiting_idle': 'Ready — waiting for active chats to finish...',
       'update.st.installing': 'Installing & restarting...',
+      'update.st.error': 'Error',
+      'update.banner.waiting_idle': 'Downloaded agy-bridge v{ver} — will install automatically once chats finish.',
+      'update.banner.downloading': 'Downloading & verifying agy-bridge v{ver}…',
+      'update.banner.installing': 'Installing agy-bridge v{ver} & restarting…',
+      'update.banner.error': 'Update to v{ver} failed: {err}',
+      'update.banner.available': 'agy-bridge v{ver} is available (current: v{cur}).',
       'native.empty': 'Launch Antigravity once to detect available models automatically.',
       'native.noMatch': 'No models in this group match your search.',
       'rules.empty': 'No custom rules yet. Auto-match handles same-name models automatically.',
       'select.model': '— choose remote model —',
-      'select.autoMount': 'Auto (1:1)',
+      'select.autoMount': 'Auto (exact match)',
       'toast.saved': 'Saved',
+      'toast.notLoaded': 'Configuration is not loaded yet',
+      'toast.relaunchHint': 'Saved. Click "{btn}" to apply.',
       'toast.modelsCleared': 'Deleted all synced models',
+      'toast.trafficCleared': 'Cleared activity history',
+      'toast.logsCleared': 'Cleared console logs',
+      'toast.rolesCleared': 'Cleared all agent roles',
+      'toast.logsCopied': 'Copied {n} log line(s)',
+      'toast.clipboardDenied': 'Clipboard access denied',
+      'toast.launched': 'Launched {exe}',
+      'toast.syncedModels': 'Synced {total} model(s) ({diff})',
+      'toast.remoteConnected': 'Connected ({n} models)',
+      'toast.remoteFailed': 'Connection failed: {err}',
+      'toast.ruleDeleted': 'Removed rule "{name}"',
+      'toast.modelDeleted': 'Removed model "{name}"',
+      'toast.restored': 'Restored',
+      'toast.autoMapRoute': '{id} → automatic match',
+      'toast.blurUploadFailed': 'Could not generate blurred preview: {err}',
       'toast.syncFirst': 'Sync remote models first in Providers & Models',
       'toast.noEnabledRemote': 'Add or enable a provider in Providers & Models first',
       'toast.presetRestored': 'Restored default routing preset',
@@ -361,6 +459,8 @@
       'action.clear': 'Xóa',
       'action.cancel': 'Hủy',
       'action.copy': 'Sao chép',
+      'action.confirm': 'Xác nhận',
+      'action.launching': 'Đang mở…',
       'action.save': 'Lưu',
       'action.edit': 'Sửa',
       'action.done': 'Xong',
@@ -377,6 +477,7 @@
       'banner.wslRelaunch': 'Đã bật chia sẻ mạng WSL2 — mở lại Antigravity để WSL đi qua agy-bridge.',
       'banner.wslManualShutdown': 'Đã lưu cài đặt WSL2. Hãy chạy "wsl --shutdown" một lần để áp dụng.',
       'setup.title': 'Thiết lập nhanh',
+      'setup.show': 'Hiện hướng dẫn thiết lập',
       'setup.desc': 'Làm 3 bước này 1 lần để Antigravity dùng model từ nguồn ngoài.',
       'setup.s1.title': 'Kết nối nguồn API',
       'setup.s1.sub': 'Nhập địa chỉ server và API key',
@@ -406,10 +507,55 @@
       'mismatch.accountState': 'Server chưa có · đang dùng quota Tài khoản',
       'mismatch.titleOne': '1 model lệch tên / server chưa có',
       'mismatch.titleMany': '{n} model lệch tên / server chưa có',
-      'chip.exact': 'Khớp 1:1',
-      'chip.fallback': 'Lệch tên · Fallback',
+      'chip.exact': 'Khớp chính xác',
+      'chip.fallback': 'Dùng dự phòng',
       'chip.hiddenRemote': 'Đã ẩn (Remote không có)',
       'chip.missingAccount': 'Server chưa có',
+      'chip.agent': 'Agent',
+      'chip.bg': 'Chạy nền',
+      'aria.language': 'Ngôn ngữ',
+      'aria.masterMode': 'Chế độ điều hướng mặc định',
+      'aria.mainNav': 'Các mục chính',
+      'aria.dismiss': 'Đóng',
+      'aria.dismissSetup': 'Ẩn hướng dẫn thiết lập',
+      'aria.close': 'Đóng',
+      'aria.closeLogs': 'Đóng khung log',
+      'aria.filterModelGroup': 'Lọc nhóm model',
+      'aria.filterModelStatus': 'Lọc trạng thái model',
+      'aria.filterByProvider': 'Lọc theo nguồn API',
+      'aria.filterLogSource': 'Lọc nguồn log',
+      'aria.toggleAllModels': 'Bật/tắt mọi model đang hiển thị',
+      'aria.addOrchRole': 'Thêm model vào menu Orchestrator',
+      'aria.addWorkerRole': 'Thêm model vào menu Worker',
+      'aria.globalCtxInput': 'Giới hạn context window tổng (token)',
+      'aria.globalCtxSlider': 'Thanh trượt giới hạn context window tổng',
+      'aria.globalCtxPresets': 'Mức context window chọn nhanh',
+      'aria.globalCtxMode': 'Cách áp dụng giới hạn context tổng',
+      'aria.removeItem': 'Xóa {name}',
+      'aria.resetAutoFor': 'Đặt lại {name} về tự động',
+      'aria.routeFor': 'Nguồn chạy cho {name}',
+      'aria.remoteModelFor': 'Model remote cho {name}',
+      'aria.replacementFor': 'Model thay thế cho {name}',
+      'aria.enableItem': 'Bật {name}',
+      'aria.sourceFor': 'Nguồn cho {name}',
+      'aria.targetModelFor': 'Model đích cho {name}',
+      'aria.ctxFor': 'Context window cho {name}',
+      'aria.outFor': 'Max output token cho {name}',
+      'aria.backupFor': 'Model dự phòng cho {name}',
+      'aria.moreActions': 'Thao tác khác cho {name}',
+      'tip.masterMode': 'Chuyển nhanh điều hướng giữa server ngoài (Remote) và quota tài khoản Google (Tài khoản)',
+      'tip.modeRemote': 'Dùng model từ các server Remote đã kết nối',
+      'tip.modeAccount': 'Dùng quota tài khoản Google Antigravity',
+      'ph.ruleName': 'Điều hướng model Flash',
+      'ph.rulePattern': '*flash*, tab_*',
+      'ph.agyFolder': 'C:\\Users\\...\\Programs\\Antigravity',
+      'ph.apiKey': 'API key',
+      'common.reqCount': '{n} lượt',
+      'common.undo': 'Hoàn tác',
+      'adv.ruleOne': '1 quy tắc',
+      'adv.ruleMany': '{n} quy tắc',
+      'adv.autoOn': 'Tự khớp BẬT',
+      'adv.autoOff': 'Tự khớp TẮT',
       'roles.cardTitle': 'Model thêm vào menu Agent',
       'roles.cardDesc': 'Model điều hướng ở trên tự hiện trong Antigravity; thêm model ngoài ở đây nếu cần.',
       'roles.none': 'Tự động theo điều hướng ở trên',
@@ -436,25 +582,38 @@
       'col.speed': 'Tốc độ',
       'adv.title': 'Quy tắc tùy chỉnh',
       'opt.autoUpdate': 'Tự động cập nhật ngầm agy-bridge trong nền',
-      'opt.autoUpdateSub': 'Tự tải, kiểm tra SHA-256, đợi hết lượt chat đang stream rồi tự cài lại bản Windows đã cài đặt mà không cần bấm.',
-      'opt.autoHook': 'Tự động hook khi Antigravity tự mở bên ngoài',
+      'opt.autoUpdateSub': 'Tự tải, kiểm tra, đợi hết lượt chat đang chạy rồi tự cài lại bản Windows đã cài đặt mà không cần bấm.',
+      'opt.autoHook': 'Tự kết nối khi Antigravity tự mở bên ngoài',
       'opt.autoHookSub': 'Tự khởi động lại và gắn bridge + hiệu ứng nền/mascot nếu Antigravity đang chạy mà chưa đi qua agy-bridge.',
-      'opt.hookAicode': 'Chuyển hướng AICode endpoint (nâng cao)',
-      'opt.hookAicodeSub': 'Ghi đè AICODE_ENDPOINT_URL khi mở Antigravity. Nên TẮT để dùng Voice Dictation (tránh lỗi gRPC TLS); chỉ bật nếu ép chạy USE_AICODE=1.',
-      'opt.hookBaicodePred': 'Chuyển hướng BAIC prediction endpoint (Business/PAYG)',
-      'opt.hookBaicodePredSub': 'Ghi đè BAICODE_PREDICTION_ENDPOINT_URL để chat model ngoài trên nick Business/PAYG. TẮT nếu Voice Dictation của nick Business bị lỗi gRPC TLS.',
+      'opt.hookAicode': 'Định tuyến Voice Dictation qua cầu nối',
+      'opt.hookAicodeSub': 'Giữ TẮT (mặc định) để Voice Dictation đi thẳng tài khoản Google đang đăng nhập và không lỗi TLS. Chỉ bật khi cần ghi đè cũ (AICODE_ENDPOINT_URL / USE_AICODE=1).',
+      'opt.hookBaicodePred': 'Định tuyến chat model ngoài cho tài khoản Business',
+      'opt.hookBaicodePredSub': 'Giữ BẬT (mặc định) để dùng model ngoài trên tài khoản Business/PAYG. Tắt nếu Voice Dictation của Business bị lỗi TLS (BAICODE_PREDICTION_ENDPOINT_URL).',
       'opt.autoMap': 'Tự động khớp model trùng tên sang Remote',
       'opt.autoMapSub': 'Tự động điều hướng sang Remote khi server ngoài có đúng mã model mà Antigravity gọi.',
       'opt.groupThinkingSub': 'Gom các bản Low / Medium / High thành một mục chọn mức thinking trong menu Antigravity.',
-      'opt.hideBg': 'Ẩn model chạy nền khỏi menu chọn',
-      'opt.hideBgSub': 'Ẩn tab autocomplete, sonar, tiered và flash-lite khỏi menu chat chính.',
+      'opt.hideBg': 'Ẩn model phụ chạy nền khỏi menu chọn',
+      'opt.hideBgSub': 'Ẩn model gợi ý tự động và các model phụ nội bộ khỏi menu chat chính.',
       'opt.hideDups': 'Ẩn mục Remote bị trùng khi đã tự khớp',
       'opt.hideDupsSub': 'Chỉ giữ lại mục gốc của Antigravity nếu đã có model Remote trùng tên.',
       'opt.mirrorRemote': 'Ưu tiên danh sách Remote (ẩn model chỉ có ở Google)',
-      'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp 1:1, ghi đè tay và model chạy Tài khoản).',
+      'opt.mirrorRemoteSub': 'Khi chạy Remote, ẩn các model chat của Google mà server Remote không có (vẫn giữ model khớp chính xác, ghi đè tay và model chạy Tài khoản).',
+      'confirm.title': 'Xác nhận thao tác',
       'confirm.resetPreset': 'Khôi phục toàn bộ quy tắc về preset mặc định? Các quy tắc riêng hiện tại sẽ bị xóa.',
       'confirm.wslMirrored': 'Bật chia sẻ mạng cho WSL2 và khởi động lại WSL ngay? Các cửa sổ terminal WSL đang mở sẽ tự kết nối lại.',
       'confirm.deleteAllModels': 'Xóa toàn bộ {n} model đã đồng bộ? Bạn có thể bấm Đồng bộ Model để tải lại bất cứ lúc nào.',
+      'confirm.deleteRemoteTitle': 'Xóa nguồn API?',
+      'confirm.deleteRemoteBody': 'Xóa "{name}" cùng {n} model đã đồng bộ? Các quy tắc và model dự phòng đang trỏ tới sẽ bị gỡ.',
+      'confirm.clearRolesTitle': 'Bỏ toàn bộ vai trò Agent?',
+      'confirm.clearRolesBody': 'Gỡ mọi model đã gán thủ công vào Orchestrator và Worker?',
+      'confirm.clearTrafficTitle': 'Xóa lịch sử hoạt động?',
+      'confirm.clearTrafficBody': 'Xóa toàn bộ danh sách request đã ghi nhận trong phiên này?',
+      'confirm.clearLogsTitle': 'Xóa log console?',
+      'confirm.clearLogsBody': 'Xóa toàn bộ dòng log runtime đang lưu?',
+      'confirm.resetPresetTitle': 'Khôi phục preset mặc định?',
+      'confirm.wslTitle': 'Bật chia sẻ mạng WSL2?',
+      'confirm.deleteAllTitle': 'Xóa toàn bộ model đã đồng bộ?',
+      'confirm.uninstallSshTitle': 'Gỡ khỏi máy chủ SSH?',
       'rules.title': 'Quy tắc theo tên & Tìm kiếm web',
       'rules.desc': 'Điều hướng nhanh nhóm model (ví dụ *flash*) hoặc yêu cầu Tìm kiếm web.',
       'rules.add': 'Thêm quy tắc',
@@ -465,7 +624,7 @@
       'rules.kind.search': 'Tìm kiếm Web',
       'rules.save': 'Lưu quy tắc',
       'prov.title': 'Nguồn API Remote',
-      'prov.desc': 'Kết nối CLIProxyAPI hoặc server tương thích Gemini. API key được mã hóa ngay trên máy.',
+      'prov.desc': 'Kết nối server model ngoài (như CLIProxyAPI hoặc API tương thích Gemini). API key được mã hóa ngay trên máy.',
       'prov.add': 'Thêm nguồn',
       'prov.f.name': 'Tên hiển thị',
       'prov.f.url': 'Địa chỉ server',
@@ -473,9 +632,12 @@
       'prov.f.key': 'API Key',
       'prov.save': 'Lưu nguồn',
       'prov.sync': 'Đồng bộ Model',
+      'prov.syncing': 'Đang đồng bộ…',
+      'prov.modelCountOne': '1 model',
+      'prov.modelCountMany': '{n} model',
       'prov.connected': 'Đã kết nối',
       'prov.offline': 'Không kết nối',
-      'prov.checking': 'Đang kiểm tra...',
+      'prov.checking': 'Đang kiểm tra…',
       'prov.empty': 'Chưa kết nối nguồn nào. Bấm Thêm nguồn ở trên để bắt đầu.',
       'ext.title': 'Model đã đồng bộ',
       'ext.desc': 'Bật model để dùng ở tab Điều hướng hoặc hiện trong menu chọn của Antigravity.',
@@ -502,17 +664,19 @@
       'ext.thinkingLevelsTip': 'Các mức Thinking lấy từ metadata của remote (tự hiện submenu chọn mức trong Antigravity)',
       'ext.tokenResetTip': 'Mở khóa để Đồng bộ Model tự cập nhật lại giới hạn token',
       'globalCtx.title': 'Giới hạn Context Window tổng',
-      'globalCtx.desc': 'Giới hạn trần context cho mọi model (model nhỏ hơn vẫn giữ nguyên). Reload Antigravity sau khi đổi.',
+      'globalCtx.desc': 'Giới hạn context cho mọi model (không tăng thêm cho model nhỏ hơn). Reload Antigravity sau khi đổi.',
       'globalCtx.phAuto': 'Tự động',
       'globalCtx.unlimited': 'Không giới hạn',
       'globalCtx.autoShort': 'Auto',
-      'globalCtx.modeHard': 'Trần cứng',
-      'globalCtx.modeSoft': 'Mặc định gọn',
+      'globalCtx.modeHard': 'Giới hạn tối đa',
+      'globalCtx.modeSoft': 'Mức bắt đầu',
+      'globalCtx.badgeHard': '{cap} · Giới hạn tối đa',
+      'globalCtx.badgeSoft': '{cap} · Mức bắt đầu',
       'globalCtx.hintUnlimited': 'Mỗi model dùng đúng mức context riêng của nó.',
-      'globalCtx.hintHard': 'Trần cứng ({cap}): chặn cả mặc định lẫn menu preset trong Antigravity trên toàn bộ model.',
-      'globalCtx.hintSoft': 'Chat mới mặc định chạy ở {cap} (nhanh, gọn, đỡ context rot), vẫn giữ sẵn preset lớn (VD 1M) trong Antigravity khi cần.',
-      'globalCtx.cappedChip': 'trần {n}',
-      'globalCtx.defaultChip': 'mặc định {n}',
+      'globalCtx.hintHard': 'Giới hạn tối đa ({cap}): áp trần cho cả chat mới lẫn mọi mức chọn trong menu Antigravity.',
+      'globalCtx.hintSoft': 'Mức bắt đầu ({cap}): chat mới bắt đầu ở {cap} để phản hồi nhanh và gọn, nhưng vẫn giữ sẵn lựa chọn lớn (VD 1M) khi cần.',
+      'globalCtx.cappedChip': 'tối đa {n}',
+      'globalCtx.defaultChip': 'bắt đầu {n}',
       'globalCtx.invalid': 'Giới hạn context tổng phải từ 4.096 đến 10.000.000 token (hoặc để trống để không giới hạn).',
       'ext.empty': 'Chưa có model nào. Bấm Đồng bộ Model ở nguồn phía trên.',
       'ext.noMatch': 'Không tìm thấy model phù hợp.',
@@ -531,20 +695,28 @@
       'set.statusDesc': 'Tình trạng kết nối Antigravity và bản cập nhật agy-bridge.',
       'set.menuTitle': 'Menu Antigravity & Tự động khớp',
       'set.menuDesc': 'Điều hướng có hiệu lực ngay; cần Reload Antigravity nếu đổi tùy chọn hiển thị menu.',
-      'set.advTitle': 'Cài đặt nâng cao',
+      'set.advancedTitle': 'Cài đặt nâng cao',
+      'set.advancedDesc': 'Ghi đè endpoint mức thấp để xử lý sự cố. Nên giữ mặc định trừ khi gặp lỗi định tuyến hoặc Voice Dictation cụ thể.',
+      'set.advancedDefault': 'Mặc định',
+      'set.advancedCustom': 'Tùy chỉnh ({n})',
+      'set.advTitle': 'Cài đặt Bridge & Kết nối',
+      'set.bridgeAddr': 'Địa chỉ Bridge nội bộ',
       'wp.title': 'Ảnh nền Antigravity',
       'wp.desc': 'Hiển thị ảnh tĩnh/APNG, GIF động hoặc video lặp (MP4/WebM) làm nền Antigravity mà không chỉnh sửa file gốc của app.',
       'wp.noImage': 'Chưa có ảnh/video',
+      'wp.statusOn': 'Đang bật',
+      'wp.statusOff': 'Đang tắt',
       'wp.choose': 'Chọn ảnh / video',
       'wp.remove': 'Xóa nền',
       'wp.enable': 'Bật ảnh nền',
       'wp.opacity': 'Độ hiện ảnh',
       'wp.blur': 'Làm mờ (Blur)',
-      'wp.relaunchHint': 'Sau khi bật ảnh nền, bấm "Mở Antigravity" ở góc trên 1 lần để cầu nối áp ảnh vào app.',
-      'wp.savedHint': 'Đã lưu ảnh nền — bấm "Mở Antigravity" ở góc trên để áp vào app.',
+      'wp.relaunchHint': 'Sau khi bật ảnh nền, bấm "{btn}" ở góc trên 1 lần để cầu nối áp ảnh vào app.',
+      'wp.savedHint': 'Đã lưu ảnh nền — bấm "{btn}" ở góc trên để áp vào app.',
       'fx.title': 'Mascot & Hiệu ứng khung chat',
       'fx.desc': 'Gắn nhân vật (APNG, GIF, WebP, PNG, WebM/MP4) lên viền khung chat Antigravity và thay hoặc tắt hiệu ứng tuyết rơi.',
       'fx.noMascot': 'Chưa có mascot',
+      'fx.mascotBadge': 'Mascot',
       'fx.chooseMascot': 'Chọn Mascot',
       'fx.mascotEnable': 'Hiện mascot',
       'fx.flipX': 'Lật ngang',
@@ -563,10 +735,10 @@
       'fx.colorAuto': 'Mặc định',
       'fx.density': 'Mật độ',
       'fx.speed': 'Tốc độ',
-      'fx.relaunchHint': 'Sau khi bật mascot hoặc đổi hiệu ứng, bấm "Mở Antigravity" ở góc trên 1 lần để áp vào app.',
-      'fx.savedHint': 'Đã lưu hiệu ứng chat — bấm "Mở Antigravity" ở góc trên để áp vào app.',
+      'fx.relaunchHint': 'Sau khi bật mascot hoặc đổi hiệu ứng, bấm "{btn}" ở góc trên 1 lần để áp vào app.',
+      'fx.savedHint': 'Đã lưu hiệu ứng chat — bấm "{btn}" ở góc trên để áp vào app.',
       'set.export': 'Xuất cấu hình',
-      'set.hookStatus': 'Trạng thái Hook',
+      'set.hookStatus': 'Kiểu kết nối',
       'set.running': 'Đang chạy',
       'set.stopped': 'Đã tắt (OFF)',
       'set.exe': 'Đường dẫn app',
@@ -637,16 +809,19 @@
       'ssh.toastSyncedRestarted': 'Đã đồng bộ & mở lại phiên Antigravity cũ trên {host}',
       'ssh.toastUninstalled': 'Đã gỡ agy-bridge khỏi {host}',
       'toast.copied': 'Đã chép: {cmd}',
+      'hook.checking': 'Antigravity: Đang kiểm tra…',
       'hook.off': 'Antigravity: Tắt',
-      'hook.hooked': 'ON · Đã hook',
-      'hook.proxy_only': 'ON · Chỉ Proxy (thiếu CDP)',
-      'hook.unhooked': 'ON · Chưa hook',
-      'hook.hooking': 'Đang hook...',
+      'hook.hooked': 'ON · Đã kết nối',
+      'hook.proxy_only': 'ON · Chỉ Proxy',
+      'hook.unhooked': 'ON · Chưa kết nối',
+      'hook.hooking': 'Đang kết nối…',
+      'hook.windows': '{n} cửa sổ',
+      'hook.tray': 'khay hệ thống',
       'hook.detail.off': 'Antigravity đang tắt',
-      'hook.detail.hooked': 'Đã nối Proxy + CDP nền/mascot',
-      'hook.detail.proxy_only': 'Đã nối Proxy (chưa có cổng CDP)',
-      'hook.detail.unhooked': 'Chưa đi qua Bridge (bấm Hook hoặc bật tự động)',
-      'hook.detail.hooking': 'Đang gắn Proxy & CDP...',
+      'hook.detail.hooked': 'Đã nối Proxy + hiệu ứng nền & mascot',
+      'hook.detail.proxy_only': 'Đã nối Proxy (chưa có hiệu ứng — mở lại để bật)',
+      'hook.detail.unhooked': 'Đang đi thẳng Google (mở lại để kết nối)',
+      'hook.detail.hooking': 'Đang gắn Proxy & hiệu ứng…',
       'set.detected': 'Đã tìm thấy',
       'set.notFound': 'Chưa tìm thấy',
       'set.port': 'Cổng nội bộ (cần mở lại app)',
@@ -658,7 +833,6 @@
       'update.install': 'Cập nhật & Khởi động lại',
       'update.installNow': 'Cài ngay',
       'update.downloading': 'Đang tải...',
-      'update.waiting_idle': 'Đang đợi hết chat...',
       'update.installing': 'Đang cài đặt...',
       'update.autoIneligible': 'Chỉ hỗ trợ trên bản Windows đã cài đặt (bản portable/dev cập nhật thủ công).',
       'update.notes': 'Ghi chú bản phát hành',
@@ -669,13 +843,35 @@
       'update.st.downloading': 'Đang tải & kiểm tra SHA-256...',
       'update.st.waiting_idle': 'Đã tải xong — đợi hết lượt chat để tự cập nhật...',
       'update.st.installing': 'Đang cài đặt & khởi động lại...',
+      'update.st.error': 'Lỗi',
+      'update.banner.waiting_idle': 'Đã tải xong agy-bridge v{ver} — sẽ tự cài ngay khi hết lượt chat.',
+      'update.banner.downloading': 'Đang tải & kiểm tra SHA-256 cho agy-bridge v{ver}…',
+      'update.banner.installing': 'Đang cài đặt agy-bridge v{ver} & khởi động lại…',
+      'update.banner.error': 'Cập nhật v{ver} gặp lỗi: {err}',
+      'update.banner.available': 'Đã có agy-bridge v{ver} (hiện tại: v{cur}).',
       'native.empty': 'Mở Antigravity một lần để tự nhận diện danh sách model.',
       'native.noMatch': 'Không có model nào trong nhóm này khớp tìm kiếm.',
       'rules.empty': 'Chưa có quy tắc tùy chỉnh. Tính năng tự khớp đang xử lý các model trùng tên.',
       'select.model': '— chọn model remote —',
-      'select.autoMount': 'Tự động (1:1)',
+      'select.autoMount': 'Tự động (khớp chính xác)',
       'toast.saved': 'Đã lưu',
+      'toast.notLoaded': 'Chưa tải xong cấu hình',
+      'toast.relaunchHint': 'Đã lưu. Bấm "{btn}" để áp dụng.',
       'toast.modelsCleared': 'Đã xóa toàn bộ model đã đồng bộ',
+      'toast.trafficCleared': 'Đã xóa lịch sử hoạt động',
+      'toast.logsCleared': 'Đã xóa log console',
+      'toast.rolesCleared': 'Đã bỏ hết vai trò Agent',
+      'toast.logsCopied': 'Đã sao chép {n} dòng log',
+      'toast.clipboardDenied': 'Không thể truy cập clipboard',
+      'toast.launched': 'Đã mở {exe}',
+      'toast.syncedModels': 'Đã đồng bộ {total} model ({diff})',
+      'toast.remoteConnected': 'Đã kết nối ({n} model)',
+      'toast.remoteFailed': 'Kết nối thất bại: {err}',
+      'toast.ruleDeleted': 'Đã xóa quy tắc "{name}"',
+      'toast.modelDeleted': 'Đã xóa model "{name}"',
+      'toast.restored': 'Đã khôi phục',
+      'toast.autoMapRoute': '{id} → khớp tự động',
+      'toast.blurUploadFailed': 'Không tạo được ảnh nền mờ: {err}',
       'toast.syncFirst': 'Hãy đồng bộ model trước trong tab Nguồn & Model',
       'toast.noEnabledRemote': 'Hãy thêm hoặc bật một nguồn Remote trong tab Nguồn & Model trước',
       'toast.presetRestored': 'Đã khôi phục preset mặc định',
@@ -699,8 +895,10 @@
   let logSourceFilter = 'all';
   let latestLogEntries = [];
   let lastLogId = 0;
+  let logsReqSeq = 0;
   let renderedLogFilter = null;
   let lastTrafficSig = '';
+  let lastTotalRequests = 0;
   let lastLiveVisualSig = '';
   let lastLiveWslSig = '';
   let latestUpdateStatus = null;
@@ -710,6 +908,9 @@
   let antigravityPollTick = 0;
   let cdpActive = false;
   let agyRunning = false;
+  let launchBusy = false;
+  let stepModelsBusy = false;
+  let autoAllBusy = false;
   let latestAntigravity = null;
   let wslEnabling = false;
   let wslBannerDismissed = false;
@@ -735,6 +936,9 @@
   const sshProbes = {};
   const sshProbeTs = {};
   const sshBusy = {};
+  const remoteSyncBusy = new Set();
+  const remoteTestBusy = new Set();
+  let saveQueue = Promise.resolve();
   let sshBusyTimer = null;
   let sshAutoProbeRunning = false;
   let wallpaperImageRev = 1;
@@ -743,36 +947,211 @@
   const expandedRemoteEdits = new Set();
   const remoteStatusMap = {};
   let toastTimer = null;
+  let toastActionHandler = null;
 
   const $ = (id) => document.getElementById(id);
   const t = (key) => I18N[lang]?.[key] || I18N.en[key] || key;
 
+  function renderCodeAnnotatedText(el, text) {
+    el.textContent = '';
+    const s = String(text || '');
+    const token = '*flash*';
+    const idx = s.indexOf(token);
+    if (idx === -1) {
+      el.textContent = s;
+      return;
+    }
+    el.appendChild(document.createTextNode(s.slice(0, idx)));
+    const code = document.createElement('code');
+    code.textContent = token;
+    el.appendChild(code);
+    el.appendChild(document.createTextNode(s.slice(idx + token.length)));
+  }
+
+  function currentLaunchButtonLabel() {
+    const hs = latestAntigravity?.hookState
+      || (agyRunning ? (latestAntigravity?.proxyConnected === false ? 'unhooked' : (cdpActive ? 'hooked' : 'proxy_only')) : 'off');
+    return hs === 'unhooked' || hs === 'proxy_only'
+      ? t('action.hookNow')
+      : hs === 'hooked' || hs === 'hooking'
+        ? t('action.relaunch')
+        : t('action.launch');
+  }
+
+  function relaunchHintText(key) {
+    return t(key).replace('{btn}', currentLaunchButtonLabel());
+  }
+
+  function syncLaunchButtons() {
+    const label = launchBusy ? t('action.launching') : currentLaunchButtonLabel();
+    ['btn-launch', 'btn-step-launch', 'btn-relaunch-bypass', 'btn-wsl-relaunch-banner'].forEach((id) => {
+      const btn = $(id);
+      if (!btn) return;
+      btn.disabled = launchBusy;
+      btn.setAttribute('aria-busy', String(launchBusy));
+      if (id === 'btn-launch' || id === 'btn-step-launch') {
+        btn.textContent = label;
+      } else {
+        btn.textContent = launchBusy ? t('action.launching') : t('action.relaunch');
+      }
+    });
+    if ($('wp-relaunch-hint')) $('wp-relaunch-hint').textContent = relaunchHintText('wp.relaunchHint');
+    if ($('fx-relaunch-hint')) $('fx-relaunch-hint').textContent = relaunchHintText('fx.relaunchHint');
+  }
+
   function applyStaticI18n() {
     document.documentElement.lang = lang;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
-      el.textContent = t(el.dataset.i18n);
+      if (el.dataset.i18n === 'rules.desc') {
+        renderCodeAnnotatedText(el, t('rules.desc'));
+      } else {
+        el.textContent = t(el.dataset.i18n);
+      }
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
       el.placeholder = t(el.dataset.i18nPlaceholder);
     });
+    document.querySelectorAll('[data-i18n-aria-label]').forEach((el) => {
+      el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel));
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      el.title = t(el.dataset.i18nTitle);
+    });
     document.querySelectorAll('.lang-btn').forEach((btn) => {
-      btn.classList.toggle('is-remote', btn.dataset.lang === lang);
+      const on = btn.dataset.lang === lang;
+      btn.classList.toggle('is-remote', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+    document.querySelectorAll('.native-cat-btn').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.cat === nativeCategory));
+    });
+    document.querySelectorAll('.ext-state-btn').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.state === extStateFilter));
+    });
+    document.querySelectorAll('.log-src-btn').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.logSrc === logSourceFilter));
     });
     const logBtn = $('btn-toggle-logs');
     if (logBtn) logBtn.textContent = logsOpen ? t('logs.hide') : t('logs.open');
+    const stepModelsBtn = $('btn-step-models');
+    if (stepModelsBtn) {
+      stepModelsBtn.disabled = stepModelsBusy;
+      stepModelsBtn.setAttribute('aria-busy', String(stepModelsBusy));
+      stepModelsBtn.textContent = stepModelsBusy ? t('prov.syncing') : t('setup.s2.btn');
+    }
+    const autoAllBtn = $('btn-auto-all-remote');
+    if (autoAllBtn) {
+      autoAllBtn.disabled = autoAllBusy;
+      autoAllBtn.setAttribute('aria-busy', String(autoAllBusy));
+    }
     if (wslEnabling) {
       const b = $('btn-enable-wsl-mirrored-banner');
       if (b) b.textContent = t('action.enablingWslMirrored');
     }
+    syncLaunchButtons();
     requestAnimationFrame(syncTabIndicator);
   }
 
-  function showToast(msg) {
+  function hideToast() {
     const el = $('toast');
-    el.textContent = msg;
+    if (!el) return;
+    clearTimeout(toastTimer);
+    toastActionHandler = null;
+    el.classList.add('hidden');
+    el.classList.remove('is-error');
+    const actionBtn = $('toast-action');
+    if (actionBtn) actionBtn.classList.add('hidden');
+  }
+
+  function showToast(msg, opts = {}) {
+    const options = typeof opts === 'boolean' ? { error: opts } : (opts || {});
+    const isError = Boolean(options.error);
+    const el = $('toast');
+    const msgEl = $('toast-msg');
+    const actionBtn = $('toast-action');
+    if (!el || !msgEl) return;
+    msgEl.textContent = msg;
+    el.classList.toggle('is-error', isError);
+    el.setAttribute('role', isError ? 'alert' : 'status');
+    el.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+    toastActionHandler = typeof options.onAction === 'function' ? options.onAction : null;
+    if (actionBtn) {
+      if (toastActionHandler && options.actionLabel) {
+        actionBtn.textContent = options.actionLabel;
+        actionBtn.classList.remove('hidden');
+      } else {
+        actionBtn.classList.add('hidden');
+      }
+    }
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2800);
+    const duration = options.duration || (toastActionHandler ? 7000 : isError ? 6000 : 3200);
+    toastTimer = setTimeout(hideToast, duration);
+  }
+
+  function confirmAction({ title, body, confirmLabel = t('action.confirm'), danger = true }) {
+    const dialog = $('confirm-dialog');
+    if (!dialog || typeof dialog.showModal !== 'function') {
+      return Promise.resolve(window.confirm(body));
+    }
+    $('confirm-dialog-title').textContent = title || t('confirm.title');
+    $('confirm-dialog-body').textContent = body || '';
+    const okBtn = $('confirm-dialog-ok');
+    okBtn.textContent = confirmLabel;
+    okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        dialog.removeEventListener('close', onClose);
+        dialog.removeEventListener('click', onBackdropClick);
+        resolve(val);
+      };
+      const onClose = () => finish(dialog.returnValue === 'ok');
+      const onBackdropClick = (e) => {
+        if (e.target === dialog) {
+          dialog.close('cancel');
+        }
+      };
+      dialog.returnValue = 'cancel';
+      dialog.addEventListener('close', onClose);
+      dialog.addEventListener('click', onBackdropClick);
+      dialog.showModal();
+      $('confirm-dialog-cancel')?.focus();
+    });
+  }
+
+  async function writeClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch { /* fall back to textarea */ }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  function shellQuote(val) {
+    return `'${String(val || '').replace(/'/g, "'\\''")}'`;
+  }
+
+  function safeHttpsUrl(rawUrl, fallback) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol === 'https:') return u.href;
+    } catch { /* fallback below */ }
+    return fallback;
   }
 
   async function api(path, options = {}) {
@@ -803,16 +1182,18 @@
   }
 
   function isBgModel(id) {
-    const s = String(id || '').toLowerCase();
-    return s.includes('flash-lite')
-      || s.includes('-tiered')
-      || s.startsWith('tab_')
-      || s.endsWith('-sonar')
-      || s.includes('embedding')
-      || s === 'gemini-2.5-flash'
-      || s === 'gemini-2.5-flash-thinking'
-      || s === 'gemini-3-flash'
-      || s === 'gemini-flash-worker-agy';
+    const raw = String(id || '').trim().replace(/^models\//i, '').toLowerCase();
+    const parts = raw.split('/');
+    const leaf = parts[parts.length - 1] || raw;
+    return leaf.includes('flash-lite')
+      || leaf.includes('-tiered')
+      || leaf.startsWith('tab_')
+      || leaf.endsWith('-sonar')
+      || leaf.includes('embedding')
+      || leaf === 'gemini-2.5-flash'
+      || leaf === 'gemini-2.5-flash-thinking'
+      || leaf === 'gemini-3-flash'
+      || leaf === 'gemini-flash-worker-agy';
   }
 
   function isAgentNative(m) {
@@ -896,11 +1277,18 @@
     if (latestUpdateStatus) renderUpdateStatus(latestUpdateStatus);
   }
 
-  async function saveConfig(next, notice = t('toast.saved')) {
+  function enqueueConfigOp(fn) {
+    const run = saveQueue.then(fn, fn);
+    saveQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function saveConfig(next, notice = t('toast.saved'), onBeforeRender = null) {
     const scrollY = window.scrollY;
     const focusSnap = captureFocusState();
     const prevPort = config?.server?.port;
     config = await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
+    if (typeof onBeforeRender === 'function') onBeforeRender(config);
     const portChanged = Boolean(prevPort && config?.server?.port && prevPort !== config.server.port);
     if (portChanged) {
       Object.keys(sshProbes).forEach((k) => delete sshProbes[k]);
@@ -914,15 +1302,36 @@
       refreshSshHosts();
     }
     restoreFocusState(focusSnap, scrollY);
-    if (notice) showToast(notice);
+    if (notice) showToast(typeof notice === 'function' ? notice(config) : notice);
+    return config;
+  }
+
+  function updateConfig(mutator, notice = t('toast.saved'), rollbackFn = null, onBeforeRender = null) {
+    return enqueueConfigOp(async () => {
+      if (!config) {
+        if (typeof rollbackFn === 'function') rollbackFn();
+        throw new Error(t('toast.notLoaded'));
+      }
+      const next = structuredClone(config);
+      const keepGoing = mutator(next);
+      if (keepGoing === false) return null;
+      try {
+        return await saveConfig(next, notice, onBeforeRender);
+      } catch (err) {
+        if (typeof rollbackFn === 'function') rollbackFn();
+        throw err;
+      }
+    });
   }
 
   function renderHeader() {
     if (!config) return;
-    $('proxy-addr').textContent = `${config.server.host}:${config.server.port}`;
+    if ($('proxy-addr')) $('proxy-addr').textContent = `${config.server.host}:${config.server.port}`;
     const isRemote = config.masterMode === 'remote';
     $('mode-remote').className = `seg-btn ${isRemote ? 'is-remote' : ''}`;
     $('mode-account').className = `seg-btn ${!isRemote ? 'is-account' : ''}`;
+    $('mode-remote').setAttribute('aria-pressed', String(isRemote));
+    $('mode-account').setAttribute('aria-pressed', String(!isRemote));
     $('master-account-banner')?.classList.toggle('hidden', isRemote);
   }
 
@@ -935,6 +1344,8 @@
     const allDone = hasProvider && hasModels && hasNative;
 
     guide.classList.toggle('hidden', setupDismissed || allDone);
+    $('btn-show-setup')?.classList.toggle('hidden', !setupDismissed || allDone);
+    $('kpi-grid')?.classList.toggle('hidden', !allDone && lastTotalRequests === 0);
     if (setupDismissed || allDone) return;
 
     const s1 = $('step-provider');
@@ -1072,42 +1483,45 @@
   }
 
   async function upsertNativeRule(nativeId, target, chosenModelId) {
-    const next = structuredClone(config);
-    const exactRemote = findExactRemoteModel(next, nativeId);
-    const exact = findExactNativeRule(next, nativeId);
-    const fallbackModel = exactRemote || next.models.find((m) => m.enabled);
-    const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
-    if (target === 'remote' && !resolvedId) {
-      showToast(t('toast.syncFirst'));
-      return;
-    }
-    if (
-      target === 'remote'
-      && next.autoMapNative !== false
-      && exactRemote
-      && resolvedId === exactRemote.id
-      && !hasBlockingAccountWildcard(next, nativeId)
-    ) {
-      removeExactNativeRules(next, nativeId);
-      await saveConfig(next, `${nativeId} → auto-map`);
-      return;
-    }
-    if (exact) {
-      exact.enabled = true;
-      exact.target = target;
-      exact.targetModelId = resolvedId;
-    } else {
-      next.rules.unshift({
-        id: `rule-native-${Date.now()}`,
-        label: `Native: ${nativeId}`,
-        enabled: true,
-        kind: 'model_pattern',
-        pattern: nativeId,
-        target,
-        targetModelId: resolvedId,
-      });
-    }
-    await saveConfig(next, target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → ${t('mode.account')}`);
+    let outcomeNotice = '';
+    await updateConfig((next) => {
+      const exactRemote = findExactRemoteModel(next, nativeId);
+      const exact = findExactNativeRule(next, nativeId);
+      const fallbackModel = exactRemote || next.models.find((m) => m.enabled);
+      const resolvedId = target === 'remote' ? (chosenModelId || exact?.targetModelId || fallbackModel?.id || null) : null;
+      if (target === 'remote' && !resolvedId) {
+        showToast(t('toast.syncFirst'), true);
+        return false;
+      }
+      if (
+        target === 'remote'
+        && next.autoMapNative !== false
+        && exactRemote
+        && resolvedId === exactRemote.id
+        && !hasBlockingAccountWildcard(next, nativeId)
+      ) {
+        removeExactNativeRules(next, nativeId);
+        outcomeNotice = t('toast.autoMapRoute').replace('{id}', nativeId);
+        return true;
+      }
+      if (exact) {
+        exact.enabled = true;
+        exact.target = target;
+        exact.targetModelId = resolvedId;
+      } else {
+        next.rules.unshift({
+          id: `rule-native-${Date.now()}`,
+          label: `Native: ${nativeId}`,
+          enabled: true,
+          kind: 'model_pattern',
+          pattern: nativeId,
+          target,
+          targetModelId: resolvedId,
+        });
+      }
+      outcomeNotice = target === 'remote' ? `${nativeId} → ${resolvedId}` : `${nativeId} → ${t('mode.account')}`;
+      return true;
+    }, () => outcomeNotice, () => renderNativeTable());
   }
 
   function getMismatchedModels() {
@@ -1218,8 +1632,8 @@
       const primaryTitle = m.displayName && m.displayName !== m.id ? m.displayName : m.id;
       const metaTags = [];
       if (primaryTitle !== m.id) metaTags.push(`<code class="mono">${esc(m.id)}</code>`);
-      if (isAgentNative(m)) metaTags.push('<span class="rule-chip">Agent</span>');
-      if (m.hits > 0) metaTags.push(`<span class="badge badge-neutral mono">${m.hits} req</span>`);
+      if (isAgentNative(m)) metaTags.push(`<span class="rule-chip">${esc(t('chip.agent'))}</span>`);
+      if (m.hits > 0) metaTags.push(`<span class="badge badge-neutral mono">${esc(t('common.reqCount').replace('{n}', String(m.hits)))}</span>`);
       const statusHtml = m.resolvedTarget === 'remote'
         ? `${esc(t('mismatch.fallbackState'))} <span class="mono">${esc(m.resolvedModel)}</span>`
         : esc(t('mismatch.accountState'));
@@ -1232,7 +1646,7 @@
             </div>
             <div class="mismatch-status">${statusHtml}</div>
           </div>
-          <select class="mm-pick mismatch-select" aria-label="Replacement for ${esc(m.id)}">
+          <select class="mm-pick mismatch-select" aria-label="${esc(t('aria.replacementFor').replace('{name}', m.id))}">
             ${modelOptionsForNativeHtml(m.id, '', t('select.model'))}
           </select>
         </div>`;
@@ -1246,7 +1660,7 @@
         try {
           await upsertNativeRule(nativeId, 'remote', chosen);
         } catch (err) {
-          showToast(err.message);
+          showToast(err.message, true);
           refreshNativeModels(true);
         }
       });
@@ -1254,161 +1668,195 @@
   }
 
   async function enableAllRemoteAuto() {
-    if (!config) return;
+    if (!config || autoAllBusy) return;
+    autoAllBusy = true;
     const btn = $('btn-auto-all-remote');
-    if (btn) btn.disabled = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = t('prov.syncing');
+    }
     try {
-      let working = structuredClone(config);
-      if (!(working.models || []).some((m) => m.enabled)) {
-        const syncTargets = (working.remotes || []).filter((r) => r.enabled && r.baseUrl && r.baseUrl.trim());
+      if (!(config.models || []).some((m) => m.enabled)) {
+        const syncTargets = (config.remotes || []).filter((r) => r.enabled && r.baseUrl && r.baseUrl.trim());
         if (!syncTargets.length) {
-          showToast(t('toast.noEnabledRemote'));
+          showToast(t('toast.noEnabledRemote'), true);
           switchTab('providers');
           return;
         }
+        const syncErrors = [];
         for (const rem of syncTargets) {
           try {
-            const res = await api(`/api/remotes/${encodeURIComponent(rem.id)}/sync`, { method: 'POST' });
-            remoteStatusMap[rem.id] = { state: 'ok', modelCount: res.total };
-            if (res.config) working = structuredClone(res.config);
-          } catch { /* try remaining remotes */ }
+            await enqueueConfigOp(async () => {
+              const res = await api(`/api/remotes/${encodeURIComponent(rem.id)}/sync`, { method: 'POST' });
+              remoteStatusMap[rem.id] = { state: 'ok', modelCount: res.total };
+              if (res.config) config = res.config;
+            });
+          } catch (err) {
+            if (err.message === 'Unauthorized') {
+              showToast(err.message, true);
+              return;
+            }
+            remoteStatusMap[rem.id] = { state: 'offline', error: err.message };
+            syncErrors.push(`${rem.name}: ${err.message}`);
+          }
         }
-        if (!(working.models || []).some((m) => m.enabled)) {
-          showToast(t('toast.syncFirst'));
+        renderRemotes();
+        if (!(config.models || []).some((m) => m.enabled)) {
+          showToast(syncErrors.length ? syncErrors[0] : t('toast.syncFirst'), true);
           return;
         }
       }
 
-      const enabledIds = new Set(working.models.filter((m) => m.enabled).map((m) => m.id));
-      working.masterMode = 'remote';
-      working.autoMapNative = true;
-      working.hideBackgroundInPicker = true;
-      working.hideMappedDuplicatesInPicker = true;
-      working.mirrorRemoteCatalog = true;
-
-      const keptRules = [];
-      for (const r of (working.rules || [])) {
-        if (r.kind === 'model_pattern') {
-          const pat = r.pattern.trim();
-          if (pat !== '*' && !pat.includes('*') && r.target === 'account') {
-            continue;
-          }
-          if (pat !== '*' && !pat.includes('*') && r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
-            continue;
-          }
-          if (r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
-            r.targetModelId = null;
-          }
-          if (pat !== '*' && r.target === 'account') {
-            r.enabled = false;
-          }
+      const saved = await updateConfig((working) => {
+        const enabledIds = new Set(working.models.filter((m) => m.enabled).map((m) => m.id));
+        if (!enabledIds.size) {
+          showToast(t('toast.syncFirst'), true);
+          return false;
         }
-        keptRules.push(r);
+        working.masterMode = 'remote';
+        working.autoMapNative = true;
+        working.hideBackgroundInPicker = true;
+        working.hideMappedDuplicatesInPicker = true;
+        working.mirrorRemoteCatalog = true;
+
+        const keptRules = [];
+        for (const r of (working.rules || [])) {
+          if (r.kind === 'model_pattern') {
+            const pat = r.pattern.trim();
+            if (pat !== '*' && !pat.includes('*') && r.target === 'account') {
+              continue;
+            }
+            if (pat !== '*' && !pat.includes('*') && r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
+              continue;
+            }
+            if (r.target === 'remote' && r.targetModelId && !enabledIds.has(r.targetModelId)) {
+              r.targetModelId = null;
+            }
+            if (pat !== '*' && r.target === 'account') {
+              r.enabled = false;
+            }
+          }
+          keptRules.push(r);
+        }
+        working.rules = keptRules;
+
+        const ensureRemoteRule = (matcher, template) => {
+          const existing = working.rules.find(matcher);
+          if (existing) {
+            existing.enabled = true;
+            existing.target = 'remote';
+            if (existing.targetModelId && !enabledIds.has(existing.targetModelId)) {
+              existing.targetModelId = null;
+            }
+          } else {
+            working.rules.push(template);
+          }
+        };
+
+        ensureRemoteRule(
+          (r) => r.id === 'rule-background-flash' || (r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*')),
+          {
+            id: 'rule-background-flash',
+            label: 'Background fallback (*flash*, tab_*)',
+            enabled: true,
+            kind: 'model_pattern',
+            pattern: '*flash*, tab_*',
+            target: 'remote',
+            targetModelId: null,
+          },
+        );
+        ensureRemoteRule(
+          (r) => r.kind === 'web_search',
+          {
+            id: 'rule-web-search',
+            label: 'Web Search (Grounding)',
+            enabled: true,
+            kind: 'web_search',
+            pattern: '',
+            target: 'remote',
+            targetModelId: null,
+          },
+        );
+        ensureRemoteRule(
+          (r) => r.id === 'rule-catch-all' || (r.kind === 'model_pattern' && r.pattern.trim() === '*'),
+          {
+            id: 'rule-catch-all',
+            label: 'All other native models (*)',
+            enabled: true,
+            kind: 'model_pattern',
+            pattern: '*',
+            target: 'remote',
+            targetModelId: null,
+          },
+        );
+        return true;
+      }, '');
+      if (saved) {
+        const mmCount = getMismatchedModels().filter((m) => !m.isBackground || m.hits > 0).length;
+        showToast(
+          mmCount > 0
+            ? t('toast.allRemoteMismatches').replace('{n}', String(mmCount))
+            : t('toast.allRemoteClean'),
+        );
       }
-      working.rules = keptRules;
-
-      const ensureRemoteRule = (matcher, template) => {
-        const existing = working.rules.find(matcher);
-        if (existing) {
-          existing.enabled = true;
-          existing.target = 'remote';
-          if (existing.targetModelId && !enabledIds.has(existing.targetModelId)) {
-            existing.targetModelId = null;
-          }
-        } else {
-          working.rules.push(template);
-        }
-      };
-
-      ensureRemoteRule(
-        (r) => r.id === 'rule-background-flash' || (r.kind === 'model_pattern' && r.pattern.toLowerCase().includes('*flash*')),
-        {
-          id: 'rule-background-flash',
-          label: 'Background fallback (*flash*, tab_*)',
-          enabled: true,
-          kind: 'model_pattern',
-          pattern: '*flash*, tab_*',
-          target: 'remote',
-          targetModelId: null,
-        },
-      );
-      ensureRemoteRule(
-        (r) => r.kind === 'web_search',
-        {
-          id: 'rule-web-search',
-          label: 'Web Search (Grounding)',
-          enabled: true,
-          kind: 'web_search',
-          pattern: '',
-          target: 'remote',
-          targetModelId: null,
-        },
-      );
-      ensureRemoteRule(
-        (r) => r.id === 'rule-catch-all' || (r.kind === 'model_pattern' && r.pattern.trim() === '*'),
-        {
-          id: 'rule-catch-all',
-          label: 'All other native models (*)',
-          enabled: true,
-          kind: 'model_pattern',
-          pattern: '*',
-          target: 'remote',
-          targetModelId: null,
-        },
-      );
-
-      await saveConfig(working, '');
-      const mmCount = getMismatchedModels().filter((m) => !m.isBackground || m.hits > 0).length;
-      showToast(
-        mmCount > 0
-          ? t('toast.allRemoteMismatches').replace('{n}', String(mmCount))
-          : t('toast.allRemoteClean'),
-      );
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     } finally {
-      if (btn) btn.disabled = false;
+      autoAllBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.setAttribute('aria-busy', 'false');
+        btn.textContent = t('routing.autoAllRemote');
+      }
     }
   }
 
   async function resetRoutingPreset() {
-    if (!config || !window.confirm(t('confirm.resetPreset'))) return;
-    const next = structuredClone(config);
-    const hasRemoteModels = (next.models || []).some((m) => m.enabled);
-    next.masterMode = 'remote';
-    next.autoMapNative = true;
-    next.hideBackgroundInPicker = true;
-    next.hideMappedDuplicatesInPicker = true;
-    next.rules = [
-      {
-        id: 'rule-background-flash',
-        label: 'Background fallback (*flash*, tab_*)',
-        enabled: hasRemoteModels,
-        kind: 'model_pattern',
-        pattern: '*flash*, tab_*',
-        target: hasRemoteModels ? 'remote' : 'account',
-        targetModelId: null,
-      },
-      {
-        id: 'rule-web-search',
-        label: 'Web Search (Grounding)',
-        enabled: false,
-        kind: 'web_search',
-        pattern: '',
-        target: 'account',
-        targetModelId: null,
-      },
-      {
-        id: 'rule-catch-all',
-        label: 'All other native models (*)',
-        enabled: false,
-        kind: 'model_pattern',
-        pattern: '*',
-        target: 'account',
-        targetModelId: null,
-      },
-    ];
-    await saveConfig(next, t('toast.presetRestored'));
+    if (!config) return;
+    const ok = await confirmAction({
+      title: t('confirm.resetPresetTitle'),
+      body: t('confirm.resetPreset'),
+      confirmLabel: t('routing.resetPreset'),
+      danger: true,
+    });
+    if (!ok) return;
+    await updateConfig((next) => {
+      const hasRemoteModels = (next.models || []).some((m) => m.enabled);
+      next.masterMode = 'remote';
+      next.autoMapNative = true;
+      next.hideBackgroundInPicker = true;
+      next.hideMappedDuplicatesInPicker = true;
+      next.rules = [
+        {
+          id: 'rule-background-flash',
+          label: 'Background fallback (*flash*, tab_*)',
+          enabled: hasRemoteModels,
+          kind: 'model_pattern',
+          pattern: '*flash*, tab_*',
+          target: hasRemoteModels ? 'remote' : 'account',
+          targetModelId: null,
+        },
+        {
+          id: 'rule-web-search',
+          label: 'Web Search (Grounding)',
+          enabled: false,
+          kind: 'web_search',
+          pattern: '',
+          target: 'account',
+          targetModelId: null,
+        },
+        {
+          id: 'rule-catch-all',
+          label: 'All other native models (*)',
+          enabled: false,
+          kind: 'model_pattern',
+          pattern: '*',
+          target: 'account',
+          targetModelId: null,
+        },
+      ];
+    }, t('toast.presetRestored'));
   }
 
   function renderNativeTable() {
@@ -1430,15 +1878,15 @@
       const primaryTitle = m.displayName && m.displayName !== m.id ? m.displayName : m.id;
       const metaParts = [];
       if (primaryTitle !== m.id) metaParts.push(`<span class="mono">${esc(m.id)}</span>`);
-      if (m.hits > 0) metaParts.push(`<span class="mono">${m.hits} req</span>`);
+      if (m.hits > 0) metaParts.push(`<span class="mono">${esc(t('common.reqCount').replace('{n}', String(m.hits)))}</span>`);
       const exactOverride = findExactNativeRule(config, m.id);
       if (m.hiddenInPicker) {
         const resetBtn = exactOverride?.enabled
-          ? `<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}">&times;</button>`
+          ? `<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}" aria-label="${esc(t('aria.resetAutoFor').replace('{name}', m.id))}">&times;</button>`
           : '';
         metaParts.push(`<span class="rule-chip">${esc(t('chip.hiddenRemote'))}${resetBtn}</span>`);
       } else if (exactOverride?.enabled) {
-        metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}">&times;</button></span>`);
+        metaParts.push(`<span class="rule-chip rule-chip-override">${esc(t('routing.override'))}<button type="button" class="chip-reset" title="${esc(t('routing.resetAuto'))}" aria-label="${esc(t('aria.resetAutoFor').replace('{name}', m.id))}">&times;</button></span>`);
       } else if (m.matchStatus === 'exact') {
         metaParts.push(`<span class="rule-chip rule-chip-exact">${esc(t('chip.exact'))}</span>`);
       } else if (m.matchStatus === 'fallback') {
@@ -1456,13 +1904,13 @@
             ${metaParts.length ? `<div class="model-sub">${metaParts.join('')}</div>` : ''}
           </td>
           <td>
-            <div class="segmented" role="group" aria-label="Route for ${esc(m.id)}">
-              <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account">${esc(t('mode.account'))}</button>
-              <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote">${esc(t('mode.remote'))}</button>
+            <div class="segmented" role="group" aria-label="${esc(t('aria.routeFor').replace('{name}', m.id))}">
+              <button type="button" class="seg-btn nm-ovr ${!isRemote ? 'is-account' : ''}" data-src="account" aria-pressed="${String(!isRemote)}">${esc(t('mode.account'))}</button>
+              <button type="button" class="seg-btn nm-ovr ${isRemote ? 'is-remote' : ''}" data-src="remote" aria-pressed="${String(isRemote)}">${esc(t('mode.remote'))}</button>
             </div>
           </td>
           <td>
-            <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Remote model for ${esc(m.id)}">
+            <select class="nm-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="${esc(t('aria.remoteModelFor').replace('{name}', m.id))}">
               ${modelOptionsForNativeHtml(m.id, isRemote ? (m.resolvedModelId || '') : '')}
             </select>
           </td>
@@ -1474,12 +1922,14 @@
       const selectEl = row.querySelector('.nm-model');
 
       row.querySelector('.chip-reset')?.addEventListener('click', async () => {
-        const next = structuredClone(config);
-        removeExactNativeRules(next, nativeId);
         try {
-          await saveConfig(next, `${nativeId} → auto`);
+          await updateConfig(
+            (next) => { removeExactNativeRules(next, nativeId); },
+            t('toast.autoMapRoute').replace('{id}', nativeId),
+            () => renderNativeTable(),
+          );
         } catch (err) {
-          showToast(err.message);
+          showToast(err.message, true);
         }
       });
 
@@ -1488,7 +1938,7 @@
           try {
             await upsertNativeRule(nativeId, btn.dataset.src, selectEl.value || null);
           } catch (err) {
-            showToast(err.message);
+            showToast(err.message, true);
           }
         });
       });
@@ -1499,7 +1949,7 @@
         try {
           await upsertNativeRule(nativeId, 'remote', chosen);
         } catch (err) {
-          showToast(err.message);
+          showToast(err.message, true);
           refreshNativeModels(true);
         }
       });
@@ -1528,18 +1978,20 @@
         ? assigned.map((m) => `
             <span class="agent-chip">
               <span>${esc(m.displayName)}</span>
-              <button type="button" class="agent-chip-del" data-model-id="${esc(m.id)}" data-role="${c.role}" aria-label="Remove ${esc(m.displayName)}">&times;</button>
+              <button type="button" class="agent-chip-del" data-model-id="${esc(m.id)}" data-role="${c.role}" aria-label="${esc(t('aria.removeItem').replace('{name}', m.displayName))}">&times;</button>
             </span>`).join('')
         : `<span class="muted">${esc(t('roles.none'))}</span>`;
 
       chipsEl.querySelectorAll('.agent-chip-del').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          const next = structuredClone(config);
-          const model = next.models.find((m) => m.id === btn.dataset.modelId);
-          if (model) {
-            model.nativeRoles = (model.nativeRoles || []).filter((r) => r !== btn.dataset.role);
-          }
-          try { await saveConfig(next); } catch (err) { showToast(err.message); }
+          try {
+            await updateConfig((next) => {
+              const model = next.models.find((m) => m.id === btn.dataset.modelId);
+              if (!model) return false;
+              model.nativeRoles = (model.nativeRoles || []).filter((r) => r !== btn.dataset.role);
+              return true;
+            }, t('toast.saved'), () => renderAgentRolesCard());
+          } catch (err) { showToast(err.message, true); }
         });
       });
 
@@ -1576,9 +2028,12 @@
   function renderRules() {
     const rules = config?.rules || [];
     const enabledCount = rules.filter((r) => r.enabled).length;
-    const autoState = config?.autoMapNative !== false ? 'Auto-match ON' : 'Auto-match OFF';
+    const ruleLabel = enabledCount === 1
+      ? t('adv.ruleOne')
+      : t('adv.ruleMany').replace('{n}', String(enabledCount));
+    const autoState = config?.autoMapNative !== false ? t('adv.autoOn') : t('adv.autoOff');
     const badge = $('adv-summary-badge');
-    if (badge) badge.textContent = `${enabledCount} rule${enabledCount === 1 ? '' : 's'} · ${autoState}`;
+    if (badge) badge.textContent = `${ruleLabel} · ${autoState}`;
 
     const tbody = $('rules-tbody');
     if (!rules.length) {
@@ -1594,55 +2049,64 @@
         : `<span class="mono">${esc(r.pattern || '*')}</span>`;
       return `
         <tr data-rule-id="${esc(r.id)}">
-          <td><input type="checkbox" class="rule-enabled" ${r.enabled ? 'checked' : ''} aria-label="Enable ${esc(r.label)}" /></td>
+          <td><input type="checkbox" class="rule-enabled" ${r.enabled ? 'checked' : ''} aria-label="${esc(t('aria.enableItem').replace('{name}', r.label))}" /></td>
           <td><strong>${esc(r.label)}</strong></td>
           <td>${matchBadge}</td>
           <td>
-            <div class="segmented" role="group" aria-label="Source for ${esc(r.label)}">
-              <button type="button" class="seg-btn rule-src ${!isRemote ? 'is-account' : ''}" data-src="account">${esc(t('mode.account'))}</button>
-              <button type="button" class="seg-btn rule-src ${isRemote ? 'is-remote' : ''}" data-src="remote">${esc(t('mode.remote'))}</button>
+            <div class="segmented" role="group" aria-label="${esc(t('aria.sourceFor').replace('{name}', r.label))}">
+              <button type="button" class="seg-btn rule-src ${!isRemote ? 'is-account' : ''}" data-src="account" aria-pressed="${String(!isRemote)}">${esc(t('mode.account'))}</button>
+              <button type="button" class="seg-btn rule-src ${isRemote ? 'is-remote' : ''}" data-src="remote" aria-pressed="${String(isRemote)}">${esc(t('mode.remote'))}</button>
             </div>
           </td>
           <td>
-            <select class="rule-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="Target model for ${esc(r.label)}">
+            <select class="rule-model ${isRemote ? 'select-remote-active' : ''}" ${!isRemote ? 'disabled' : ''} aria-label="${esc(t('aria.targetModelFor').replace('{name}', r.label))}">
               ${modelOptionsHtml(r.targetModelId || '', t('select.autoMount'))}
             </select>
           </td>
-          <td><button type="button" class="btn-icon rule-del" title="${esc(t('action.remove'))}">&times;</button></td>
+          <td><button type="button" class="btn-icon rule-del" title="${esc(t('action.remove'))}" aria-label="${esc(t('aria.removeItem').replace('{name}', r.label))}">&times;</button></td>
         </tr>`;
     }).join('');
 
     tbody.querySelectorAll('tr[data-rule-id]').forEach((row) => {
       const id = row.dataset.ruleId;
-      const rule = () => config.rules.find((r) => r.id === id);
 
       row.querySelector('.rule-enabled').addEventListener('change', async (e) => {
-        const next = structuredClone(config);
-        const target = next.rules.find((r) => r.id === id);
-        target.enabled = e.target.checked;
-        try { await saveConfig(next); }
-        catch (err) { showToast(err.message); renderRules(); }
+        const checked = e.target.checked;
+        try {
+          await updateConfig((next) => {
+            const target = next.rules.find((r) => r.id === id);
+            if (!target) return false;
+            target.enabled = checked;
+            return true;
+          }, t('toast.saved'), () => renderRules());
+        } catch (err) {
+          showToast(err.message, true);
+        }
       });
 
       row.querySelectorAll('.rule-src').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const src = btn.dataset.src;
-          const r = rule();
-          if (src === 'remote' && !config.models.some((m) => m.enabled)) {
-            showToast(t('toast.syncFirst'));
+          const r = config?.rules?.find((item) => item.id === id);
+          if (!r) return;
+          if (src === 'remote' && !(config.models || []).some((m) => m.enabled)) {
+            showToast(t('toast.syncFirst'), true);
             return;
           }
           const targetModelId = src === 'remote' ? (r.targetModelId || '') : null;
           try {
-            config = await api(`/api/rules/${encodeURIComponent(id)}/target`, {
-              method: 'POST',
-              body: JSON.stringify({ target: src, targetModelId }),
+            await enqueueConfigOp(async () => {
+              config = await api(`/api/rules/${encodeURIComponent(id)}/target`, {
+                method: 'POST',
+                body: JSON.stringify({ target: src, targetModelId }),
+              });
+              renderRules();
+              await refreshNativeModels(true);
+              showToast(`${r.label} → ${src === 'remote' ? t('mode.remote') : t('mode.account')}`);
             });
-            renderRules();
-            await refreshNativeModels(true);
-            showToast(`${r.label} → ${src === 'remote' ? t('mode.remote') : t('mode.account')}`);
           } catch (err) {
-            showToast(err.message);
+            showToast(err.message, true);
+            renderRules();
           }
         });
       });
@@ -1650,23 +2114,46 @@
       row.querySelector('.rule-model').addEventListener('change', async (e) => {
         const val = e.target.value;
         try {
-          config = await api(`/api/rules/${encodeURIComponent(id)}/target`, {
-            method: 'POST',
-            body: JSON.stringify({ target: 'remote', targetModelId: val }),
+          await enqueueConfigOp(async () => {
+            config = await api(`/api/rules/${encodeURIComponent(id)}/target`, {
+              method: 'POST',
+              body: JSON.stringify({ target: 'remote', targetModelId: val }),
+            });
+            renderRules();
+            await refreshNativeModels(true);
+            showToast(t('toast.saved'));
           });
-          renderRules();
-          await refreshNativeModels(true);
-          showToast(t('toast.saved'));
         } catch (err) {
-          showToast(err.message);
+          showToast(err.message, true);
           renderRules();
         }
       });
 
       row.querySelector('.rule-del').addEventListener('click', async () => {
-        const next = structuredClone(config);
-        next.rules = next.rules.filter((r) => r.id !== id);
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const idx = (config?.rules || []).findIndex((r) => r.id === id);
+        if (idx < 0) return;
+        const removedRule = structuredClone(config.rules[idx]);
+        try {
+          await updateConfig((next) => {
+            const i = next.rules.findIndex((r) => r.id === id);
+            if (i < 0) return false;
+            next.rules.splice(i, 1);
+            return true;
+          }, '');
+          showToast(t('toast.ruleDeleted').replace('{name}', removedRule.label), {
+            actionLabel: t('common.undo'),
+            duration: 7000,
+            onAction: async () => {
+              try {
+                await updateConfig((next) => {
+                  if (next.rules.some((r) => r.id === removedRule.id)) return false;
+                  next.rules.splice(Math.min(idx, next.rules.length), 0, removedRule);
+                  return true;
+                }, t('toast.restored'));
+              } catch (err) { showToast(err.message, true); }
+            },
+          });
+        } catch (err) { showToast(err.message, true); }
       });
     });
 
@@ -1683,15 +2170,27 @@
   }
 
   async function syncRemoteById(id) {
-    const res = await api(`/api/remotes/${encodeURIComponent(id)}/sync`, { method: 'POST' });
-    remoteStatusMap[id] = { state: 'ok', modelCount: res.total };
-    config = res.config;
-    renderAll();
-    await refreshNativeModels(true);
-    const reenabledPart = res.reenabled ? `, ↻${res.reenabled}` : '';
-    const updatedPart = res.updated ? `, ~${res.updated}` : '';
-    const disabledPart = res.disabled ? `, -${res.disabled}` : '';
-    showToast(`Synced ${res.total} model(s) (+${res.added}${reenabledPart}${updatedPart}${disabledPart})`);
+    if (remoteSyncBusy.has(id)) return;
+    remoteSyncBusy.add(id);
+    renderRemotes();
+    try {
+      const res = await enqueueConfigOp(async () => {
+        const syncRes = await api(`/api/remotes/${encodeURIComponent(id)}/sync`, { method: 'POST' });
+        remoteStatusMap[id] = { state: 'ok', modelCount: syncRes.total };
+        config = syncRes.config;
+        return syncRes;
+      });
+      renderAll();
+      await refreshNativeModels(true);
+      const diffParts = [`+${res.added}`];
+      if (res.reenabled) diffParts.push(`↻${res.reenabled}`);
+      if (res.updated) diffParts.push(`~${res.updated}`);
+      if (res.disabled) diffParts.push(`-${res.disabled}`);
+      showToast(t('toast.syncedModels').replace('{total}', String(res.total)).replace('{diff}', diffParts.join(', ')));
+    } finally {
+      remoteSyncBusy.delete(id);
+      renderRemotes();
+    }
   }
 
   function renderRemotes() {
@@ -1705,7 +2204,10 @@
 
     list.innerHTML = remotes.map((rem) => {
       const count = (config.models || []).filter((m) => m.remoteId === rem.id && m.enabled).length;
+      const countText = count === 1 ? t('prov.modelCountOne') : t('prov.modelCountMany').replace('{n}', String(count));
       const isEditing = expandedRemoteEdits.has(rem.id);
+      const isSyncing = remoteSyncBusy.has(rem.id);
+      const isTesting = remoteTestBusy.has(rem.id);
       const st = remoteStatusMap[rem.id];
       const statusBadge = st?.state === 'ok'
         ? `<span class="badge badge-ok">${esc(t('prov.connected'))}</span>`
@@ -1720,28 +2222,28 @@
             <div class="remote-meta">
               <div>
                 <strong>${esc(rem.name)}</strong>
-                <span class="mono badge badge-neutral">${count} models</span>
+                <span class="mono badge badge-neutral">${esc(countText)}</span>
                 ${statusBadge}
               </div>
               <div class="remote-url mono">${esc(rem.baseUrl)}</div>
             </div>
             <div class="inline-actions">
-              <button type="button" class="btn btn-primary btn-sm rem-sync">${esc(t('prov.sync'))}</button>
-              <button type="button" class="btn btn-secondary btn-sm rem-test">${esc(t('action.test'))}</button>
+              <button type="button" class="btn btn-primary btn-sm rem-sync" ${isSyncing ? 'disabled aria-busy="true"' : ''}>${esc(isSyncing ? t('prov.syncing') : t('prov.sync'))}</button>
+              <button type="button" class="btn btn-secondary btn-sm rem-test" ${isTesting ? 'disabled aria-busy="true"' : ''}>${esc(isTesting ? t('prov.checking') : t('action.test'))}</button>
               <button type="button" class="btn btn-ghost btn-sm rem-toggle-edit">${esc(isEditing ? t('action.done') : t('action.edit'))}</button>
             </div>
           </div>
           <div class="remote-edit-drawer ${isEditing ? '' : 'hidden'}">
-            <input type="text" class="rem-edit-name" value="${esc(rem.name)}" placeholder="Display Name" aria-label="Display Name" />
-            <input type="url" class="rem-edit-url mono" value="${esc(rem.baseUrl)}" placeholder="http://127.0.0.1:8317/v1beta" aria-label="Server URL" />
-            <select class="rem-edit-auth" aria-label="Auth Header">
+            <input type="text" class="rem-edit-name" value="${esc(rem.name)}" placeholder="${esc(t('prov.f.name'))}" aria-label="${esc(t('prov.f.name'))}" />
+            <input type="url" class="rem-edit-url mono" value="${esc(rem.baseUrl)}" placeholder="http://127.0.0.1:8317/v1beta" aria-label="${esc(t('prov.f.url'))}" />
+            <select class="rem-edit-auth" aria-label="${esc(t('prov.f.auth'))}">
               <option value="goog_api_key"${rem.authStyle !== 'bearer' ? ' selected' : ''}>x-goog-api-key</option>
               <option value="bearer"${rem.authStyle === 'bearer' ? ' selected' : ''}>Authorization: Bearer</option>
             </select>
-            <input type="password" class="rem-edit-key mono" value="${esc(rem.apiKey)}" placeholder="API key" aria-label="API Key" />
+            <input type="password" class="rem-edit-key mono" value="${esc(rem.apiKey)}" placeholder="${esc(t('ph.apiKey'))}" aria-label="${esc(t('prov.f.key'))}" />
             <div class="inline-actions">
               <button type="button" class="btn btn-primary btn-sm rem-save">${esc(t('action.save'))}</button>
-              <button type="button" class="btn btn-ghost btn-sm rem-del">${esc(t('action.remove'))}</button>
+              <button type="button" class="btn btn-danger-ghost btn-sm rem-del">${esc(t('action.remove'))}</button>
             </div>
           </div>
         </div>`;
@@ -1756,22 +2258,40 @@
       });
 
       card.querySelector('.rem-save').addEventListener('click', async () => {
-        const next = structuredClone(config);
-        const rem = next.remotes.find((r) => r.id === id);
-        rem.name = card.querySelector('.rem-edit-name').value.trim() || rem.name;
-        rem.baseUrl = card.querySelector('.rem-edit-url').value.trim();
-        rem.authStyle = card.querySelector('.rem-edit-auth').value;
-        rem.apiKey = card.querySelector('.rem-edit-key').value.trim();
-        const hadModels = next.models.some((m) => m.remoteId === id);
-        expandedRemoteEdits.delete(id);
+        const nameVal = card.querySelector('.rem-edit-name').value.trim();
+        const urlVal = card.querySelector('.rem-edit-url').value.trim();
+        const authVal = card.querySelector('.rem-edit-auth').value;
+        const keyVal = card.querySelector('.rem-edit-key').value.trim();
+        let savedName = '';
+        let hadModels = true;
+        let savedUrl = '';
         try {
-          await saveConfig(next, `${t('toast.saved')} ${rem.name}`);
-          if (!hadModels && rem.baseUrl) await syncRemoteById(id);
-          else if (rem.baseUrl) probeSingleRemote(id);
-        } catch (err) { showToast(err.message); }
+          const saved = await updateConfig(
+            (next) => {
+              const rem = next.remotes.find((r) => r.id === id);
+              if (!rem) return false;
+              rem.name = nameVal || rem.name;
+              rem.baseUrl = urlVal;
+              rem.authStyle = authVal;
+              rem.apiKey = keyVal;
+              savedName = rem.name;
+              savedUrl = rem.baseUrl;
+              hadModels = next.models.some((m) => m.remoteId === id);
+              return true;
+            },
+            () => `${t('toast.saved')} ${savedName}`,
+            null,
+            () => { expandedRemoteEdits.delete(id); },
+          );
+          if (!saved) return;
+          if (!hadModels && savedUrl) await syncRemoteById(id);
+          else if (savedUrl) probeSingleRemote(id);
+        } catch (err) { showToast(err.message, true); }
       });
 
       card.querySelector('.rem-test').addEventListener('click', async () => {
+        if (remoteTestBusy.has(id)) return;
+        remoteTestBusy.add(id);
         remoteStatusMap[id] = { state: 'checking' };
         renderRemotes();
         try {
@@ -1779,40 +2299,64 @@
           remoteStatusMap[id] = res.ok
             ? { state: 'ok', modelCount: res.modelCount }
             : { state: 'offline', error: res.error };
-          renderRemotes();
           renderSetupGuide();
-          showToast(res.ok ? `Connected (${res.modelCount} models)` : `Failed: ${res.error}`);
+          showToast(
+            res.ok
+              ? t('toast.remoteConnected').replace('{n}', String(res.modelCount))
+              : t('toast.remoteFailed').replace('{err}', res.error),
+            !res.ok,
+          );
         } catch (err) {
           remoteStatusMap[id] = { state: 'offline', error: err.message };
+          showToast(err.message, true);
+        } finally {
+          remoteTestBusy.delete(id);
           renderRemotes();
-          showToast(err.message);
         }
       });
 
       card.querySelector('.rem-sync').addEventListener('click', async () => {
-        try { await syncRemoteById(id); } catch (err) { showToast(err.message); }
+        try { await syncRemoteById(id); } catch (err) { showToast(err.message, true); }
       });
 
       card.querySelector('.rem-del').addEventListener('click', async () => {
-        const next = structuredClone(config);
-        const removedIds = new Set(next.models.filter((m) => m.remoteId === id).map((m) => m.id));
-        next.remotes = next.remotes.filter((r) => r.id !== id);
-        next.models = next.models.filter((m) => m.remoteId !== id);
-        const hasAnyEnabled = next.models.some((m) => m.enabled);
-        for (const m of next.models) {
-          if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
-            m.fallbackModels = m.fallbackModels.filter((fid) => !removedIds.has(fid));
-          }
-        }
-        for (const r of next.rules) {
-          if (r.targetModelId && removedIds.has(r.targetModelId)) {
-            r.targetModelId = null;
-            if (!hasAnyEnabled) r.target = 'account';
-          }
-        }
-        delete remoteStatusMap[id];
-        expandedRemoteEdits.delete(id);
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const rem = (config?.remotes || []).find((r) => r.id === id);
+        if (!rem) return;
+        const modelCount = (config?.models || []).filter((m) => m.remoteId === id).length;
+        const ok = await confirmAction({
+          title: t('confirm.deleteRemoteTitle'),
+          body: t('confirm.deleteRemoteBody').replace('{name}', rem.name).replace('{n}', String(modelCount)),
+          confirmLabel: t('action.remove'),
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await updateConfig(
+            (next) => {
+              const removedIds = new Set(next.models.filter((m) => m.remoteId === id).map((m) => m.id));
+              next.remotes = next.remotes.filter((r) => r.id !== id);
+              next.models = next.models.filter((m) => m.remoteId !== id);
+              const hasAnyEnabled = next.models.some((m) => m.enabled);
+              for (const m of next.models) {
+                if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
+                  m.fallbackModels = m.fallbackModels.filter((fid) => !removedIds.has(fid));
+                }
+              }
+              for (const r of next.rules) {
+                if (r.targetModelId && removedIds.has(r.targetModelId)) {
+                  r.targetModelId = null;
+                  if (!hasAnyEnabled) r.target = 'account';
+                }
+              }
+            },
+            t('toast.saved'),
+            null,
+            () => {
+              delete remoteStatusMap[id];
+              expandedRemoteEdits.delete(id);
+            },
+          );
+        } catch (err) { showToast(err.message, true); }
       });
     });
 
@@ -1919,14 +2463,21 @@
     const hint = $('global-ctx-mode-hint');
 
     if (badge) {
-      badge.textContent = cap ? fmtTokenShort(cap) : t('globalCtx.unlimited');
-      badge.className = `badge mono ${cap ? 'badge-ok' : 'badge-neutral'}`;
+      if (!cap) {
+        badge.textContent = t('globalCtx.unlimited');
+        badge.className = 'badge badge-neutral mono';
+      } else {
+        const capText = fmtTokenShort(cap);
+        badge.textContent = t(mode === 'soft_default' ? 'globalCtx.badgeSoft' : 'globalCtx.badgeHard').replace('{cap}', capText);
+        badge.className = 'badge badge-ok mono';
+      }
     }
     if (slider) {
       slider.value = String(nearestGlobalCtxNotchIndex(cap));
     }
     if (numInput && document.activeElement !== numInput) {
       numInput.value = cap ? String(cap) : '';
+      numInput.removeAttribute('aria-invalid');
     }
     if (resetBtn) {
       resetBtn.disabled = !cap;
@@ -1935,10 +2486,12 @@
       const val = Number(btn.dataset.ctxVal) || 0;
       const active = cap ? val === cap : val === 0;
       btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
     document.querySelectorAll('.ctx-mode-btn').forEach((btn) => {
       const isActive = btn.dataset.ctxMode === mode;
       btn.classList.toggle('is-remote', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
       btn.disabled = !cap;
     });
     if (modeRow) {
@@ -2082,23 +2635,24 @@
         : '';
       return `
         <tr data-model-id="${esc(m.id)}">
-          <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''} aria-label="Enable ${esc(m.displayName)}" /></td>
+          <td><input type="checkbox" class="m-enabled" ${m.enabled ? 'checked' : ''} aria-label="${esc(t('aria.enableItem').replace('{name}', m.displayName))}" /></td>
           <td>
             <div>
               <strong>${esc(m.displayName)}</strong>
-              ${isBgModel(m.upstreamModel) ? '<span class="badge badge-neutral" style="margin-left:6px">bg</span>' : ''}
-              ${!m.enabled && m.disabledReason === 'sync' ? `<span class="badge badge-warn" style="margin-left:6px" title="${esc(t('ext.autoDisabledTip'))}">${esc(t('ext.autoDisabled'))}</span>` : ''}
+              ${isBgModel(m.upstreamModel) ? `<span class="badge badge-neutral inline-tag">${esc(t('chip.bg'))}</span>` : ''}
+              ${!m.enabled && m.disabledReason === 'sync' ? `<span class="badge badge-warn inline-tag" title="${esc(t('ext.autoDisabledTip'))}">${esc(t('ext.autoDisabled'))}</span>` : ''}
             </div>
             <div class="model-sub mono"><span>${esc(m.remoteId)} / ${esc(m.upstreamModel)}</span>${roleChips}</div>
           </td>
           <td>
             <div class="token-limits-cell">
               <div class="token-inputs">
-                <input type="number" class="m-ctx mono" min="${MIN_CONTEXT_WINDOW}" max="${MAX_CONTEXT_WINDOW}" step="1" list="context-window-presets" value="${cw}" title="${esc(t('ext.ctxTip'))}" aria-label="Context window for ${esc(m.displayName)}" />
+                <input type="number" class="m-ctx mono" min="${MIN_CONTEXT_WINDOW}" max="${MAX_CONTEXT_WINDOW}" step="1" list="context-window-presets" value="${cw}" title="${esc(t('ext.ctxTip'))}" aria-label="${esc(t('aria.ctxFor').replace('{name}', m.displayName))}" />
                 <span class="token-sep">/</span>
-                <input type="number" class="m-out mono" min="${MIN_MAX_OUTPUT_TOKENS}" max="${MAX_MAX_OUTPUT_TOKENS}" step="1" list="max-output-presets" value="${out}" title="${esc(t('ext.outTip'))}" aria-label="Max output tokens for ${esc(m.displayName)}" />
+                <input type="number" class="m-out mono" min="${MIN_MAX_OUTPUT_TOKENS}" max="${MAX_MAX_OUTPUT_TOKENS}" step="1" list="max-output-presets" value="${out}" title="${esc(t('ext.outTip'))}" aria-label="${esc(t('aria.outFor').replace('{name}', m.displayName))}" />
                 ${resetBtn}
               </div>
+              <div class="token-err hidden" role="alert"></div>
               <div class="token-meta mono">
                 <span>${esc(fmtTokenShort(cw))} → ${esc(usableLabel)}</span>
                 ${capChip}${presetChip}${customChip}
@@ -2112,10 +2666,10 @@
             </label>
           </td>
           <td>
-            <select class="m-fb" aria-label="Backup for ${esc(m.displayName)}">${buildBackupOptions(validFb, m.id)}</select>
+            <select class="m-fb" aria-label="${esc(t('aria.backupFor').replace('{name}', m.displayName))}">${buildBackupOptions(validFb, m.id)}</select>
           </td>
           <td>
-            <button type="button" class="btn-icon m-del" title="${esc(t('action.remove'))}">&times;</button>
+            <button type="button" class="btn-icon m-del" title="${esc(t('action.remove'))}" aria-label="${esc(t('aria.removeItem').replace('{name}', m.displayName))}">&times;</button>
           </td>
         </tr>`;
     }).join('');
@@ -2123,84 +2677,151 @@
     tbody.querySelectorAll('tr[data-model-id]').forEach((row) => {
       const id = row.dataset.modelId;
       row.querySelector('.m-enabled').addEventListener('change', async (e) => {
-        const next = structuredClone(config);
-        const model = next.models.find((m) => m.id === id);
-        if (model) {
-          model.enabled = e.target.checked;
-          if (e.target.checked) {
-            delete model.disabledReason;
-          } else {
-            model.disabledReason = 'user';
-          }
-        }
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const checked = e.target.checked;
+        try {
+          await updateConfig((next) => {
+            const model = next.models.find((m) => m.id === id);
+            if (!model) return false;
+            model.enabled = checked;
+            if (checked) delete model.disabledReason;
+            else model.disabledReason = 'user';
+            return true;
+          }, t('toast.saved'), () => renderExternalModels());
+        } catch (err) { showToast(err.message, true); }
       });
 
       const ctxInput = row.querySelector('.m-ctx');
       const outInput = row.querySelector('.m-out');
+      const errEl = row.querySelector('.token-err');
+      const clearTokErr = () => {
+        ctxInput.removeAttribute('aria-invalid');
+        outInput.removeAttribute('aria-invalid');
+        if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+      };
+      ctxInput.addEventListener('input', clearTokErr);
+      outInput.addEventListener('input', clearTokErr);
       const commitTokenLimits = async () => {
-        const current = config.models.find((m) => m.id === id);
+        const current = config?.models?.find((m) => m.id === id);
         if (!current) return;
         const cwVal = Math.round(Number(ctxInput.value));
         const outVal = Math.round(Number(outInput.value));
-        if (
-          !Number.isFinite(cwVal) || cwVal < MIN_CONTEXT_WINDOW || cwVal > MAX_CONTEXT_WINDOW
-          || !Number.isFinite(outVal) || outVal < MIN_MAX_OUTPUT_TOKENS || outVal > MAX_MAX_OUTPUT_TOKENS
-        ) {
-          ctxInput.value = String(current.contextWindow || 200000);
-          outInput.value = String(current.maxOutputTokens || 65536);
-          showToast(t('toast.tokensInvalid'));
+        const cwInvalid = !Number.isFinite(cwVal) || cwVal < MIN_CONTEXT_WINDOW || cwVal > MAX_CONTEXT_WINDOW;
+        const outInvalid = !Number.isFinite(outVal) || outVal < MIN_MAX_OUTPUT_TOKENS || outVal > MAX_MAX_OUTPUT_TOKENS;
+        if (cwInvalid || outInvalid) {
+          ctxInput.setAttribute('aria-invalid', String(cwInvalid));
+          outInput.setAttribute('aria-invalid', String(outInvalid));
+          if (errEl) {
+            errEl.textContent = t('toast.tokensInvalid');
+            errEl.classList.remove('hidden');
+          }
+          showToast(t('toast.tokensInvalid'), true);
           return;
         }
+        clearTokErr();
         if (cwVal === current.contextWindow && outVal === current.maxOutputTokens) return;
-        const next = structuredClone(config);
-        const model = next.models.find((m) => m.id === id);
-        if (model) {
-          model.contextWindow = cwVal;
-          model.maxOutputTokens = outVal;
-          model.customTokenLimits = true;
-        }
-        try { await saveConfig(next, t('toast.tokensSaved')); } catch (err) { showToast(err.message); }
+        try {
+          await updateConfig((next) => {
+            const model = next.models.find((m) => m.id === id);
+            if (!model) return false;
+            model.contextWindow = cwVal;
+            model.maxOutputTokens = outVal;
+            model.customTokenLimits = true;
+            return true;
+          }, t('toast.tokensSaved'), () => renderExternalModels());
+        } catch (err) { showToast(err.message, true); }
       };
       ctxInput.addEventListener('change', commitTokenLimits);
       outInput.addEventListener('change', commitTokenLimits);
       row.querySelector('.m-tok-reset')?.addEventListener('click', async () => {
-        const next = structuredClone(config);
-        const model = next.models.find((m) => m.id === id);
-        if (model) model.customTokenLimits = false;
-        try { await saveConfig(next, t('toast.tokensReset')); } catch (err) { showToast(err.message); }
+        try {
+          await updateConfig((next) => {
+            const model = next.models.find((m) => m.id === id);
+            if (!model) return false;
+            model.customTokenLimits = false;
+            return true;
+          }, t('toast.tokensReset'), () => renderExternalModels());
+        } catch (err) { showToast(err.message, true); }
       });
 
       row.querySelector('.m-picker').addEventListener('change', async (e) => {
-        const next = structuredClone(config);
-        next.models.find((m) => m.id === id).showInPicker = e.target.checked;
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const checked = e.target.checked;
+        try {
+          await updateConfig((next) => {
+            const model = next.models.find((m) => m.id === id);
+            if (!model) return false;
+            model.showInPicker = checked;
+            return true;
+          }, t('toast.saved'), () => renderExternalModels());
+        } catch (err) { showToast(err.message, true); }
       });
 
       row.querySelector('.m-fb').addEventListener('change', async (e) => {
-        if (e.target.value === id) return;
-        const next = structuredClone(config);
-        const model = next.models.find((m) => m.id === id);
-        model.fallbackModels = e.target.value ? [e.target.value] : [];
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const val = e.target.value;
+        if (val === id) return;
+        try {
+          await updateConfig((next) => {
+            const model = next.models.find((m) => m.id === id);
+            if (!model) return false;
+            model.fallbackModels = val ? [val] : [];
+            return true;
+          }, t('toast.saved'), () => renderExternalModels());
+        } catch (err) { showToast(err.message, true); }
       });
 
       row.querySelector('.m-del').addEventListener('click', async () => {
-        const next = structuredClone(config);
-        next.models = next.models.filter((m) => m.id !== id);
-        const hasAnyEnabled = next.models.some((m) => m.enabled);
-        for (const m of next.models) {
-          if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
-            m.fallbackModels = m.fallbackModels.filter((fid) => fid !== id);
-          }
-        }
-        for (const r of next.rules) {
-          if (r.targetModelId === id) {
-            r.targetModelId = null;
-            if (!hasAnyEnabled) r.target = 'account';
-          }
-        }
-        try { await saveConfig(next); } catch (err) { showToast(err.message); }
+        const idx = (config?.models || []).findIndex((m) => m.id === id);
+        if (idx < 0) return;
+        const removedModel = structuredClone(config.models[idx]);
+        const fallbackRefs = (config.models || [])
+          .filter((m) => m.id !== id && Array.isArray(m.fallbackModels) && m.fallbackModels.includes(id))
+          .map((m) => ({ modelId: m.id, fallbacks: structuredClone(m.fallbackModels) }));
+        const ruleRefs = (config.rules || [])
+          .filter((r) => r.targetModelId === id)
+          .map((r) => ({ ruleId: r.id, target: r.target, targetModelId: r.targetModelId }));
+        try {
+          await updateConfig((next) => {
+            const i = next.models.findIndex((m) => m.id === id);
+            if (i < 0) return false;
+            next.models.splice(i, 1);
+            const hasAnyEnabled = next.models.some((m) => m.enabled);
+            for (const m of next.models) {
+              if (Array.isArray(m.fallbackModels) && m.fallbackModels.length) {
+                m.fallbackModels = m.fallbackModels.filter((fid) => fid !== id);
+              }
+            }
+            for (const r of next.rules) {
+              if (r.targetModelId === id) {
+                r.targetModelId = null;
+                if (!hasAnyEnabled) r.target = 'account';
+              }
+            }
+            return true;
+          }, '');
+          showToast(t('toast.modelDeleted').replace('{name}', removedModel.displayName), {
+            actionLabel: t('common.undo'),
+            duration: 7000,
+            onAction: async () => {
+              try {
+                await updateConfig((next) => {
+                  if (next.models.some((m) => m.id === removedModel.id)) return false;
+                  next.models.splice(Math.min(idx, next.models.length), 0, removedModel);
+                  for (const ref of fallbackRefs) {
+                    const m = next.models.find((x) => x.id === ref.modelId);
+                    if (m) m.fallbackModels = ref.fallbacks;
+                  }
+                  for (const ref of ruleRefs) {
+                    const r = next.rules.find((x) => x.id === ref.ruleId);
+                    if (r) {
+                      r.target = ref.target;
+                      r.targetModelId = ref.targetModelId;
+                    }
+                  }
+                  return true;
+                }, t('toast.restored'));
+              } catch (err) { showToast(err.message, true); }
+            },
+          });
+        } catch (err) { showToast(err.message, true); }
       });
     });
 
@@ -2211,10 +2832,12 @@
     try {
       const data = await api('/api/traffic');
       const s = data.stats || {};
-      $('kpi-total').textContent = s.totalRequests ?? 0;
+      lastTotalRequests = Number(s.totalRequests) || 0;
+      $('kpi-total').textContent = lastTotalRequests;
       $('kpi-remote').textContent = s.remoteRequests ?? 0;
       $('kpi-account').textContent = s.accountRequests ?? 0;
       $('kpi-failed').textContent = s.failedRequests ?? 0;
+      renderSetupGuide();
       if (s.detectedRoute) {
         const rb = $('route-badge');
         rb.textContent = s.detectedRoute;
@@ -2225,7 +2848,7 @@
 
       const events = data.events || [];
       const first = events[0];
-      const sig = `${lang}:${s.totalRequests ?? 0}:${events.length}:${first?.timestampMs ?? 0}:${first?.status ?? 0}:${first?.latencyMs ?? 0}`;
+      const sig = `${lang}:${lastTotalRequests}:${events.length}:${first?.id ?? 0}:${first?.status ?? 0}:${first?.latencyMs ?? 0}`;
       if (sig === lastTrafficSig) return;
       lastTrafficSig = sig;
 
@@ -2277,19 +2900,12 @@
       if (st.pid) parts.push(`PID ${st.pid}`);
       if (st.cdpPort) parts.push(`CDP :${st.cdpPort}`);
       if (st.cdpActive) {
-        parts.push(st.cdpTargets > 0 ? `${st.cdpTargets} window(s)` : 'tray');
+        parts.push(st.cdpTargets > 0 ? t('hook.windows').replace('{n}', String(st.cdpTargets)) : t('hook.tray'));
       }
       badge.title = parts.join(' · ');
     }
 
-    const launchBtn = $('btn-launch');
-    if (launchBtn) {
-      launchBtn.textContent = hs === 'unhooked' || hs === 'proxy_only'
-        ? t('action.hookNow')
-        : hs === 'hooked' || hs === 'hooking'
-          ? t('action.relaunch')
-          : t('action.launch');
-    }
+    syncLaunchButtons();
 
     const agySummary = $('st-agy-summary');
     if (agySummary) {
@@ -2302,9 +2918,9 @@
 
     const hookEl = $('st-hook-status');
     if (hookEl) {
-      const targetInfo = st.cdpTargets > 0 ? st.cdpTargets : 'tray';
+      const targetInfo = st.cdpTargets > 0 ? t('hook.windows').replace('{n}', String(st.cdpTargets)) : t('hook.tray');
       const cdpPart = st.cdpActive
-        ? ` · CDP :${st.cdpPort || '?'} (${targetInfo})`
+        ? ` · :${st.cdpPort || '?'} (${targetInfo})`
         : '';
       hookEl.textContent = `${t(`hook.detail.${hs}`)}${cdpPart}`;
     }
@@ -2386,23 +3002,22 @@
     return (hash >>> 0).toString(16);
   }
 
-  function copyCommandText(cmd) {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(cmd).then(() => showToast(t('toast.copied').replace('{cmd}', cmd))).catch(() => showToast(cmd));
-    } else {
-      showToast(cmd);
-    }
+  async function copyCommandText(cmd) {
+    const ok = await writeClipboard(cmd);
+    if (ok) showToast(t('toast.copied').replace('{cmd}', cmd));
+    else showToast(cmd);
   }
 
   function classifySshError(rawErr, host) {
     const raw = String(rawErr || '').trim();
     const low = raw.toLowerCase();
+    const qHost = shellQuote(host);
     if (!raw) return { text: t('ssh.unreachable'), copyCmd: null };
     if (low.includes('permission denied') || low.includes('publickey') || low.includes('authentication failed')) {
-      return { text: t('ssh.errAuth'), copyCmd: `ssh-copy-id ${host}` };
+      return { text: t('ssh.errAuth'), copyCmd: `ssh-copy-id ${qHost}` };
     }
     if (low.includes('host key') || low.includes('not trusted')) {
-      return { text: t('ssh.errHostKey'), copyCmd: `ssh ${host}` };
+      return { text: t('ssh.errHostKey'), copyCmd: `ssh ${qHost}` };
     }
     if (low.includes('could not resolve') || low.includes('name or service not known') || low.includes('no such host')) {
       return { text: t('ssh.errDns'), copyCmd: null };
@@ -2537,8 +3152,11 @@
     const currentHash = computeRemoteConfigHash(config);
     const localVer = latestUpdateStatus?.currentVersion || '';
 
-    // Auto-open disclosure once when WSL or SSH hosts are detected
-    if (!envDisclosureInitialized && discEl && (wslAvail || merged.length > 0 || wslNeedsManualShutdown)) {
+    // Auto-open disclosure once only when actively configured, warned, or SSH hosts exist
+    const wslActiveOrWarned = Boolean(
+      wslAvail && (wsl.mirroredEnabled || wsl.activeDistro || wslNeedsManualShutdown),
+    );
+    if (!envDisclosureInitialized && discEl && (wslActiveOrWarned || merged.length > 0)) {
       discEl.open = true;
       envDisclosureInitialized = true;
     }
@@ -2748,7 +3366,7 @@
         const menuHtml = busy
           ? ''
           : `<details class="env-menu">
-              <summary class="btn btn-icon" aria-label="More actions">&ctdot;</summary>
+              <summary class="btn btn-icon" aria-label="${esc(t('aria.moreActions').replace('{name}', host))}">&ctdot;</summary>
               <div class="env-menu-pop">${menuItems.join('')}</div>
             </details>`;
 
@@ -2889,7 +3507,15 @@
       restartLs = true;
     }
 
-    if (action === 'uninstall' && !window.confirm(t('ssh.confirmUninstall').replace('{host}', clean))) return;
+    if (action === 'uninstall') {
+      const ok = await confirmAction({
+        title: t('confirm.uninstallSshTitle'),
+        body: t('ssh.confirmUninstall').replace('{host}', clean),
+        confirmLabel: t('ssh.uninstall'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     if (![...(sshHostsState.hosts || []), ...sshCustomHosts].some((h) => h.host === clean)) {
       sshCustomHosts.unshift({ host: clean, source: 'custom' });
       saveCustomSshHosts();
@@ -2955,16 +3581,19 @@
 
   async function refreshLogs(reset = false) {
     if (!logsOpen) return;
+    const reqSeq = ++logsReqSeq;
+    const reqFilter = logSourceFilter;
     try {
-      const fullReload = reset || renderedLogFilter !== logSourceFilter || lastLogId === 0;
+      const fullReload = reset || renderedLogFilter !== reqFilter || lastLogId === 0;
       const sinceParam = !fullReload && lastLogId > 0 ? `&sinceId=${lastLogId}` : '';
-      const data = await api(`/api/logs?source=${encodeURIComponent(logSourceFilter)}${sinceParam}`);
+      const data = await api(`/api/logs?source=${encodeURIComponent(reqFilter)}${sinceParam}`);
+      if (reqSeq !== logsReqSeq || !logsOpen || reqFilter !== logSourceFilter) return;
       const incoming = data.entries || [];
       const el = $('logs-output');
       const stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
 
       if (fullReload) {
-        renderedLogFilter = logSourceFilter;
+        renderedLogFilter = reqFilter;
         latestLogEntries = incoming;
         lastLogId = incoming.length ? (incoming[incoming.length - 1].id || 0) : 0;
         if (!latestLogEntries.length) {
@@ -3021,7 +3650,7 @@
     latestUpdateStatus = st;
 
     const stateText = st.state === 'error'
-      ? (st.error || 'Error')
+      ? (st.error || t('update.st.error'))
       : (t(`update.st.${st.state}`) || st.state);
     const updSummary = $('upd-summary');
     if (updSummary) {
@@ -3044,7 +3673,7 @@
       const item = chkAutoUpdate.closest('.setting-toggle-item');
       if (item) {
         item.title = eligible ? '' : t('update.autoIneligible');
-        item.style.opacity = eligible ? '' : '0.6';
+        item.classList.toggle('is-ineligible', !eligible);
       }
     }
 
@@ -3074,28 +3703,18 @@
       banner.classList.remove('hidden');
       let bannerMsg;
       if (waitingIdle) {
-        bannerMsg = lang === 'vi'
-          ? `Đã tải xong agy-bridge v${st.latestVersion} — sẽ tự cài ngay khi hết lượt chat.`
-          : `Downloaded agy-bridge v${st.latestVersion} — will install automatically once chats finish.`;
+        bannerMsg = t('update.banner.waiting_idle').replace('{ver}', st.latestVersion);
       } else if (st.state === 'downloading') {
-        bannerMsg = lang === 'vi'
-          ? `Đang tải & kiểm tra SHA-256 cho agy-bridge v${st.latestVersion}...`
-          : `Downloading & verifying agy-bridge v${st.latestVersion}...`;
+        bannerMsg = t('update.banner.downloading').replace('{ver}', st.latestVersion);
       } else if (st.state === 'installing') {
-        bannerMsg = lang === 'vi'
-          ? `Đang cài đặt agy-bridge v${st.latestVersion} & khởi động lại...`
-          : `Installing agy-bridge v${st.latestVersion} & restarting...`;
+        bannerMsg = t('update.banner.installing').replace('{ver}', st.latestVersion);
       } else if (st.state === 'error' && st.error) {
-        bannerMsg = lang === 'vi'
-          ? `Cập nhật v${st.latestVersion} gặp lỗi: ${st.error}`
-          : `Update to v${st.latestVersion} failed: ${st.error}`;
+        bannerMsg = t('update.banner.error').replace('{ver}', st.latestVersion).replace('{err}', st.error);
       } else {
-        bannerMsg = lang === 'vi'
-          ? `Đã có agy-bridge v${st.latestVersion} (hiện tại: v${st.currentVersion}).`
-          : `agy-bridge v${st.latestVersion} is available (current: v${st.currentVersion}).`;
+        bannerMsg = t('update.banner.available').replace('{ver}', st.latestVersion).replace('{cur}', st.currentVersion);
       }
       $('update-banner-text').textContent = bannerMsg;
-      $('update-banner-link').href = st.releaseUrl || 'https://github.com/h2yq2a2g/agy-bridge/releases';
+      $('update-banner-link').href = safeHttpsUrl(st.releaseUrl, 'https://github.com/h2yq2a2g/agy-bridge/releases');
       const bannerBtn = $('btn-banner-update');
       bannerBtn.disabled = inFlight || !hasAsset;
       bannerBtn.textContent = btnLabel;
@@ -3311,11 +3930,25 @@
     }
     const opacity = wp.opacity ?? 22;
     const blur = wp.blurPx ?? 0;
+    const wpBadge = $('wp-summary-badge');
+    if (wpBadge) {
+      if (!hasImg) {
+        wpBadge.textContent = t('wp.noImage');
+        wpBadge.className = 'badge badge-neutral';
+      } else if (wp.enabled) {
+        wpBadge.textContent = `${t('wp.statusOn')} · ${opacity}%`;
+        wpBadge.className = 'badge badge-ok';
+      } else {
+        wpBadge.textContent = t('wp.statusOff');
+        wpBadge.className = 'badge badge-neutral';
+      }
+    }
     if ($('wp-opacity')) $('wp-opacity').value = opacity;
     if ($('wp-opacity-val')) $('wp-opacity-val').textContent = `${opacity}%`;
     if ($('wp-blur')) $('wp-blur').value = blur;
     if ($('wp-blur-val')) $('wp-blur-val').textContent = `${blur}px`;
     if ($('wp-relaunch-hint')) {
+      $('wp-relaunch-hint').textContent = relaunchHintText('wp.relaunchHint');
       $('wp-relaunch-hint').classList.toggle('hidden', !(wp.enabled && hasImg && agyRunning && !cdpActive));
     }
   }
@@ -3338,8 +3971,14 @@
       $('chk-mascot-enabled').checked = !!fx.mascotEnabled;
       $('chk-mascot-enabled').disabled = !hasMascot;
     }
-    if ($('chk-mascot-flip')) $('chk-mascot-flip').checked = !!fx.mascotFlipX;
-    if ($('chk-mascot-bounce')) $('chk-mascot-bounce').checked = fx.mascotReactTyping !== false;
+    if ($('chk-mascot-flip')) {
+      $('chk-mascot-flip').checked = !!fx.mascotFlipX;
+      $('chk-mascot-flip').disabled = !hasMascot;
+    }
+    if ($('chk-mascot-bounce')) {
+      $('chk-mascot-bounce').checked = fx.mascotReactTyping !== false;
+      $('chk-mascot-bounce').disabled = !hasMascot;
+    }
 
     const size = fx.mascotSizePx ?? 96;
     const posX = fx.mascotPosX ?? 88;
@@ -3364,8 +4003,23 @@
     if ($('fx-speed')) $('fx-speed').value = speed;
     if ($('fx-speed-val')) $('fx-speed-val').textContent = `${speed}%`;
 
+    const fxBadge = $('fx-summary-badge');
+    if (fxBadge) {
+      const parts = [];
+      if (fx.mascotEnabled && hasMascot) parts.push(t('fx.mascotBadge'));
+      if (preset !== 'native') parts.push(t(`fx.p.${preset}`));
+      if (parts.length) {
+        fxBadge.textContent = parts.join(' · ');
+        fxBadge.className = 'badge badge-ok';
+      } else {
+        fxBadge.textContent = t('set.advancedDefault');
+        fxBadge.className = 'badge badge-neutral';
+      }
+    }
+
     const activeNeedsCdp = (fx.mascotEnabled && hasMascot) || preset !== 'native';
     if ($('fx-relaunch-hint')) {
+      $('fx-relaunch-hint').textContent = relaunchHintText('fx.relaunchHint');
       $('fx-relaunch-hint').classList.toggle('hidden', !(activeNeedsCdp && agyRunning && !cdpActive));
     }
   }
@@ -3374,8 +4028,18 @@
     if (!config) return;
     if ($('chk-auto-update')) $('chk-auto-update').checked = config.autoUpdate !== false;
     if ($('chk-auto-hook')) $('chk-auto-hook').checked = config.autoHookAntigravity !== false;
-    if ($('chk-hook-aicode')) $('chk-hook-aicode').checked = !!config.hookAicodeEndpoint;
-    if ($('chk-hook-baicode-pred')) $('chk-hook-baicode-pred').checked = config.hookBaicodePredictionEndpoint !== false;
+    const hookAicode = config.hookAicodeEndpoint === true;
+    const hookBaicodePred = config.hookBaicodePredictionEndpoint !== false;
+    if ($('chk-hook-aicode')) $('chk-hook-aicode').checked = hookAicode;
+    if ($('chk-hook-baicode-pred')) $('chk-hook-baicode-pred').checked = hookBaicodePred;
+    const advBadge = $('advanced-summary-badge');
+    if (advBadge) {
+      const customCount = (hookAicode ? 1 : 0) + (!hookBaicodePred ? 1 : 0);
+      advBadge.className = customCount > 0 ? 'badge badge-warn' : 'badge badge-neutral';
+      advBadge.textContent = customCount > 0
+        ? t('set.advancedCustom').replace('{n}', String(customCount))
+        : t('set.advancedDefault');
+    }
     if ($('chk-auto-map')) $('chk-auto-map').checked = config.autoMapNative !== false;
     if ($('chk-group-thinking')) $('chk-group-thinking').checked = !!config.groupThinkingLevels;
     if ($('chk-hide-dups')) $('chk-hide-dups').checked = config.hideMappedDuplicatesInPicker !== false;
@@ -3397,7 +4061,7 @@
     ind.classList.add('is-ready');
   }
 
-  function switchTab(tabName) {
+  function switchTab(tabName, { syncHash = true, focusTab = false } = {}) {
     const aliases = { native: 'routing', external: 'providers', orchestrator: 'providers', traffic: 'activity', antigravity: 'settings' };
     const resolved = aliases[tabName] || tabName;
     const tab = document.querySelector(`.tab[data-tab="${resolved}"]`);
@@ -3407,7 +4071,12 @@
       const on = el === tab;
       el.classList.toggle('is-active', on);
       el.setAttribute('aria-selected', String(on));
+      el.setAttribute('tabindex', on ? '0' : '-1');
     });
+    if (focusTab) tab.focus();
+    if (syncHash && location.hash !== `#${resolved}`) {
+      history.replaceState(null, '', `#${resolved}`);
+    }
     syncTabIndicator();
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${activeTab}`));
     ['wp-preview-video', 'mascot-preview-video'].forEach((id) => {
@@ -3430,6 +4099,12 @@
   }
 
   // Event Wiring
+  $('toast-action')?.addEventListener('click', () => {
+    const handler = toastActionHandler;
+    hideToast();
+    if (handler) handler();
+  });
+
   document.querySelectorAll('.lang-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       lang = btn.dataset.lang;
@@ -3446,41 +4121,72 @@
     });
   });
 
-  document.querySelectorAll('.tab').forEach((tab) => {
+  const tabList = document.querySelector('[role="tablist"]');
+  const tabs = Array.from(document.querySelectorAll('.tab[role="tab"]'));
+  tabs.forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+  });
+  tabList?.addEventListener('keydown', (e) => {
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      switchTab(tabs[nextIdx].dataset.tab, { focusTab: true });
+    }
+  });
+  window.addEventListener('hashchange', () => {
+    if (location.hash) switchTab(location.hash.slice(1), { syncHash: false });
   });
   window.addEventListener('resize', syncTabIndicator);
 
   ['mode-remote', 'mode-account'].forEach((id) => {
     $(id).addEventListener('click', async () => {
       const mode = $(id).dataset.mode;
-      if (config?.masterMode === mode) return;
+      if (!config || config.masterMode === mode) return;
       try {
-        await api('/api/mode', { method: 'POST', body: JSON.stringify({ masterMode: mode }) });
-        config.masterMode = mode;
+        await enqueueConfigOp(async () => {
+          await api('/api/mode', { method: 'POST', body: JSON.stringify({ masterMode: mode }) });
+          if (config) config.masterMode = mode;
+        });
         renderHeader();
         renderCoverageBadge();
         renderMismatchCard();
         renderEnvironments();
         await refreshNativeModels(true);
-        showToast(`${mode === 'remote' ? t('mode.remote') : t('mode.account')}`);
-      } catch (err) { showToast(err.message); }
+        showToast(mode === 'remote' ? t('mode.remote') : t('mode.account'));
+      } catch (err) {
+        renderHeader();
+        showToast(err.message, true);
+      }
     });
   });
 
   $('btn-switch-remote')?.addEventListener('click', () => $('mode-remote').click());
 
   async function triggerLaunch() {
+    if (launchBusy) return;
+    launchBusy = true;
+    syncLaunchButtons();
     try {
       const res = await api('/api/antigravity/launch', { method: 'POST' });
       cdpActive = !!res.cdpActive;
       agyRunning = true;
       renderWallpaper();
       renderChatEffects();
-      showToast(`Launched ${res.executable}`);
+      showToast(t('toast.launched').replace('{exe}', res.executable));
       setTimeout(refreshAntigravity, 1200);
       setTimeout(refreshAntigravity, 3500);
-    } catch (err) { showToast(err.message); }
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      launchBusy = false;
+      syncLaunchButtons();
+    }
   }
   $('btn-launch').addEventListener('click', triggerLaunch);
   $('btn-step-launch').addEventListener('click', triggerLaunch);
@@ -3488,7 +4194,13 @@
 
   async function triggerEnableWslMirrored() {
     if (wslEnabling) return;
-    if (!window.confirm(t('confirm.wslMirrored'))) return;
+    const ok = await confirmAction({
+      title: t('confirm.wslTitle'),
+      body: t('confirm.wslMirrored'),
+      confirmLabel: t('action.enableWslMirrored'),
+      danger: false,
+    });
+    if (!ok) return;
     wslEnabling = true;
     updateWslBanner();
     renderEnvironments();
@@ -3601,6 +4313,11 @@
     localStorage.setItem('agy_bridge_setup_dismissed', '1');
     renderSetupGuide();
   });
+  $('btn-show-setup')?.addEventListener('click', () => {
+    setupDismissed = false;
+    localStorage.removeItem('agy_bridge_setup_dismissed');
+    renderSetupGuide();
+  });
   $('btn-step-provider').addEventListener('click', () => {
     switchTab('providers');
     const first = (config?.remotes || [])[0];
@@ -3612,18 +4329,41 @@
     }
   });
   $('btn-step-models').addEventListener('click', async () => {
+    if (stepModelsBusy) return;
     const first = (config?.remotes || []).find((r) => r.baseUrl && r.baseUrl.trim());
     if (!first) {
       switchTab('providers');
       return;
     }
-    try { await syncRemoteById(first.id); } catch (err) { showToast(err.message); }
+    stepModelsBusy = true;
+    const btn = $('btn-step-models');
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = t('prov.syncing');
+    }
+    try {
+      await syncRemoteById(first.id);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      stepModelsBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.setAttribute('aria-busy', 'false');
+        btn.textContent = t('setup.s2.btn');
+      }
+    }
   });
 
   document.querySelectorAll('.native-cat-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       nativeCategory = btn.dataset.cat;
-      document.querySelectorAll('.native-cat-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
+      document.querySelectorAll('.native-cat-btn').forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle('is-remote', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
       renderNativeTable();
       renderAgentRolesCard();
     });
@@ -3636,19 +4376,21 @@
     $(id)?.addEventListener('change', async (e) => {
       const modelId = e.target.value;
       if (!modelId) return;
-      const next = structuredClone(config);
-      const model = next.models.find((m) => m.id === modelId);
-      if (model) {
-        model.nativeRoles = model.nativeRoles || [];
-        if (!model.nativeRoles.includes(role)) model.nativeRoles.push(role);
-      }
-      try { await saveConfig(next); } catch (err) { showToast(err.message); }
+      try {
+        await updateConfig((next) => {
+          const model = next.models.find((m) => m.id === modelId);
+          if (!model) return false;
+          model.nativeRoles = model.nativeRoles || [];
+          if (!model.nativeRoles.includes(role)) model.nativeRoles.push(role);
+          return true;
+        }, t('toast.saved'), () => renderAgentRolesCard());
+      } catch (err) { showToast(err.message, true); }
     });
   });
 
   $('native-filter').addEventListener('input', renderNativeTable);
 
-  $('btn-reset-routing')?.addEventListener('click', () => resetRoutingPreset().catch((e) => showToast(e.message)));
+  $('btn-reset-routing')?.addEventListener('click', () => resetRoutingPreset().catch((e) => showToast(e.message, true)));
   $('btn-auto-all-remote')?.addEventListener('click', () => enableAllRemoteAuto());
   $('routing-hidden-badge')?.addEventListener('click', () => {
     const allBtn = document.querySelector('.native-cat-btn[data-cat="all"]');
@@ -3660,57 +4402,67 @@
   });
 
   $('chk-auto-update')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.autoUpdate = e.target.checked;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const checked = e.target.checked;
+    try {
+      await updateConfig((next) => { next.autoUpdate = checked; }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('chk-auto-hook')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.autoHookAntigravity = e.target.checked;
+    const checked = e.target.checked;
     try {
-      await saveConfig(next);
+      await updateConfig((next) => { next.autoHookAntigravity = checked; }, t('toast.saved'), () => renderSettings());
       setTimeout(refreshAntigravity, 600);
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
   });
   $('chk-hook-aicode')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.hookAicodeEndpoint = e.target.checked;
+    const checked = e.target.checked;
     try {
-      await saveConfig(next);
-      showToast(t('toast.relaunchHint') || 'Saved. Relaunch Antigravity to apply.');
-    } catch (err) { showToast(err.message); }
+      await updateConfig(
+        (next) => { next.hookAicodeEndpoint = checked; },
+        () => relaunchHintText('toast.relaunchHint'),
+        () => renderSettings(),
+      );
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
   $('chk-hook-baicode-pred')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.hookBaicodePredictionEndpoint = e.target.checked;
+    const checked = e.target.checked;
     try {
-      await saveConfig(next);
-      showToast(t('toast.relaunchHint') || 'Saved. Relaunch Antigravity to apply.');
-    } catch (err) { showToast(err.message); }
+      await updateConfig(
+        (next) => { next.hookBaicodePredictionEndpoint = checked; },
+        () => relaunchHintText('toast.relaunchHint'),
+        () => renderSettings(),
+      );
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
   $('chk-auto-map').addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.autoMapNative = e.target.checked;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const checked = e.target.checked;
+    try {
+      await updateConfig((next) => { next.autoMapNative = checked; }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
   $('chk-hide-bg').addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.hideBackgroundInPicker = e.target.checked;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const checked = e.target.checked;
+    try {
+      await updateConfig((next) => { next.hideBackgroundInPicker = checked; }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
   $('chk-hide-dups').addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.hideMappedDuplicatesInPicker = e.target.checked;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const checked = e.target.checked;
+    try {
+      await updateConfig((next) => { next.hideMappedDuplicatesInPicker = checked; }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
   $('chk-mirror-remote')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.mirrorRemoteCatalog = e.target.checked;
+    const checked = e.target.checked;
     try {
-      await saveConfig(next);
+      await updateConfig((next) => { next.mirrorRemoteCatalog = checked; }, t('toast.saved'), () => renderSettings());
       await refreshNativeModels(true);
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-add-rule').addEventListener('click', () => $('new-rule-form').classList.toggle('hidden'));
@@ -3720,72 +4472,83 @@
   });
   $('new-rule-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const next = structuredClone(config);
     const kind = $('nr-kind').value;
     const target = $('nr-target').value;
     const targetModelId = $('nr-model').value || null;
-    next.rules.unshift({
-      id: `rule-${Date.now()}`,
-      label: $('nr-label').value.trim(),
-      enabled: true,
-      kind,
-      pattern: kind === 'web_search' ? '' : $('nr-pattern').value.trim(),
-      target,
-      targetModelId: target === 'remote' ? targetModelId : null,
-    });
+    const label = $('nr-label').value.trim();
+    const pattern = kind === 'web_search' ? '' : $('nr-pattern').value.trim();
     try {
-      await saveConfig(next);
+      await updateConfig((next) => {
+        next.rules.unshift({
+          id: `rule-${Date.now()}`,
+          label,
+          enabled: true,
+          kind,
+          pattern,
+          target,
+          targetModelId: target === 'remote' ? targetModelId : null,
+        });
+      });
       $('new-rule-form').reset();
       $('nr-pattern-wrap').classList.remove('hidden');
       $('new-rule-form').classList.add('hidden');
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-add-remote').addEventListener('click', () => $('new-remote-form').classList.toggle('hidden'));
   $('btn-cancel-remote').addEventListener('click', () => $('new-remote-form').classList.add('hidden'));
   $('new-remote-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const next = structuredClone(config);
     const name = $('rem-name').value.trim();
-    const newRemoteId = slugifyRemoteId(name, next.remotes);
-    next.remotes.push({
-      id: newRemoteId,
-      name,
-      enabled: true,
-      baseUrl: $('rem-url').value.trim(),
-      authStyle: $('rem-auth').value,
-      apiKey: $('rem-key').value.trim(),
-      customHeaders: {},
-    });
+    const baseUrl = $('rem-url').value.trim();
+    const authStyle = $('rem-auth').value;
+    const apiKey = $('rem-key').value.trim();
+    let newRemoteId = '';
     try {
-      await saveConfig(next);
+      await updateConfig((next) => {
+        newRemoteId = slugifyRemoteId(name, next.remotes);
+        next.remotes.push({
+          id: newRemoteId,
+          name,
+          enabled: true,
+          baseUrl,
+          authStyle,
+          apiKey,
+          customHeaders: {},
+        });
+      });
       $('new-remote-form').reset();
       $('new-remote-form').classList.add('hidden');
-      try { await syncRemoteById(newRemoteId); } catch { probeSingleRemote(newRemoteId); }
-    } catch (err) { showToast(err.message); }
+      if (newRemoteId) {
+        try { await syncRemoteById(newRemoteId); } catch { probeSingleRemote(newRemoteId); }
+      }
+    } catch (err) { showToast(err.message, true); }
   });
 
   async function setVisibleModelsEnabled(enabled) {
     const ids = new Set(visibleExternalModels().map((m) => m.id));
     if (!ids.size) return;
-    const next = structuredClone(config);
-    for (const m of next.models) {
-      if (ids.has(m.id)) {
-        m.enabled = enabled;
-        if (enabled) {
-          delete m.disabledReason;
-        } else {
-          m.disabledReason = 'user';
+    try {
+      await updateConfig((next) => {
+        for (const m of next.models) {
+          if (ids.has(m.id)) {
+            m.enabled = enabled;
+            if (enabled) delete m.disabledReason;
+            else m.disabledReason = 'user';
+          }
         }
-      }
-    }
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+      }, t('toast.saved'), () => renderExternalModels());
+    } catch (err) { showToast(err.message, true); }
   }
 
   document.querySelectorAll('.ext-state-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       extStateFilter = btn.dataset.state;
-      document.querySelectorAll('.ext-state-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
+      document.querySelectorAll('.ext-state-btn').forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle('is-remote', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
       renderExternalModels();
     });
   });
@@ -3798,21 +4561,20 @@
 
   async function saveGlobalContextCap(capVal, modeVal) {
     if (!config) return;
-    const next = structuredClone(config);
-    if (capVal === null || capVal === 0) {
-      delete next.globalMaxContextWindow;
-    } else {
-      next.globalMaxContextWindow = capVal;
-    }
-    if (modeVal) {
-      next.globalContextCapMode = modeVal;
-    }
     previewGlobalCtxCap = undefined;
     try {
-      await saveConfig(next, t('toast.tokensSaved'));
+      await updateConfig((next) => {
+        if (capVal === null || capVal === 0) {
+          delete next.globalMaxContextWindow;
+        } else {
+          next.globalMaxContextWindow = capVal;
+        }
+        if (modeVal) {
+          next.globalContextCapMode = modeVal;
+        }
+      }, t('toast.tokensSaved'), () => renderExternalModels());
     } catch (err) {
-      showToast(err.message);
-      renderExternalModels();
+      showToast(err.message, true);
     }
   }
 
@@ -3833,18 +4595,23 @@
       saveGlobalContextCap(val > 0 ? val : null);
     });
   });
+  $('global-ctx-input')?.addEventListener('input', (e) => {
+    e.target.removeAttribute('aria-invalid');
+  });
   $('global-ctx-input')?.addEventListener('change', (e) => {
     const raw = e.target.value.trim();
     if (!raw) {
+      e.target.removeAttribute('aria-invalid');
       saveGlobalContextCap(null);
       return;
     }
     const parsed = Math.round(Number(raw));
     if (!Number.isFinite(parsed) || parsed < MIN_CONTEXT_WINDOW || parsed > MAX_CONTEXT_WINDOW) {
-      showToast(t('globalCtx.invalid'));
-      renderGlobalContextCap();
+      e.target.setAttribute('aria-invalid', 'true');
+      showToast(t('globalCtx.invalid'), true);
       return;
     }
+    e.target.removeAttribute('aria-invalid');
     saveGlobalContextCap(parsed);
   });
   $('btn-global-ctx-reset')?.addEventListener('click', () => saveGlobalContextCap(null));
@@ -3857,30 +4624,49 @@
   });
 
   $('chk-group-thinking').addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.groupThinkingLevels = e.target.checked;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const checked = e.target.checked;
+    try {
+      await updateConfig((next) => { next.groupThinkingLevels = checked; }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
   $('chk-toggle-all-models').addEventListener('change', (e) => setVisibleModelsEnabled(e.target.checked));
   $('btn-clear-roles').addEventListener('click', async () => {
-    const next = structuredClone(config);
-    for (const m of next.models) m.nativeRoles = [];
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    if (!config) return;
+    const ok = await confirmAction({
+      title: t('confirm.clearRolesTitle'),
+      body: t('confirm.clearRolesBody'),
+      confirmLabel: t('ext.clearRoles'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await updateConfig((next) => {
+        for (const m of next.models) m.nativeRoles = [];
+      }, t('toast.rolesCleared'));
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-delete-all-models')?.addEventListener('click', async () => {
     const count = (config?.models || []).length;
     if (!count) return;
-    if (!window.confirm(t('confirm.deleteAllModels').replace('{n}', String(count)))) return;
-    const next = structuredClone(config);
-    next.models = [];
-    for (const r of next.rules) {
-      if (r.targetModelId) {
-        r.targetModelId = null;
-        r.target = 'account';
-      }
-    }
-    try { await saveConfig(next, t('toast.modelsCleared')); } catch (err) { showToast(err.message); }
+    const ok = await confirmAction({
+      title: t('confirm.deleteAllTitle'),
+      body: t('confirm.deleteAllModels').replace('{n}', String(count)),
+      confirmLabel: t('ext.deleteAll'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await updateConfig((next) => {
+        next.models = [];
+        for (const r of next.rules) {
+          if (r.targetModelId) {
+            r.targetModelId = null;
+            r.target = 'account';
+          }
+        }
+      }, t('toast.modelsCleared'));
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-add-model').addEventListener('click', () => $('new-model-form').classList.toggle('hidden'));
@@ -3893,68 +4679,91 @@
       !Number.isFinite(cwVal) || cwVal < MIN_CONTEXT_WINDOW || cwVal > MAX_CONTEXT_WINDOW
       || !Number.isFinite(outVal) || outVal < MIN_MAX_OUTPUT_TOKENS || outVal > MAX_MAX_OUTPUT_TOKENS
     ) {
-      showToast(t('toast.tokensInvalid'));
+      showToast(t('toast.tokensInvalid'), true);
       return;
     }
-    const next = structuredClone(config);
     const remoteId = $('nm-remote').value;
     const upstream = $('nm-upstream').value.trim();
+    const displayName = $('nm-display').value.trim();
     const fb = $('nm-fallback').value;
-    next.models.push({
-      id: `${remoteId}/${upstream}`,
-      remoteId,
-      upstreamModel: upstream,
-      displayName: $('nm-display').value.trim(),
-      enabled: true,
-      showInPicker: true,
-      nativeRoles: [],
-      fallbackModels: fb ? [fb] : [],
-      contextWindow: cwVal,
-      maxOutputTokens: outVal,
-      customTokenLimits: true,
-      supportsImages: true,
-      supportsThinking: true,
-    });
     try {
-      await saveConfig(next, t('toast.saved'));
+      await updateConfig((next) => {
+        next.models.push({
+          id: `${remoteId}/${upstream}`,
+          remoteId,
+          upstreamModel: upstream,
+          displayName,
+          enabled: true,
+          showInPicker: true,
+          nativeRoles: [],
+          fallbackModels: fb ? [fb] : [],
+          contextWindow: cwVal,
+          maxOutputTokens: outVal,
+          customTokenLimits: true,
+          supportsImages: true,
+          supportsThinking: true,
+        });
+      }, t('toast.saved'));
       $('new-model-form').reset();
       $('new-model-form').classList.add('hidden');
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-clear-traffic').addEventListener('click', async () => {
+    const ok = await confirmAction({
+      title: t('confirm.clearTrafficTitle'),
+      body: t('confirm.clearTrafficBody'),
+      confirmLabel: t('action.clear'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api('/api/traffic', { method: 'DELETE' });
       lastTrafficSig = '';
-      refreshTraffic();
-      showToast(t('action.clear'));
-    } catch (err) { showToast(err.message); }
+      await refreshTraffic();
+      showToast(t('toast.trafficCleared'));
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('btn-toggle-logs').addEventListener('click', () => setLogsOpen(!logsOpen));
   $('btn-close-logs').addEventListener('click', () => setLogsOpen(false));
   $('btn-clear-logs').addEventListener('click', async () => {
+    const ok = await confirmAction({
+      title: t('confirm.clearLogsTitle'),
+      body: t('confirm.clearLogsBody'),
+      confirmLabel: t('logs.clear'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
+      logsReqSeq += 1;
       await api('/api/logs', { method: 'DELETE' });
-      refreshLogs(true);
-      showToast(t('logs.clear'));
-    } catch (err) { showToast(err.message); }
+      lastLogId = 0;
+      latestLogEntries = [];
+      renderedLogFilter = null;
+      await refreshLogs(true);
+      showToast(t('toast.logsCleared'));
+    } catch (err) { showToast(err.message, true); }
   });
   $('btn-copy-logs').addEventListener('click', async () => {
     const text = latestLogEntries
       .map((e) => `${fmtTime(e.timestampMs)} [${e.source === 'antigravity' ? 'AGY' : e.level}] ${e.message}`)
       .join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(`${t('action.copy')} (${latestLogEntries.length})`);
-    } catch {
-      showToast('Clipboard denied');
-    }
+    const ok = await writeClipboard(text);
+    if (ok) showToast(t('toast.logsCopied').replace('{n}', String(latestLogEntries.length)));
+    else showToast(t('toast.clipboardDenied'), true);
   });
   document.querySelectorAll('.log-src-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       logSourceFilter = btn.dataset.logSrc;
-      document.querySelectorAll('.log-src-btn').forEach((b) => b.classList.toggle('is-remote', b === btn));
+      lastLogId = 0;
+      latestLogEntries = [];
+      renderedLogFilter = null;
+      document.querySelectorAll('.log-src-btn').forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle('is-remote', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
       refreshLogs(true);
     });
   });
@@ -3973,7 +4782,7 @@
       a.download = 'agy-bridge-config-safe.json';
       a.click();
       URL.revokeObjectURL(url);
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
   });
 
   async function uploadMediaTo(endpoint, file, btnId) {
@@ -4005,40 +4814,58 @@
     e.target.value = '';
     if (!file) return;
     try {
-      const data = await uploadMediaTo('/api/wallpaper', file, 'btn-wp-choose');
-      wallpaperImageRev += 1;
-      blurRenderSeq += 1;
-      config = data;
+      await enqueueConfigOp(async () => {
+        const data = await uploadMediaTo('/api/wallpaper', file, 'btn-wp-choose');
+        wallpaperImageRev += 1;
+        blurRenderSeq += 1;
+        config = data;
+      });
       renderSettings();
+      let blurErr = null;
       if ((config.wallpaper?.blurPx || 0) > 0 && isStaticImageFilename(config.wallpaper?.filename)) {
-        await renderAndUploadBlurredImage(config.wallpaper.blurPx).catch(() => {});
+        try {
+          await renderAndUploadBlurredImage(config.wallpaper.blurPx);
+        } catch (err) {
+          blurErr = err;
+        }
       }
-      showToast(cdpActive || !agyRunning ? t('toast.saved') : t('wp.savedHint'));
+      if (blurErr) {
+        showToast(t('toast.blurUploadFailed').replace('{err}', blurErr.message), true);
+      } else {
+        showToast(cdpActive || !agyRunning ? t('toast.saved') : relaunchHintText('wp.savedHint'));
+      }
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     }
   });
 
   $('btn-wp-remove')?.addEventListener('click', async () => {
     try {
-      blurRenderSeq += 1;
-      config = await api('/api/wallpaper', { method: 'DELETE' });
-      wallpaperImageRev += 1;
+      await enqueueConfigOp(async () => {
+        blurRenderSeq += 1;
+        config = await api('/api/wallpaper', { method: 'DELETE' });
+        wallpaperImageRev += 1;
+      });
       renderSettings();
       showToast(t('toast.saved'));
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     }
   });
 
   $('chk-wp-enabled')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
-    next.wallpaper.enabled = e.target.checked;
+    const checked = e.target.checked;
     try {
-      await saveConfig(next, e.target.checked && agyRunning && !cdpActive ? t('wp.savedHint') : t('toast.saved'));
+      await updateConfig(
+        (next) => {
+          next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+          next.wallpaper.enabled = checked;
+        },
+        () => (checked && agyRunning && !cdpActive ? relaunchHintText('wp.savedHint') : t('toast.saved')),
+        () => renderWallpaper(),
+      );
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     }
   });
 
@@ -4046,33 +4873,62 @@
     if ($('wp-opacity-val')) $('wp-opacity-val').textContent = `${e.target.value}%`;
   });
   $('wp-opacity')?.addEventListener('change', async (e) => {
-    const next = structuredClone(config);
-    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
-    next.wallpaper.opacity = Number(e.target.value) || 22;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const opacity = Number(e.target.value) || 22;
+    try {
+      await updateConfig(
+        (next) => {
+          next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+          next.wallpaper.opacity = opacity;
+        },
+        t('toast.saved'),
+        () => renderWallpaper(),
+      );
+    } catch (err) { showToast(err.message, true); }
   });
 
   $('wp-blur')?.addEventListener('input', (e) => {
     if ($('wp-blur-val')) $('wp-blur-val').textContent = `${e.target.value}px`;
   });
   $('wp-blur')?.addEventListener('change', async (e) => {
+    if (!config) {
+      renderWallpaper();
+      showToast(t('toast.notLoaded'), true);
+      return;
+    }
     const blur = Number(e.target.value) || 0;
-    const next = structuredClone(config);
-    next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
-    next.wallpaper.blurPx = blur;
-    if (blur > 0 && isStaticImageFilename(next.wallpaper.filename)) {
-      await renderAndUploadBlurredImage(blur).catch(() => {});
+    const expectedFilename = config.wallpaper?.filename || null;
+    if (blur > 0 && isStaticImageFilename(expectedFilename)) {
+      try {
+        await renderAndUploadBlurredImage(blur);
+      } catch (err) {
+        renderWallpaper();
+        showToast(t('toast.blurUploadFailed').replace('{err}', err.message), true);
+        return;
+      }
     } else {
       blurRenderSeq += 1;
     }
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    try {
+      await updateConfig(
+        (next) => {
+          next.wallpaper = next.wallpaper || { enabled: false, filename: null, opacity: 22, blurPx: 0 };
+          if ((next.wallpaper.filename || null) !== expectedFilename) return false;
+          next.wallpaper.blurPx = blur;
+          return true;
+        },
+        t('toast.saved'),
+        () => renderWallpaper(),
+      );
+    } catch (err) { showToast(err.message, true); }
   });
 
   async function saveChatEffectsUpdate(mutateFn, toastMsg) {
-    const next = structuredClone(config);
-    next.chatEffects = { ...defaultChatEffects(), ...(next.chatEffects || {}) };
-    mutateFn(next.chatEffects);
-    try { await saveConfig(next, toastMsg); } catch (err) { showToast(err.message); }
+    try {
+      await updateConfig((next) => {
+        next.chatEffects = { ...defaultChatEffects(), ...(next.chatEffects || {}) };
+        mutateFn(next.chatEffects);
+      }, toastMsg, () => renderChatEffects());
+    } catch (err) { showToast(err.message, true); }
   }
 
   $('btn-mascot-choose')?.addEventListener('click', () => $('mascot-file')?.click());
@@ -4081,23 +4937,27 @@
     e.target.value = '';
     if (!file) return;
     try {
-      const data = await uploadMediaTo('/api/mascot', file, 'btn-mascot-choose');
-      mascotImageRev += 1;
-      config = data;
+      await enqueueConfigOp(async () => {
+        const data = await uploadMediaTo('/api/mascot', file, 'btn-mascot-choose');
+        mascotImageRev += 1;
+        config = data;
+      });
       renderSettings();
-      showToast(cdpActive || !agyRunning ? t('toast.saved') : t('fx.savedHint'));
+      showToast(cdpActive || !agyRunning ? t('toast.saved') : relaunchHintText('fx.savedHint'));
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     }
   });
   $('btn-mascot-remove')?.addEventListener('click', async () => {
     try {
-      config = await api('/api/mascot', { method: 'DELETE' });
-      mascotImageRev += 1;
+      await enqueueConfigOp(async () => {
+        config = await api('/api/mascot', { method: 'DELETE' });
+        mascotImageRev += 1;
+      });
       renderSettings();
       showToast(t('toast.saved'));
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     }
   });
 
@@ -4108,7 +4968,7 @@
   ].forEach(({ id, field, hintOnEnable }) => {
     $(id)?.addEventListener('change', (e) => {
       const checked = e.target.checked;
-      const msg = hintOnEnable && checked && agyRunning && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+      const msg = () => (hintOnEnable && checked && agyRunning && !cdpActive ? relaunchHintText('fx.savedHint') : t('toast.saved'));
       saveChatEffectsUpdate((fx) => { fx[field] = checked; }, msg);
     });
   });
@@ -4131,7 +4991,7 @@
 
   $('fx-preset')?.addEventListener('change', (e) => {
     const val = e.target.value;
-    const msg = val !== 'native' && agyRunning && !cdpActive ? t('fx.savedHint') : t('toast.saved');
+    const msg = () => (val !== 'native' && agyRunning && !cdpActive ? relaunchHintText('fx.savedHint') : t('toast.saved'));
     saveChatEffectsUpdate((fx) => { fx.particlePreset = val; }, msg);
   });
   $('fx-color')?.addEventListener('change', (e) => {
@@ -4143,20 +5003,25 @@
 
   $('settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const next = structuredClone(config);
-    next.server.port = Number($('cfg-port').value) || 24190;
-    next.server.upstreamTimeoutSec = Number($('cfg-timeout').value) || 180;
-    next.antigravityResources = $('cfg-agy-path').value.trim() || null;
-    try { await saveConfig(next); } catch (err) { showToast(err.message); }
+    const port = Number($('cfg-port').value) || 24190;
+    const timeout = Number($('cfg-timeout').value) || 180;
+    const agyPath = $('cfg-agy-path').value.trim() || null;
+    try {
+      await updateConfig((next) => {
+        next.server.port = port;
+        next.server.upstreamTimeoutSec = timeout;
+        next.antigravityResources = agyPath;
+      }, t('toast.saved'), () => renderSettings());
+    } catch (err) { showToast(err.message, true); }
   });
 
   // Boot
   applyStaticI18n();
-  if (location.hash) switchTab(location.hash.slice(1));
+  if (location.hash) switchTab(location.hash.slice(1), { syncHash: false });
   else requestAnimationFrame(syncTabIndicator);
 
   let updatePollTick = 0;
-  loadAll().catch((err) => showToast(err.message));
+  loadAll().catch((err) => showToast(err.message, true));
   setInterval(() => {
     if (document.visibilityState === 'visible') {
       if (activeTab === 'routing' || activeTab === 'activity') refreshTraffic();

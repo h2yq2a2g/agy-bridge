@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.32"
+  #define AppVersion "1.0.33"
 #endif
 
 [Setup]
@@ -7,7 +7,7 @@ AppId={{7A9E4D2F-5C8B-4E3A-91D6-3F2A8C1E7B40}}
 AppName=agy-bridge
 AppVersion={#AppVersion}
 AppVerName=agy-bridge {#AppVersion}
-AppPublisher=agy-bridge
+AppPublisher=h2yq2a2g
 AppPublisherURL=https://github.com/h2yq2a2g/agy-bridge
 AppSupportURL=https://github.com/h2yq2a2g/agy-bridge/issues
 AppUpdatesURL=https://github.com/h2yq2a2g/agy-bridge/releases
@@ -40,27 +40,55 @@ Source: "..\target\release\agy-bridge.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\agy-bridge"; Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; IconFilename: "{app}\agy-bridge.exe"
+Name: "{autoprograms}\agy-bridge"; Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; WorkingDir: "{app}"; IconFilename: "{app}\agy-bridge.exe"
 Name: "{autoprograms}\Uninstall agy-bridge"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\agy-bridge"; Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; IconFilename: "{app}\agy-bridge.exe"; Tasks: desktopicon
+Name: "{autodesktop}\agy-bridge"; Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; WorkingDir: "{app}"; IconFilename: "{app}\agy-bridge.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "agy-bridge"; ValueData: """{app}\agy-bridge.exe"" serve"; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; Description: "Launch agy-bridge"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\agy-bridge.exe"; Parameters: "serve"; Flags: nowait skipifnotsilent
+Filename: "{app}\agy-bridge.exe"; Parameters: "serve --open"; WorkingDir: "{app}"; Description: "Launch agy-bridge"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\agy-bridge.exe"; Parameters: "serve"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent
 
 [Code]
 procedure StopRunningBridge();
 var
+  TargetExe: String;
+  EscapedExe: String;
+  PsExe: String;
+  PsArgs: String;
   ResultCode: Integer;
 begin
   // During silent auto-upgrades, give the running bridge time to finish its
-  // graceful shutdown and cleanly remove its system tray icon before force-killing.
+  // graceful shutdown (450ms delay + 800ms tray teardown) before fallback stop.
   if WizardSilent() then
-    Sleep(1500);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agy-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(2500);
+
+  TargetExe := ExpandConstant('{app}\agy-bridge.exe');
+  if not FileExists(TargetExe) then
+    Exit;
+
+  // Stop only processes matching {app}\agy-bridge.exe so unrelated/dev builds survive.
+  EscapedExe := TargetExe;
+  StringChangeEx(EscapedExe, '''', '''''', True);
+
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  PsArgs := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$target = [System.IO.Path]::GetFullPath(''' + EscapedExe + '''); ' +
+    '$procs = @(Get-Process -Name agy-bridge -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and [string]::Equals([System.IO.Path]::GetFullPath($_.Path), $target, [System.StringComparison]::OrdinalIgnoreCase) }); ' +
+    'if ($procs.Count -eq 0) { exit 0 }; ' +
+    'foreach ($p in $procs) { $null = $p.CloseMainWindow() }; ' +
+    'Start-Sleep -Milliseconds 500; ' +
+    'foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }; ' +
+    'exit 0"';
+
+  if not Exec(PsExe, PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('StopRunningBridge: failed to launch PowerShell for ' + TargetExe)
+  else if ResultCode <> 0 then
+    Log('StopRunningBridge: PowerShell exited with code ' + IntToStr(ResultCode) + ' for ' + TargetExe);
+
   Sleep(300);
 end;
 

@@ -37,15 +37,16 @@ pub fn spawn_tray(
 fn run_tray_loop(
     state: Arc<AppState>,
     shutdown: Arc<Notify>,
-    _rt_handle: Option<tokio::runtime::Handle>,
+    rt_handle: Option<tokio::runtime::Handle>,
 ) -> anyhow::Result<()> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
+    let mut last_mode = state.config_snapshot().master_mode;
     let menu = Menu::new();
-    let item_open = MenuItem::new("Open Config (Browser)", true, None);
+    let item_open = MenuItem::new("Open Control Panel", true, None);
     let item_launch = MenuItem::new("Launch Antigravity", true, None);
-    let item_toggle = MenuItem::new("Switch Mode: Remote ↔ Account", true, None);
+    let item_toggle = MenuItem::new(mode_toggle_label(last_mode), true, None);
     let item_update = MenuItem::new("Check for Updates", true, None);
     let item_quit = MenuItem::new("Quit agy-bridge", true, None);
 
@@ -86,7 +87,7 @@ fn run_tray_loop(
         )]
         // SAFETY: GetCurrentThreadId has no preconditions and always returns the calling thread's ID.
         let thread_id = unsafe { GetCurrentThreadId() };
-        if let Some(handle) = _rt_handle {
+        if let Some(handle) = rt_handle.clone() {
             let shutdown_state = Arc::clone(&state);
             handle.spawn(async move {
                 shutdown_state.wait_shutdown().await;
@@ -135,12 +136,16 @@ fn run_tray_loop(
                         &toggle_id,
                         &update_id,
                         &quit_id,
+                        &item_toggle,
+                        &mut last_mode,
+                        rt_handle.as_ref(),
                         &state,
                     ) {
                         quit_requested = true;
                         break;
                     }
                 }
+                sync_toggle_label(&item_toggle, &mut last_mode, &state);
                 if quit_requested || state.is_shutting_down() {
                     break;
                 }
@@ -163,6 +168,9 @@ fn run_tray_loop(
                         &toggle_id,
                         &update_id,
                         &quit_id,
+                        &item_toggle,
+                        &mut last_mode,
+                        rt_handle.as_ref(),
                         &state,
                     ) {
                         quit_requested = true;
@@ -173,6 +181,7 @@ fn run_tray_loop(
                     if format!("{crossbeam_or_timeout:?}").contains("Disconnected") {
                         break;
                     }
+                    sync_toggle_label(&item_toggle, &mut last_mode, &state);
                 }
             }
         }
@@ -190,6 +199,36 @@ fn run_tray_loop(
 }
 
 #[cfg(feature = "tray")]
+fn mode_toggle_label(mode: crate::config::MasterMode) -> &'static str {
+    match mode {
+        crate::config::MasterMode::Remote => "Mode: Remote (switch to Account)",
+        crate::config::MasterMode::Account => "Mode: Account (switch to Remote)",
+    }
+}
+
+#[cfg(feature = "tray")]
+fn sync_toggle_label(
+    item_toggle: &tray_icon::menu::MenuItem,
+    last_mode: &mut crate::config::MasterMode,
+    state: &Arc<AppState>,
+) {
+    let current = state.config_snapshot().master_mode;
+    if current != *last_mode {
+        item_toggle.set_text(mode_toggle_label(current));
+        *last_mode = current;
+    }
+}
+
+#[cfg(feature = "tray")]
+fn open_url_async(url: String, label: &'static str) {
+    std::thread::spawn(move || {
+        if let Err(err) = open::that(&url) {
+            tracing::warn!(target_label = label, error = %err, "failed to open URL from tray menu");
+        }
+    });
+}
+
+#[cfg(feature = "tray")]
 #[allow(clippy::too_many_arguments)]
 fn handle_menu_event(
     clicked: &tray_icon::menu::MenuId,
@@ -198,11 +237,13 @@ fn handle_menu_event(
     toggle_id: &tray_icon::menu::MenuId,
     update_id: &tray_icon::menu::MenuId,
     quit_id: &tray_icon::menu::MenuId,
+    item_toggle: &tray_icon::menu::MenuItem,
+    last_mode: &mut crate::config::MasterMode,
+    rt_handle: Option<&tokio::runtime::Handle>,
     state: &Arc<AppState>,
 ) -> bool {
     if clicked == open_id {
-        let url = state.issue_auth_url();
-        let _ = open::that(url);
+        open_url_async(state.issue_auth_url(), "control_panel");
     } else if clicked == launch_id {
         let launch_state = Arc::clone(state);
         std::thread::spawn(move || {
@@ -211,18 +252,42 @@ fn handle_menu_event(
             }
         });
     } else if clicked == toggle_id {
-        if let Err(err) = state.mutate_config(|cfg| {
-            cfg.master_mode = match cfg.master_mode {
+        match state.mutate_config(|cfg| {
+            let next = match cfg.master_mode {
                 crate::config::MasterMode::Remote => crate::config::MasterMode::Account,
                 crate::config::MasterMode::Account => crate::config::MasterMode::Remote,
             };
-            Ok((true, ()))
+            cfg.master_mode = next;
+            Ok((true, next))
         }) {
-            tracing::error!(error = %err, "tray mode toggle failed");
+            Ok(next) => {
+                item_toggle.set_text(mode_toggle_label(next));
+                *last_mode = next;
+                tracing::info!(mode = ?next, "switched master mode from tray menu");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "tray mode toggle failed");
+            }
         }
     } else if clicked == update_id {
-        let url = format!("{}#settings", state.issue_auth_url());
-        let _ = open::that(url);
+        if let Some(handle) = rt_handle {
+            let update_state = Arc::clone(state);
+            handle.spawn(async move {
+                let status = update_state.updater.check_now(&update_state.http).await;
+                if let Some(err) = status.error {
+                    tracing::warn!(error = %err, "tray update check failed");
+                } else {
+                    tracing::info!(
+                        state = ?status.state,
+                        latest = status.latest_version.as_deref().unwrap_or(""),
+                        "tray update check completed"
+                    );
+                }
+            });
+        } else {
+            tracing::warn!("tray update check skipped: tokio runtime handle unavailable");
+        }
+        open_url_async(format!("{}#settings", state.issue_auth_url()), "settings");
     } else if clicked == quit_id {
         return true;
     }

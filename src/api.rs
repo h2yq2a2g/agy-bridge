@@ -86,17 +86,58 @@ struct DiscoveredModel {
     supports_images: Option<bool>,
     supports_thinking: Option<bool>,
     thinking_levels: Vec<String>,
+    non_text_metadata: bool,
+}
+
+fn apply_security_headers(headers: &mut axum::http::HeaderMap, is_ui: bool) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    if is_ui {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    let max_len = ab.len().max(bb.len());
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
 /// Lightweight health check endpoint (`GET /healthz`).
-pub async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn healthz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if !is_loopback_host(&headers) {
+        return api_error(StatusCode::FORBIDDEN, "forbidden host");
+    }
     let cfg = state.config_snapshot();
-    Json(json!({
+    let mut resp = Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "port": cfg.server.port,
+        "port": state.bound_port(),
         "masterMode": cfg.master_mode
     }))
+    .into_response();
+    apply_security_headers(resp.headers_mut(), false);
+    resp
 }
 
 /// Exchange a one-time bootstrap token for an `HttpOnly` loopback session cookie.
@@ -112,12 +153,14 @@ pub async fn auth_exchange(
         return api_error(StatusCode::UNAUTHORIZED, "invalid or expired sign-in link");
     };
     let cookie = format!("{SESSION_COOKIE}={session_token}; HttpOnly; SameSite=Strict; Path=/api");
-    Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(header::SET_COOKIE, cookie)
         .header(header::LOCATION, "/ui/")
         .body(Body::empty())
-        .unwrap_or_else(|_| Redirect::to("/ui/").into_response())
+        .unwrap_or_else(|_| Redirect::to("/ui/").into_response());
+    apply_security_headers(resp.headers_mut(), true);
+    resp
 }
 
 /// Redirect `/` to `/ui/`.
@@ -140,6 +183,22 @@ fn ui_asset_mime(path: &str) -> &'static str {
         "text/css; charset=utf-8"
     } else if lower.ends_with(".svg") {
         "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
     } else {
         "application/octet-stream"
     }
@@ -159,29 +218,43 @@ pub async fn serve_ui(
     };
     let (resolved_name, file) = match WebAssets::get(&asset_path) {
         Some(f) => (asset_path.as_str(), f),
-        None => match WebAssets::get("index.html") {
-            Some(f) => ("index.html", f),
-            None => return api_error(StatusCode::NOT_FOUND, "ui asset missing"),
-        },
+        None => {
+            // Missing asset files with explicit extensions return 404 rather than SPA index.html.
+            if asset_path
+                .rsplit('/')
+                .next()
+                .is_some_and(|seg| seg.contains('.'))
+            {
+                return api_error(StatusCode::NOT_FOUND, "ui asset not found");
+            }
+            match WebAssets::get("index.html") {
+                Some(f) => ("index.html", f),
+                None => return api_error(StatusCode::NOT_FOUND, "ui asset missing"),
+            }
+        }
     };
-    Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ui_asset_mime(resolved_name))
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(file.data.into_owned()))
-        .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "asset response error"))
+        .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "asset response error"));
+    apply_security_headers(resp.headers_mut(), true);
+    resp
 }
 
-/// Axum middleware enforcing loopback Host, Origin, and session cookie on all `/api/*` routes.
+/// Axum middleware enforcing loopback Host, Origin, Sec-Fetch-Site, and session cookie on all `/api/*` routes.
 pub async fn control_plane_auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
     next: Next,
 ) -> Response<Body> {
-    if let Some(err) = verify_control_plane(&state, req.headers()) {
+    if let Some(err) = verify_control_plane(&state, req.method(), req.headers()) {
         return err;
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut(), false);
+    resp
 }
 
 /// `GET /api/config` — return redacted config + current runtime status.
@@ -195,9 +268,18 @@ pub async fn put_config(
     State(state): State<Arc<AppState>>,
     Json(incoming): Json<BridgeConfig>,
 ) -> Response<Body> {
+    let bound_port = state.bound_port();
     let res = state
         .mutate_config_async(move |current| {
             let mut next = incoming;
+            for remote in &next.remotes {
+                if crate::proxy::is_self_loop_url(remote.base_url.trim(), bound_port) {
+                    return Err(crate::error::BridgeError::InvalidConfig(format!(
+                        "remote '{}' baseUrl cannot target agy-bridge's own listening port",
+                        remote.id
+                    )));
+                }
+            }
             let visual_changed =
                 next.wallpaper != current.wallpaper || next.chat_effects != current.chat_effects;
             let auto_hook_changed = next.auto_hook_antigravity != current.auto_hook_antigravity;
@@ -366,16 +448,21 @@ fn merge_discovered_models(
                     changed = true;
                 }
                 if !m.custom_token_limits {
+                    let target_cw = item.context_window.unwrap_or(m.context_window);
                     if let Some(cw) = item.context_window
                         && m.context_window != cw
                     {
                         m.context_window = cw;
                         changed = true;
                     }
-                    if let Some(max_out) = item.max_output_tokens
-                        && m.max_output_tokens != max_out
-                    {
-                        m.max_output_tokens = max_out;
+                    if let Some(raw_max_out) = item.max_output_tokens {
+                        let clamped = raw_max_out.min(target_cw);
+                        if m.max_output_tokens != clamped {
+                            m.max_output_tokens = clamped;
+                            changed = true;
+                        }
+                    } else if m.max_output_tokens > m.context_window {
+                        m.max_output_tokens = m.context_window;
                         changed = true;
                     }
                 }
@@ -385,7 +472,7 @@ fn merge_discovered_models(
                     m.supports_images = imgs;
                     changed = true;
                 }
-                let synced_levels = if item.thinking_levels.len() >= 2 {
+                let synced_levels = if item.supports_thinking != Some(false) && item.thinking_levels.len() >= 2 {
                     item.thinking_levels.clone()
                 } else {
                     Vec::new()
@@ -394,7 +481,9 @@ fn merge_discovered_models(
                     m.thinking_levels = synced_levels;
                     changed = true;
                 }
-                let effective_thinking = if !m.thinking_levels.is_empty() {
+                let effective_thinking = if item.supports_thinking == Some(false) {
+                    Some(false)
+                } else if !m.thinking_levels.is_empty() {
                     Some(true)
                 } else {
                     item.supports_thinking
@@ -421,13 +510,16 @@ fn merge_discovered_models(
         let context_window = item.context_window.unwrap_or(200_000);
         let max_output_tokens = item
             .max_output_tokens
-            .unwrap_or_else(|| 65_536u32.min(context_window / 2).max(1_024));
-        let thinking_levels = if item.thinking_levels.len() >= 2 {
+            .unwrap_or_else(|| 65_536u32.min(context_window / 2).max(1_024))
+            .min(context_window);
+        let thinking_levels = if item.supports_thinking != Some(false) && item.thinking_levels.len() >= 2 {
             item.thinking_levels.clone()
         } else {
             Vec::new()
         };
-        let supports_thinking = if !thinking_levels.is_empty() {
+        let supports_thinking = if item.supports_thinking == Some(false) {
+            false
+        } else if !thinking_levels.is_empty() {
             true
         } else {
             item.supports_thinking.unwrap_or(true)
@@ -439,7 +531,7 @@ fn merge_discovered_models(
             display_name: item.display_name.clone(),
             enabled: true,
             disabled_reason: None,
-            show_in_picker: !crate::routing::is_non_text_model(&norm),
+            show_in_picker: !(crate::routing::is_non_text_model(&norm) || item.non_text_metadata),
             effort_group: None,
             native_roles: Vec::new(),
             fallback_models: Vec::new(),
@@ -494,13 +586,13 @@ pub async fn sync_all_enabled_remotes_detailed(
         let http = &state.http;
         async move {
             let res = query_remote_models_with_timeout(http, &remote, timeout, bound_port).await;
-            (remote.id, res)
+            (remote.id, remote.base_url, res)
         }
     });
     let mut batches = Vec::new();
-    for (remote_id, res) in futures_util::future::join_all(fetches).await {
+    for (remote_id, fetched_base, res) in futures_util::future::join_all(fetches).await {
         match res {
-            Ok(discovered) => batches.push((remote_id, discovered)),
+            Ok(discovered) => batches.push((remote_id, fetched_base, discovered)),
             Err(err) => {
                 tracing::debug!(remote = %remote_id, reason, error = %err, "auto-sync remote failed");
             }
@@ -510,13 +602,17 @@ pub async fn sync_all_enabled_remotes_detailed(
         return (SyncMergeStats::default(), false);
     }
 
-    let fetched_any = batches.iter().any(|(_, discovered)| !discovered.is_empty());
+    let fetched_any = batches.iter().any(|(_, _, discovered)| !discovered.is_empty());
     let res = state
         .mutate_config_async(move |next| {
             let mut total = SyncMergeStats::default();
-            for (remote_id, discovered) in &batches {
-                // Skip remotes that were deleted or disabled while the fetch was in flight.
-                if !next.remotes.iter().any(|r| r.id == *remote_id && r.enabled) {
+            for (remote_id, fetched_base, discovered) in &batches {
+                // Skip remotes deleted, disabled, or repointed while the fetch was in flight.
+                if !next
+                    .remotes
+                    .iter()
+                    .any(|r| r.id == *remote_id && r.enabled && r.base_url == *fetched_base)
+                {
                     continue;
                 }
                 let stats = merge_discovered_models(next, remote_id, discovered, false);
@@ -570,6 +666,10 @@ pub async fn sync_remote_models(
     let Some(remote) = cfg.remotes.iter().find(|r| r.id == remote_id).cloned() else {
         return api_error(StatusCode::NOT_FOUND, "remote not found");
     };
+    if !remote.enabled {
+        return api_error(StatusCode::CONFLICT, "remote is disabled");
+    }
+    let fetched_base = remote.base_url.clone();
 
     let discovered = match query_remote_models(&state.http, &remote, state.bound_port()).await {
         Ok(models) => models,
@@ -579,7 +679,11 @@ pub async fn sync_remote_models(
 
     let res = state
         .mutate_config_async(move |next| {
-            if !next.remotes.iter().any(|r| r.id == remote_id) {
+            if !next
+                .remotes
+                .iter()
+                .any(|r| r.id == remote_id && r.enabled && r.base_url == fetched_base)
+            {
                 return Ok((false, None));
             }
             let stats = merge_discovered_models(next, &remote_id, &discovered, true);
@@ -588,7 +692,7 @@ pub async fn sync_remote_models(
         .await;
     let stats = match res {
         Ok(Some(stats)) => stats,
-        Ok(None) => return api_error(StatusCode::NOT_FOUND, "remote not found"),
+        Ok(None) => return api_error(StatusCode::CONFLICT, "remote changed or was disabled during sync"),
         Err(err) => return api_error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     let saved = state.config_snapshot();
@@ -720,7 +824,23 @@ pub async fn check_update(State(state): State<Arc<AppState>>) -> Response<Body> 
 pub async fn install_update(State(state): State<Arc<AppState>>) -> Response<Body> {
     match state.updater.install_latest(&state).await {
         Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, &err),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            let status = if lower.contains("github")
+                || lower.contains("http ")
+                || lower.contains("download")
+                || lower.contains("sha256")
+                || lower.contains("checksum")
+                || lower.contains("redirect")
+                || lower.contains("manifest")
+                || lower.contains("timed out")
+            {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            api_error(status, &err)
+        }
     }
 }
 
@@ -731,7 +851,7 @@ pub async fn get_antigravity(State(state): State<Arc<AppState>>) -> Response<Bod
     let explicit_res = cfg.antigravity_resources.clone();
     let proxy_url = state.proxy_url();
     let live_running = live.running;
-    let mut status = tokio::task::spawn_blocking(move || {
+    let mut status = match tokio::task::spawn_blocking(move || {
         if live_running {
             detect_status_without_log(explicit_res.as_deref(), &proxy_url)
         } else {
@@ -739,7 +859,15 @@ pub async fn get_antigravity(State(state): State<Arc<AppState>>) -> Response<Bod
         }
     })
     .await
-    .unwrap_or_else(|_| detect_status_without_log(cfg.antigravity_resources.as_deref(), &state.proxy_url()));
+    {
+        Ok(s) => s,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("antigravity status task failed: {err}"),
+            );
+        }
+    };
 
     status.running = live.running;
     status.pid = live.pid;
@@ -944,6 +1072,7 @@ pub async fn upload_wallpaper(
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     };
 
+    let saved_name = filename.clone();
     if let Err(err) = state
         .mutate_config_async(move |cfg| {
             cfg.wallpaper.filename = Some(filename);
@@ -952,6 +1081,11 @@ pub async fn upload_wallpaper(
         })
         .await
     {
+        let cleanup_dir = state.data_dir().to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            wallpaper::delete_wallpaper_file(&cleanup_dir, Some(&saved_name));
+        })
+        .await;
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_wallpaper_file_rev();
@@ -976,6 +1110,7 @@ pub async fn upload_mascot(
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     };
 
+    let saved_name = filename.clone();
     if let Err(err) = state
         .mutate_config_async(move |cfg| {
             cfg.chat_effects.mascot_filename = Some(filename);
@@ -984,6 +1119,11 @@ pub async fn upload_mascot(
         })
         .await
     {
+        let cleanup_dir = state.data_dir().to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            wallpaper::delete_mascot_file(&cleanup_dir, Some(&saved_name));
+        })
+        .await;
         return api_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
     state.bump_mascot_file_rev();
@@ -1183,17 +1323,11 @@ async fn serve_file_with_range(
             .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Some(Err(())) => {
-            let mut builder = Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{total}"));
-            if allow_cors {
-                builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-            }
-            builder
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+        Some(Err(())) => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => {
             let Ok(body) = open_file_range_stream(path, 0, total).await else {
                 return StatusCode::NOT_FOUND.into_response();
@@ -1254,7 +1388,7 @@ pub async fn serve_wallpaper_media(
     if !is_loopback_host(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if query.k != state.wallpaper_media_token() {
+    if !constant_time_eq(&query.k, state.wallpaper_media_token()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let cfg = state.config_snapshot();
@@ -1311,15 +1445,20 @@ async fn query_remote_models_with_timeout(
     let raw = crate::proxy::read_bounded_bytes(resp, crate::proxy::MAX_JSON_BODY)
         .await
         .map_err(|e| format!("response read failed (HTTP {}): {e}", status.as_u16()))?;
-    let body: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("invalid json (HTTP {}): {e}", status.as_u16()))?;
     if !status.is_success() {
-        let msg = body
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("upstream rejected request");
+        let msg = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "upstream rejected request".to_owned());
         return Err(format!("HTTP {}: {msg}", status.as_u16()));
     }
+    let body: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid json (HTTP {}): {e}", status.as_u16()))?;
 
     Ok(parse_discovered_models(&body))
 }
@@ -1359,10 +1498,7 @@ fn parse_discovered_thinking_levels(item: &Value) -> Vec<String> {
     Vec::new()
 }
 
-fn parse_discovered_thinking(item: &Value, levels: &[String]) -> Option<bool> {
-    if !levels.is_empty() {
-        return Some(true);
-    }
+fn explicit_thinking_flag(item: &Value) -> Option<bool> {
     match item.get("thinking") {
         Some(Value::Bool(flag)) => Some(*flag),
         Some(Value::Object(map)) => {
@@ -1381,6 +1517,44 @@ fn parse_discovered_thinking(item: &Value, levels: &[String]) -> Option<bool> {
             .or_else(|| item.get("supports_thinking"))
             .and_then(Value::as_bool),
     }
+}
+
+fn parse_discovered_thinking(item: &Value, levels: &[String]) -> Option<bool> {
+    let explicit = explicit_thinking_flag(item);
+    if explicit == Some(false) {
+        return Some(false);
+    }
+    if !levels.is_empty() {
+        return Some(true);
+    }
+    explicit
+}
+
+fn parse_discovered_non_text(item: &Value) -> bool {
+    for ptr in ["/supportedOutputModalities", "/architecture/output_modalities"] {
+        if let Some(mods) = item.pointer(ptr).and_then(Value::as_array)
+            && !mods.is_empty()
+            && !mods
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.eq_ignore_ascii_case("text"))
+        {
+            return true;
+        }
+    }
+    if let Some(methods) = item
+        .pointer("/supportedGenerationMethods")
+        .or_else(|| item.pointer("/supported_generation_methods"))
+        .and_then(Value::as_array)
+        && !methods.is_empty()
+        && !methods.iter().filter_map(Value::as_str).any(|s| {
+            s.eq_ignore_ascii_case("generateContent")
+                || s.eq_ignore_ascii_case("streamGenerateContent")
+        })
+    {
+        return true;
+    }
+    false
 }
 
 fn parse_discovered_images(item: &Value) -> Option<bool> {
@@ -1470,8 +1644,11 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                 let context_window = parse_discovered_context_window(item);
                 let max_output_tokens = parse_discovered_max_output(item);
                 let supports_images = parse_discovered_images(item);
-                let thinking_levels = parse_discovered_thinking_levels(item);
+                let mut thinking_levels = parse_discovered_thinking_levels(item);
                 let supports_thinking = parse_discovered_thinking(item, &thinking_levels);
+                if supports_thinking == Some(false) {
+                    thinking_levels.clear();
+                }
                 out.push(DiscoveredModel {
                     id,
                     display_name,
@@ -1480,6 +1657,7 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     supports_images,
                     supports_thinking,
                     thinking_levels,
+                    non_text_metadata: parse_discovered_non_text(item),
                 });
             }
         }
@@ -1499,15 +1677,20 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_owned();
-                let thinking_levels = parse_discovered_thinking_levels(item);
+                let mut thinking_levels = parse_discovered_thinking_levels(item);
+                let supports_thinking = parse_discovered_thinking(item, &thinking_levels);
+                if supports_thinking == Some(false) {
+                    thinking_levels.clear();
+                }
                 out.push(DiscoveredModel {
                     id,
                     display_name,
                     context_window: parse_discovered_context_window(item),
                     max_output_tokens: parse_discovered_max_output(item),
                     supports_images: parse_discovered_images(item),
-                    supports_thinking: parse_discovered_thinking(item, &thinking_levels),
+                    supports_thinking,
                     thinking_levels,
+                    non_text_metadata: parse_discovered_non_text(item),
                 });
             }
         }
@@ -1516,7 +1699,11 @@ fn parse_discovered_models(body: &Value) -> Vec<DiscoveredModel> {
     out
 }
 
-fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Response<Body>> {
+fn verify_control_plane(
+    state: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+) -> Option<Response<Body>> {
     if !is_loopback_host(headers) {
         return Some(api_error(StatusCode::FORBIDDEN, "forbidden host"));
     }
@@ -1533,6 +1720,23 @@ fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Respons
             && !origin.eq_ignore_ascii_case(&expected_v6)
         {
             return Some(api_error(StatusCode::FORBIDDEN, "forbidden origin"));
+        }
+    }
+    // Reject cross-site and cross-port loopback (same-site) browser fetches on mutating calls.
+    if matches!(
+        *method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::DELETE
+            | axum::http::Method::PATCH
+    ) && let Some(sfs_val) = headers.get("sec-fetch-site")
+    {
+        let Ok(sfs) = sfs_val.to_str() else {
+            return Some(api_error(StatusCode::FORBIDDEN, "forbidden fetch site"));
+        };
+        let sfs = sfs.trim();
+        if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
+            return Some(api_error(StatusCode::FORBIDDEN, "forbidden fetch site"));
         }
     }
     if !state.require_auth() {
@@ -1558,7 +1762,9 @@ fn verify_control_plane(state: &AppState, headers: &HeaderMap) -> Option<Respons
 }
 
 fn api_error(status: StatusCode, message: &str) -> Response<Body> {
-    (status, Json(json!({ "error": message }))).into_response()
+    let mut resp = (status, Json(json!({ "error": message }))).into_response();
+    apply_security_headers(resp.headers_mut(), false);
+    resp
 }
 
 #[cfg(test)]
@@ -1574,6 +1780,7 @@ mod tests {
             supports_images: Some(true),
             supports_thinking: Some(true),
             thinking_levels: Vec::new(),
+            non_text_metadata: false,
         }
     }
 
@@ -1891,7 +2098,7 @@ mod tests {
         .await;
         assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(oob.headers()[header::CONTENT_RANGE], "bytes */16");
-        assert_eq!(oob.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(!oob.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 
     #[test]
@@ -2126,5 +2333,115 @@ mod tests {
         assert_eq!(stats_clear.updated, 1);
         let cfg_astra_after = cfg.models.iter().find(|m| m.upstream_model == "gpt-6.3-astra").expect("cfg astra");
         assert!(cfg_astra_after.thinking_levels.is_empty());
+    }
+
+    #[test]
+    fn constant_time_eq_checks_equality_and_length() {
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc123", "abc1234"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[tokio::test]
+    async fn control_plane_rejects_cross_port_sec_fetch_site() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+        state.set_bound_port(24190);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "127.0.0.1:24190".parse().expect("host"));
+        hdrs.insert("sec-fetch-site", "same-site".parse().expect("sfs"));
+        let denied = verify_control_plane(&state, &axum::http::Method::POST, &hdrs);
+        assert_eq!(denied.expect("should deny").status(), StatusCode::FORBIDDEN);
+
+        hdrs.insert("sec-fetch-site", "same-origin".parse().expect("sfs"));
+        assert!(verify_control_plane(&state, &axum::http::Method::POST, &hdrs).is_none());
+    }
+
+    #[tokio::test]
+    async fn serve_ui_returns_404_for_missing_asset_with_extension_and_security_headers() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "127.0.0.1:24190".parse().expect("host"));
+
+        let missing = serve_ui(hdrs.clone(), Some(Path("missing.js".to_owned()))).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+        let index = serve_ui(hdrs, Some(Path("settings".to_owned()))).await;
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(index.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            index.headers()[header::CONTENT_SECURITY_POLICY],
+            "frame-ancestors 'none'"
+        );
+        assert_eq!(ui_asset_mime("a.woff2"), "font/woff2");
+        assert_eq!(ui_asset_mime("a.webp"), "image/webp");
+        assert_eq!(ui_asset_mime("a.png"), "image/png");
+        assert_eq!(ui_asset_mime("a.json"), "application/json; charset=utf-8");
+    }
+
+    #[test]
+    fn parse_discovered_models_honors_explicit_false_thinking_and_modalities() {
+        let body = json!({
+            "models": [
+                {
+                    "name": "models/fake-thinker",
+                    "thinking": false,
+                    "supportedThinkingLevels": ["low", "high"],
+                    "supportedOutputModalities": ["image"],
+                    "supportedGenerationMethods": ["predict"]
+                },
+                {
+                    "name": "models/embed-only",
+                    "supportedGenerationMethods": ["embedContent"]
+                }
+            ]
+        });
+        let parsed = parse_discovered_models(&body);
+        let fake = parsed.iter().find(|m| m.id == "fake-thinker").expect("fake");
+        assert_eq!(fake.supports_thinking, Some(false));
+        assert!(fake.thinking_levels.is_empty());
+        assert!(fake.non_text_metadata);
+
+        let embed = parsed.iter().find(|m| m.id == "embed-only").expect("embed");
+        assert!(embed.non_text_metadata);
+
+        let mut cfg = BridgeConfig::default();
+        merge_discovered_models(&mut cfg, "cpa", &parsed, false);
+        assert!(!cfg.models.iter().find(|m| m.upstream_model == "fake-thinker").expect("fake").supports_thinking);
+        assert!(!cfg.models.iter().find(|m| m.upstream_model == "fake-thinker").expect("fake").show_in_picker);
+        assert!(!cfg.models.iter().find(|m| m.upstream_model == "embed-only").expect("embed").show_in_picker);
+    }
+
+    #[tokio::test]
+    async fn query_remote_models_reports_http_error_on_non_json_500_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new().route(
+            "/v1beta/models",
+            axum::routing::get(|| async {
+                (StatusCode::INTERNAL_SERVER_ERROR, "<html>boom</html>")
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let remote = RemoteConfig {
+            id: "r".to_owned(),
+            name: "R".to_owned(),
+            enabled: true,
+            base_url: format!("http://127.0.0.1:{port}/v1beta"),
+            auth_style: crate::config::AuthStyle::GoogApiKey,
+            api_key: String::new(),
+            custom_headers: std::collections::BTreeMap::new(),
+        };
+        let err = query_remote_models(&reqwest::Client::new(), &remote, 24190)
+            .await
+            .expect_err("should fail");
+        assert!(err.starts_with("HTTP 500:"), "got: {err}");
     }
 }

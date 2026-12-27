@@ -47,10 +47,11 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     let method = parts.method;
     let uri = parts.uri;
     let headers = parts.headers;
-    let path = uri.path();
     let path_and_query = uri
         .path_and_query()
-        .map_or(path, axum::http::uri::PathAndQuery::as_str);
+        .map_or(uri.path(), axum::http::uri::PathAndQuery::as_str);
+    let norm_path = normalize_route_path(uri.path());
+    let path = norm_path.as_ref();
 
     let body_bytes = match tokio::time::timeout(
         Duration::from_secs(30),
@@ -95,7 +96,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             && (path == "/v1internal:streamGenerateContent" || path == "/v1internal:generateContent")
         {
             let is_stream = path.contains("streamGenerateContent")
-                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+                || query_has_alt_sse(uri.query());
             return handle_generation(
                 state,
                 path_and_query,
@@ -131,15 +132,16 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     // 2. AICode routes (/v1alpha:..., /v1main:...)
     if is_aicode_path(path) {
         state.traffic.set_detected_route("aicode");
+        let path_model = extract_path_model(path);
         if method == Method::POST
             && (path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent"))
         {
             let is_stream = path.ends_with(":streamGenerateContent")
-                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+                || query_has_alt_sse(uri.query());
             return handle_generation(
                 state,
                 path_and_query,
-                None,
+                path_model.as_deref(),
                 &headers,
                 body_bytes,
                 is_stream,
@@ -148,7 +150,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             )
             .await;
         }
-        if is_config_experiments_path(path) {
+        if method == Method::POST && is_config_experiments_path(path) {
             return handle_experiments_mutate(
                 state,
                 &method,
@@ -162,7 +164,11 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             )
             .await;
         }
-        if method == Method::POST && body_has_synthetic_model(&state, &body_bytes) {
+        if path_model
+            .as_deref()
+            .is_some_and(|m| resolve_slot_and_synthetic(&state, m).2)
+            || (method == Method::POST && body_has_synthetic_model(&state, &body_bytes))
+        {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "custom remote model is not forwarded to native Google AICode RPCs",
@@ -181,19 +187,21 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
     }
 
     // 2b. Business AI Code (BAIC) routes (/v1beta:fetchDefaultConfig, /v1beta/projects/...:{fetchConfig,generateContent,streamGenerateContent}, etc.)
+    // Note: /v1beta/projects/*/locations/*/devToolsConfig:fetchExperiences passes through unchanged.
     if is_baic_path(path) {
         state.traffic.set_detected_route("baic");
+        let path_model = extract_path_model(path);
         let owned_upstreams = baic_upstreams_for_path(path);
         let upstream_refs: Vec<&str> = owned_upstreams.iter().map(String::as_str).collect();
         if method == Method::POST
             && (path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent"))
         {
             let is_stream = path.ends_with(":streamGenerateContent")
-                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+                || query_has_alt_sse(uri.query());
             return handle_generation(
                 state,
                 path_and_query,
-                None,
+                path_model.as_deref(),
                 &headers,
                 body_bytes,
                 is_stream,
@@ -202,7 +210,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             )
             .await;
         }
-        if is_config_experiments_path(path) {
+        if method == Method::POST && is_config_experiments_path(path) {
             return handle_experiments_mutate(
                 state,
                 &method,
@@ -216,7 +224,11 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
             )
             .await;
         }
-        if method == Method::POST && body_has_synthetic_model(&state, &body_bytes) {
+        if path_model
+            .as_deref()
+            .is_some_and(|m| resolve_slot_and_synthetic(&state, m).2)
+            || (method == Method::POST && body_has_synthetic_model(&state, &body_bytes))
+        {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "custom remote model is not forwarded to native Google BAIC RPCs",
@@ -251,7 +263,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request<Body>
         }
         if action == "streamGenerateContent" || action == "generateContent" {
             let is_stream = action == "streamGenerateContent"
-                || uri.query().is_some_and(|q| q.contains("alt=sse"));
+                || query_has_alt_sse(uri.query());
             return handle_generation(
                 state,
                 path_and_query,
@@ -333,8 +345,8 @@ async fn handle_cloud_code_catalog(
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let raw = match read_decompressed(resp).await {
-        Ok(b) => b,
+    let decoded = match read_decompressed(resp).await {
+        Ok(d) => d,
         Err(err) => {
             if state.cached_native_catalog(auth_key).is_some()
                 || cfg.master_mode == crate::config::MasterMode::Remote
@@ -345,6 +357,8 @@ async fn handle_cloud_code_catalog(
             return json_error(StatusCode::BAD_GATEWAY, &format!("catalog decode failed: {err}"));
         }
     };
+    let encoding = decoded.encoding;
+    let raw = decoded.bytes;
 
     if status.is_server_error() {
         warn!(status = status.as_u16(), "cloud code catalog returned 5xx, serving cached/remote fallback");
@@ -353,16 +367,32 @@ async fn handle_cloud_code_catalog(
         {
             return fallback_catalog_response(&state, &cfg, auth_key, method, path_and_query, started);
         }
-        return build_passthrough_response(status, &resp_headers, raw);
+        return build_passthrough_response(status, &resp_headers, raw, encoding, false);
     }
 
     if !status.is_success() {
-        return build_passthrough_response(status, &resp_headers, raw);
+        return build_passthrough_response(status, &resp_headers, raw, encoding, false);
+    }
+
+    if encoding == ContentEncodingKind::Unsupported {
+        warn!(
+            path = %redact_path_query(path_and_query),
+            content_encoding = ?resp_headers.get_all(axum::http::header::CONTENT_ENCODING),
+            "unsupported content-encoding on catalog response; passing through unmodified"
+        );
+        return build_passthrough_response(status, &resp_headers, raw, encoding, false);
     }
 
     let mut doc: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
-        Err(_) => return build_passthrough_response(status, &resp_headers, raw),
+        Err(err) => {
+            warn!(
+                path = %redact_path_query(path_and_query),
+                error = %err,
+                "cloud code catalog JSON parse failed; passing through unmodified"
+            );
+            return build_passthrough_response(status, &resp_headers, raw, encoding, false);
+        }
     };
     state.set_cached_native_catalog(auth_key, &raw);
     state.set_native_upstream_slots(extract_native_upstream_slots(&doc));
@@ -389,8 +419,14 @@ async fn handle_cloud_code_catalog(
         None,
     );
 
-    let out = serde_json::to_vec(&doc).unwrap_or(raw);
-    build_passthrough_response(status, &resp_headers, out)
+    let (out, mutated) = match serde_json::to_vec(&doc) {
+        Ok(v) => (v, true),
+        Err(err) => {
+            warn!(error = %err, "catalog serialization failed; returning original body");
+            (raw, false)
+        }
+    };
+    build_passthrough_response(status, &resp_headers, out, encoding, mutated)
 }
 
 fn fallback_catalog_response(
@@ -448,8 +484,8 @@ async fn handle_cloud_code_load_assist(
             let resp_headers = resp.headers().clone();
             if status.is_success() {
                 state.set_preferred_cloud_code(&origin);
-                let raw = match read_decompressed(resp).await {
-                    Ok(b) => b,
+                let decoded = match read_decompressed(resp).await {
+                    Ok(d) => d,
                     Err(err) => {
                         if let Some(cached) = state.cached_load_code_assist(auth_key) {
                             warn!(error = %err, "loadCodeAssist decode failed, serving cached response");
@@ -466,8 +502,22 @@ async fn handle_cloud_code_load_assist(
                         return json_error(StatusCode::BAD_GATEWAY, &format!("loadCodeAssist decode failed: {err}"));
                     }
                 };
-                state.set_cached_load_code_assist(auth_key, &raw);
-                return build_passthrough_response(status, &resp_headers, raw);
+                if decoded.encoding != ContentEncodingKind::Unsupported {
+                    state.set_cached_load_code_assist(auth_key, &decoded.bytes);
+                } else {
+                    warn!(
+                        path = %redact_path_query(path_and_query),
+                        content_encoding = ?resp_headers.get_all(axum::http::header::CONTENT_ENCODING),
+                        "unsupported content-encoding on loadCodeAssist response; skipping cache"
+                    );
+                }
+                return build_passthrough_response(
+                    status,
+                    &resp_headers,
+                    decoded.bytes,
+                    decoded.encoding,
+                    false,
+                );
             }
             if status.is_server_error()
                 && let Some(cached) = state.cached_load_code_assist(auth_key)
@@ -483,8 +533,22 @@ async fn handle_cloud_code_load_assist(
                     cached,
                 );
             }
-            let raw = read_decompressed(resp).await.unwrap_or_default();
-            build_passthrough_response(status, &resp_headers, raw)
+            let decoded = match read_decompressed(resp).await {
+                Ok(d) => d,
+                Err(err) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("loadCodeAssist decode failed: {err}"),
+                    );
+                }
+            };
+            build_passthrough_response(
+                status,
+                &resp_headers,
+                decoded.bytes,
+                decoded.encoding,
+                false,
+            )
         }
         Err(err) => {
             if let Some(cached) = state.cached_load_code_assist(auth_key) {
@@ -554,7 +618,7 @@ async fn handle_experiments_mutate(
     };
     let timeout = Some(Duration::from_secs(10));
 
-    let (upstream_res, _) = if is_baic {
+    let (upstream_res, _) = if is_baic && state.config_snapshot().hook_baicode_prediction_endpoint {
         tokio::join!(
             send_upstream(&state.http, upstreams, method, path_and_query, headers, &body, false, timeout),
             state.sync_remotes_if_stale(
@@ -580,30 +644,54 @@ async fn handle_experiments_mutate(
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let raw = match read_decompressed(resp).await {
-        Ok(b) => b,
+    let decoded = match read_decompressed(resp).await {
+        Ok(d) => d,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, &format!("experiments decode failed: {err}")),
     };
+    let encoding = decoded.encoding;
+    let raw = decoded.bytes;
     if !status.is_success() {
-        return build_passthrough_response(status, &resp_headers, raw);
+        return build_passthrough_response(status, &resp_headers, raw, encoding, false);
+    }
+    if encoding == ContentEncodingKind::Unsupported {
+        warn!(
+            path = %redact_path_query(path_and_query),
+            content_encoding = ?resp_headers.get_all(axum::http::header::CONTENT_ENCODING),
+            "unsupported content-encoding on experiments response; passing through unmodified"
+        );
+        return build_passthrough_response(status, &resp_headers, raw, encoding, false);
     }
 
-    let out = if let Ok(mut doc) = serde_json::from_slice::<Value>(&raw) {
-        if !is_cloud_code {
-            if let Some(obj) = doc.as_object_mut()
-                && !obj.contains_key("experimentConfig")
-                && !obj.contains_key("experiment_config")
-            {
-                obj.insert("experimentConfig".to_owned(), json!({}));
-            }
-        } else if let Some(obj) = doc.as_object_mut()
-            && !obj.contains_key("flags")
-        {
-            obj.insert("flags".to_owned(), json!([]));
+    let mut doc = match serde_json::from_slice::<Value>(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                path = %redact_path_query(path_and_query),
+                error = %err,
+                "experiments JSON parse failed; passing through unmodified"
+            );
+            return build_passthrough_response(status, &resp_headers, raw, encoding, false);
         }
+    };
 
-        let mut modified = false;
-        if is_baic {
+    let baic_inject_custom = is_baic && cfg.hook_baicode_prediction_endpoint;
+    if !is_cloud_code {
+        if (!is_baic || baic_inject_custom)
+            && let Some(obj) = doc.as_object_mut()
+            && !obj.contains_key("experimentConfig")
+            && !obj.contains_key("experiment_config")
+        {
+            obj.insert("experimentConfig".to_owned(), json!({}));
+        }
+    } else if let Some(obj) = doc.as_object_mut()
+        && !obj.contains_key("flags")
+    {
+        obj.insert("flags".to_owned(), json!([]));
+    }
+
+    let mut modified = false;
+    if is_baic {
+        if baic_inject_custom {
             let native_baic_slots = extract_baic_native_slots(&doc);
             if !native_baic_slots.is_empty() {
                 state.set_native_upstream_slots(native_baic_slots);
@@ -614,21 +702,39 @@ async fn handle_experiments_mutate(
                 merge_baic_config_catalog(&mut doc, &cfg, Some(&cached_icons), Some(&saved_slots));
             state.merge_catalog_icons(&live_icons);
             if !assigned_slots.is_empty() {
-                state.set_catalog_slots(assigned_slots);
+                state.merge_catalog_slots(assigned_slots);
             }
             modified |= baic_cat_changed;
-        }
-        if merge_orchestrator_roles(&mut doc, &cfg) {
-            info!(path = %redact_path_query(path_and_query), "injected orchestrator/executor roles into experiments");
-            modified = true;
-        }
-        if modified {
-            serde_json::to_vec(&doc).unwrap_or(raw)
+            if merge_orchestrator_roles(&mut doc, &cfg) {
+                info!(path = %redact_path_query(path_and_query), "injected orchestrator/executor roles into experiments");
+                modified = true;
+            }
         } else {
-            raw
+            // Keep AICODE_ROUTING_FLAGS forced false without injecting custom models or roles
+            // when BAIC prediction RPCs bypass agy-bridge.
+            let mut flags_only_cfg = (*cfg).clone();
+            flags_only_cfg.models.clear();
+            flags_only_cfg.rules.clear();
+            if merge_orchestrator_roles(&mut doc, &flags_only_cfg) {
+                info!(path = %redact_path_query(path_and_query), "suppressed AICode routing flags (BAIC prediction hook disabled)");
+                modified = true;
+            }
+        }
+    } else if merge_orchestrator_roles(&mut doc, &cfg) {
+        info!(path = %redact_path_query(path_and_query), "injected orchestrator/executor roles into experiments");
+        modified = true;
+    }
+
+    let (out, body_mutated) = if modified {
+        match serde_json::to_vec(&doc) {
+            Ok(v) => (v, true),
+            Err(err) => {
+                warn!(path = %redact_path_query(path_and_query), error = %err, "experiments serialization failed; returning original body");
+                (raw, false)
+            }
         }
     } else {
-        raw
+        (raw, false)
     };
 
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
@@ -637,7 +743,7 @@ async fn handle_experiments_mutate(
         path_and_query,
         "experiments",
         "system",
-        "roles_sync",
+        if body_mutated { "roles_sync" } else { "experiments_passthrough" },
         None,
         status.as_u16(),
         elapsed,
@@ -646,7 +752,7 @@ async fn handle_experiments_mutate(
         None,
     );
 
-    build_passthrough_response(status, &resp_headers, out)
+    build_passthrough_response(status, &resp_headers, out, encoding, body_mutated)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,7 +845,9 @@ async fn handle_generation(
             debug!(model = %requested_model, rule = ?matched_rule, "routing to native Google account");
             let cc_upstreams = state.cloud_code_upstreams();
             let owned_baic = if wire == GenerationWire::Baic {
-                baic_upstreams_for_path(path_and_query.split('?').next().unwrap_or(path_and_query))
+                let raw_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+                let norm = normalize_route_path(raw_path);
+                baic_upstreams_for_path(norm.as_ref())
             } else {
                 Vec::new()
             };
@@ -965,8 +1073,10 @@ async fn handle_count_tokens(
             let req = apply_remote_headers(req, &candidate.remote, Some(&effective_session));
             if let Ok(resp) = req.send().await
                 && resp.status().is_success()
-                && let Ok(raw) = read_bounded_bytes(resp, MAX_ERROR_BODY).await
-                && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                && let Ok(decoded) =
+                    read_decompressed_with_timeout(resp, MAX_ERROR_BODY, Duration::from_secs(5)).await
+                && decoded.encoding != ContentEncodingKind::Unsupported
+                && let Ok(val) = serde_json::from_slice::<Value>(&decoded.bytes)
                 && (val.get("totalTokens").is_some() || val.get("totalBillableCharacters").is_some())
             {
                 return json_ok(&val);
@@ -1174,6 +1284,87 @@ async fn dispatch_remote_chain(
                     .unwrap_or_else(|_| json_error(status, "upstream error"));
             }
 
+            if !is_stream {
+                let resp_headers = resp.headers().clone();
+                let decoded = match read_decompressed_with_timeout(resp, MAX_JSON_BODY, ttfb_timeout).await {
+                    Ok(d) => d,
+                    Err(ReadBodyError::Failed(err)) => {
+                        let msg = format!("remote read failed: {err}");
+                        let done_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                        state.traffic.record(
+                            "POST",
+                            path_and_query,
+                            requested_model,
+                            "remote",
+                            &routed_label,
+                            matched_rule,
+                            StatusCode::BAD_GATEWAY.as_u16(),
+                            done_elapsed,
+                            is_stream,
+                            is_web_search,
+                            Some(msg.clone()),
+                        );
+                        return json_error(StatusCode::BAD_GATEWAY, &msg);
+                    }
+                    Err(ReadBodyError::Timeout) => {
+                        let msg = "remote response body timed out";
+                        let done_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                        state.traffic.record(
+                            "POST",
+                            path_and_query,
+                            requested_model,
+                            "remote",
+                            &routed_label,
+                            matched_rule,
+                            StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                            done_elapsed,
+                            is_stream,
+                            is_web_search,
+                            Some(msg.to_owned()),
+                        );
+                        return json_error(StatusCode::GATEWAY_TIMEOUT, msg);
+                    }
+                };
+                let done_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                state.traffic.record(
+                    "POST",
+                    path_and_query,
+                    requested_model,
+                    "remote",
+                    &routed_label,
+                    matched_rule,
+                    status.as_u16(),
+                    done_elapsed,
+                    is_stream,
+                    is_web_search,
+                    None,
+                );
+                if decoded.encoding == ContentEncodingKind::Unsupported {
+                    warn!(
+                        remote = %candidate.remote.id,
+                        content_encoding = ?resp_headers.get_all(axum::http::header::CONTENT_ENCODING),
+                        "unsupported content-encoding on remote response; passing through unmodified"
+                    );
+                    return build_passthrough_response(
+                        status,
+                        &resp_headers,
+                        decoded.bytes,
+                        decoded.encoding,
+                        false,
+                    );
+                }
+                let out = if wrap_cloud_code {
+                    wrap_non_stream_cloud_code(&decoded.bytes)
+                } else {
+                    decoded.bytes
+                };
+                return Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(out))
+                    .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"));
+            }
+
             state.traffic.record(
                 "POST",
                 path_and_query,
@@ -1187,34 +1378,6 @@ async fn dispatch_remote_chain(
                 is_web_search,
                 None,
             );
-
-            if !is_stream {
-                let raw = match tokio::time::timeout(
-                    ttfb_timeout,
-                    read_bounded_bytes(resp, MAX_JSON_BODY),
-                )
-                .await
-                {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(err)) => {
-                        return json_error(StatusCode::BAD_GATEWAY, &format!("remote read failed: {err}"));
-                    }
-                    Err(_) => {
-                        return json_error(StatusCode::GATEWAY_TIMEOUT, "remote response body timed out");
-                    }
-                };
-                let out = if wrap_cloud_code {
-                    wrap_non_stream_cloud_code(&raw)
-                } else {
-                    raw
-                };
-                return Response::builder()
-                    .status(status)
-                    .header("content-type", "application/json")
-                    .body(Body::from(out))
-                    .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"));
-            }
-
             return stream_gemini_sse(resp, wrap_cloud_code, ttfb_timeout, gen_guard);
         }
     }
@@ -1433,8 +1596,12 @@ fn transform_sse_event_data(lines: &[String]) -> String {
     {
         return wrap_sse_json_value(val, trimmed);
     }
-    let mut out = String::with_capacity(joined.len() + lines.len() * 24);
-    for seg in lines {
+    let mut out = String::with_capacity(joined.len() + lines.len() * 26);
+    for (idx, seg) in lines.iter().enumerate() {
+        if idx > 0 {
+            // Separate distinct SSE events with a blank line per WHATWG SSE framing.
+            out.push('\n');
+        }
         out.push_str(&transform_single_sse_data(seg));
     }
     out
@@ -1556,7 +1723,7 @@ async fn stream_account_passthrough(
 
     let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout, Some(gen_guard));
     let mut builder = Response::builder().status(status);
-    copy_response_headers(builder.headers_mut(), &resp_headers, false);
+    copy_response_headers(builder.headers_mut(), &resp_headers, false, false);
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "stream build failed"))
@@ -1603,7 +1770,7 @@ async fn passthrough_upstreams(
     let resp_headers = resp.headers().clone();
     let stream = idle_timeout_stream(resp.bytes_stream(), idle_timeout, None);
     let mut builder = Response::builder().status(status);
-    copy_response_headers(builder.headers_mut(), &resp_headers, false);
+    copy_response_headers(builder.headers_mut(), &resp_headers, false, false);
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "passthrough build failed"))
@@ -1789,48 +1956,109 @@ pub async fn read_bounded_bytes(
     Ok(out)
 }
 
-async fn read_decompressed(resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
-    let is_gzip = resp
-        .headers()
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(30),
-        read_bounded_bytes(resp, MAX_JSON_BODY),
-    )
-    .await
-    .map_err(|_| "upstream response body read timed out".to_owned())??;
-    if !is_gzip {
-        return Ok(bytes);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentEncodingKind {
+    NoneOrIdentity,
+    Gzip,
+    Unsupported,
+}
+
+fn classify_content_encoding(headers: &reqwest::header::HeaderMap) -> ContentEncodingKind {
+    let mut saw_gzip = false;
+    for val in headers.get_all(axum::http::header::CONTENT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            return ContentEncodingKind::Unsupported;
+        };
+        for token in raw.split(',') {
+            let clean = token.trim();
+            if clean.is_empty() || clean.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if clean.eq_ignore_ascii_case("gzip") && !saw_gzip {
+                saw_gzip = true;
+            } else {
+                return ContentEncodingKind::Unsupported;
+            }
+        }
     }
-    let is_large = bytes.len() > 64 * 1024;
-    let decode = move || -> std::result::Result<Vec<u8>, String> {
-        let mut decoder = GzDecoder::new(bytes.as_slice()).take((MAX_JSON_BODY + 1) as u64);
+    if saw_gzip {
+        ContentEncodingKind::Gzip
+    } else {
+        ContentEncodingKind::NoneOrIdentity
+    }
+}
+
+struct DecodedBody {
+    bytes: Vec<u8>,
+    encoding: ContentEncodingKind,
+}
+
+enum ReadBodyError {
+    Timeout,
+    Failed(String),
+}
+
+async fn read_decompressed_with_timeout(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<DecodedBody, ReadBodyError> {
+    let encoding = classify_content_encoding(resp.headers());
+    let bytes = tokio::time::timeout(timeout, read_bounded_bytes(resp, max_bytes))
+        .await
+        .map_err(|_| ReadBodyError::Timeout)?
+        .map_err(ReadBodyError::Failed)?;
+    if encoding != ContentEncodingKind::Gzip {
+        return Ok(DecodedBody { bytes, encoding });
+    }
+    let decoded = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+        let mut decoder = GzDecoder::new(bytes.as_slice()).take((max_bytes + 1) as u64);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-        if out.len() > MAX_JSON_BODY {
-            return Err(format!("decompressed response exceeded {MAX_JSON_BODY} byte limit"));
+        if out.len() > max_bytes {
+            return Err(format!("decompressed response exceeded {max_bytes} byte limit"));
         }
         Ok(out)
-    };
-    if is_large {
-        tokio::task::spawn_blocking(decode)
-            .await
-            .map_err(|e| format!("gzip task failed: {e}"))?
-    } else {
-        decode()
-    }
+    })
+    .await
+    .map_err(|e| ReadBodyError::Failed(format!("gzip task failed: {e}")))?
+    .map_err(ReadBodyError::Failed)?;
+    Ok(DecodedBody {
+        bytes: decoded,
+        encoding: ContentEncodingKind::Gzip,
+    })
+}
+
+async fn read_decompressed(resp: reqwest::Response) -> std::result::Result<DecodedBody, String> {
+    read_decompressed_with_timeout(resp, MAX_JSON_BODY, Duration::from_secs(30))
+        .await
+        .map_err(|err| match err {
+            ReadBodyError::Timeout => "upstream response body read timed out".to_owned(),
+            ReadBodyError::Failed(msg) => msg,
+        })
 }
 
 fn build_passthrough_response(
     status: StatusCode,
     upstream_headers: &reqwest::header::HeaderMap,
     body: Vec<u8>,
+    encoding: ContentEncodingKind,
+    body_mutated: bool,
 ) -> Response<Body> {
+    let preserve_encoding = encoding == ContentEncodingKind::Unsupported;
+    let strip_encoding = !preserve_encoding;
+    let strip_body_hashes = body_mutated || encoding == ContentEncodingKind::Gzip;
     let mut builder = Response::builder().status(status);
-    copy_response_headers(builder.headers_mut(), upstream_headers, true);
-    if let Some(hdrs) = builder.headers_mut() {
+    copy_response_headers(
+        builder.headers_mut(),
+        upstream_headers,
+        strip_encoding,
+        strip_body_hashes,
+    );
+    if let Some(hdrs) = builder.headers_mut()
+        && !preserve_encoding
+        && (body_mutated || !hdrs.contains_key(axum::http::header::CONTENT_TYPE))
+    {
         hdrs.insert(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
@@ -1845,6 +2073,7 @@ fn copy_response_headers(
     dst: Option<&mut HeaderMap>,
     src: &reqwest::header::HeaderMap,
     strip_encoding: bool,
+    strip_body_hashes: bool,
 ) {
     let Some(dst) = dst else {
         return;
@@ -1868,6 +2097,19 @@ fn copy_response_headers(
             continue;
         }
         if strip_encoding && lower == "content-encoding" {
+            continue;
+        }
+        if strip_body_hashes
+            && matches!(
+                lower,
+                "etag"
+                    | "content-md5"
+                    | "digest"
+                    | "content-digest"
+                    | "x-goog-hash"
+                    | "alt-svc"
+            )
+        {
             continue;
         }
         dst.append(name.clone(), value.clone());
@@ -2182,6 +2424,16 @@ pub fn is_google_api_url(raw_url: &str) -> bool {
     lower == "googleapis.com" || lower.ends_with(".googleapis.com")
 }
 
+fn is_loopback_host_name(raw_host: &str) -> bool {
+    let clean_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    clean_host.eq_ignore_ascii_case("127.0.0.1")
+        || clean_host.eq_ignore_ascii_case("localhost")
+        || clean_host == "::1"
+}
+
 /// Return `true` when `raw_url` points back at `agy-bridge`'s own loopback listening port.
 #[must_use]
 pub fn is_self_loop_url(raw_url: &str, bound_port: u16) -> bool {
@@ -2194,10 +2446,26 @@ pub fn is_self_loop_url(raw_url: &str, bound_port: u16) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    let is_loopback = clean_host.eq_ignore_ascii_case("127.0.0.1")
-        || clean_host.eq_ignore_ascii_case("localhost")
-        || clean_host == "::1";
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let is_loopback = is_loopback_host_name(host)
+        || clean.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                if let [0, 0, 0, 0, 0, 0xffff, hi, lo] = v6.segments() {
+                    let [a, b] = hi.to_be_bytes();
+                    let [c, d] = lo.to_be_bytes();
+                    let v4 = std::net::Ipv4Addr::new(a, b, c, d);
+                    return v4.is_loopback() || v4.is_unspecified();
+                }
+                false
+            }
+        });
     is_loopback && parsed.port_or_known_default() == Some(bound_port)
 }
 
@@ -2243,41 +2511,43 @@ fn authorization_fingerprint(headers: &HeaderMap) -> u64 {
     fnv1a_64(&[val.as_bytes()])
 }
 
-fn extract_model_from_json(parsed: &Value) -> Option<String> {
-    parsed
-        .get("model")
-        .and_then(Value::as_str)
-        .or_else(|| parsed.get("modelId").and_then(Value::as_str))
-        .or_else(|| parsed.get("model_id").and_then(Value::as_str))
-        .or_else(|| {
-            parsed
-                .get("aicode")
-                .and_then(|a| a.get("experience"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            parsed
-                .get("request")
-                .and_then(|r| {
-                    r.get("model")
-                        .or_else(|| r.get("modelId"))
-                        .or_else(|| r.get("model_id"))
-                        .or_else(|| r.get("aicode").and_then(|a| a.get("experience")))
-                })
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            parsed
-                .get("generateContentRequest")
-                .or_else(|| parsed.get("generate_content_request"))
-                .and_then(|r| {
-                    r.get("model")
-                        .or_else(|| r.get("aicode").and_then(|a| a.get("experience")))
-                })
-                .and_then(Value::as_str)
-        })
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn extract_model_from_json(parsed: &Value) -> Option<String> {
+    let candidates = [
+        parsed.get("model"),
+        parsed.get("modelId"),
+        parsed.get("model_id"),
+        parsed.get("aicode").and_then(|a| a.get("experience")),
+        parsed.get("request").and_then(|r| r.get("model")),
+        parsed.get("request").and_then(|r| r.get("modelId")),
+        parsed.get("request").and_then(|r| r.get("model_id")),
+        parsed
+            .get("request")
+            .and_then(|r| r.get("aicode"))
+            .and_then(|a| a.get("experience")),
+        parsed
+            .get("generateContentRequest")
+            .and_then(|r| r.get("model")),
+        parsed
+            .get("generateContentRequest")
+            .and_then(|r| r.get("aicode"))
+            .and_then(|a| a.get("experience")),
+        parsed
+            .get("generate_content_request")
+            .and_then(|r| r.get("model")),
+        parsed
+            .get("generate_content_request")
+            .and_then(|r| r.get("aicode"))
+            .and_then(|a| a.get("experience")),
+    ];
+    candidates
+        .into_iter()
+        .find_map(non_empty_trimmed_str)
         .map(ToOwned::to_owned)
 }
 
@@ -2295,18 +2565,22 @@ fn body_has_synthetic_model(state: &AppState, body: &[u8]) -> bool {
 }
 
 fn path_has_synthetic_model(state: &AppState, path: &str) -> bool {
-    let Some(rest) = path
+    let norm = normalize_route_path(path);
+    let rest = norm
         .strip_prefix("/v1beta/models/")
-        .or_else(|| path.strip_prefix("/v1/models/"))
-    else {
+        .or_else(|| norm.strip_prefix("/v1/models/"))
+        .or_else(|| norm.rsplit_once("/models/").map(|(_, after)| after));
+    let Some(rest) = rest else {
         return false;
     };
-    let model = rest
+    let raw_model = rest
         .rsplit_once(':')
         .map_or(rest, |(m, _)| m)
         .split('/')
         .next()
         .unwrap_or("");
+    let decoded = percent_decode_once(raw_model);
+    let model = decoded.trim();
     !model.is_empty() && resolve_slot_and_synthetic(state, model).2
 }
 
@@ -2414,28 +2688,34 @@ pub(crate) fn apply_remote_headers(
     let mut has_vertex_shared_hdr = false;
     for (k, v) in &remote.custom_headers {
         let key = k.trim();
-        if !key.is_empty() {
-            if key.eq_ignore_ascii_case("x-goog-api-key") {
-                has_goog_api_key_hdr = true;
-            } else if key.eq_ignore_ascii_case("authorization") {
-                has_auth_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-session-id") {
-                has_session_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-parent-session-id") {
-                has_parent_session_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-conversation-id") {
-                has_conv_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-agy-bridge-client") {
-                has_bridge_client_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-agy-bridge-request-type") {
-                has_bridge_req_type_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-goog-request-reason") {
-                has_goog_reason_hdr = true;
-            } else if key.eq_ignore_ascii_case("x-vertex-ai-llm-shared-request-type") {
-                has_vertex_shared_hdr = true;
-            }
-            req_builder = req_builder.header(key, v.trim());
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("host")
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("content-type")
+            || key.eq_ignore_ascii_case("accept-encoding")
+        {
+            continue;
         }
+        if key.eq_ignore_ascii_case("x-goog-api-key") {
+            has_goog_api_key_hdr = true;
+        } else if key.eq_ignore_ascii_case("authorization") {
+            has_auth_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-session-id") {
+            has_session_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-parent-session-id") {
+            has_parent_session_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-conversation-id") {
+            has_conv_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-agy-bridge-client") {
+            has_bridge_client_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-agy-bridge-request-type") {
+            has_bridge_req_type_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-goog-request-reason") {
+            has_goog_reason_hdr = true;
+        } else if key.eq_ignore_ascii_case("x-vertex-ai-llm-shared-request-type") {
+            has_vertex_shared_hdr = true;
+        }
+        req_builder = req_builder.header(key, v.trim());
     }
     if !remote.api_key.trim().is_empty() {
         match remote.auth_style {
@@ -2692,6 +2972,98 @@ fn sanitize_gemini_body(val: Value, allow_count_tokens_wrapper: bool) -> Value {
     sanitize_gemini_body_inner(val, allow_count_tokens_wrapper, false)
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(s) => std::borrow::Cow::Owned(s),
+        Err(err) => std::borrow::Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
+}
+
+/// Normalize route paths for matching and synthetic-model guards:
+/// trim trailing slashes (except root `/`) and decode `%3A`/`%3a` to `:`.
+fn normalize_route_path(path: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    let bytes = trimmed.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && bytes[i + 1] == b'3'
+            && (bytes[i + 2] == b'A' || bytes[i + 2] == b'a')
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(trimmed.len()));
+            buf.push_str(&trimmed[last..i]);
+            buf.push(':');
+            i += 3;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&trimmed[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(trimmed),
+    }
+}
+
+fn query_has_alt_sse(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(q.as_bytes())
+        .any(|(k, v)| k.eq_ignore_ascii_case("alt") && v.eq_ignore_ascii_case("sse"))
+}
+
+fn extract_path_model(path: &str) -> Option<String> {
+    let (_, after_models) = path.rsplit_once("/models/")?;
+    let (raw_model, _) = after_models.rsplit_once(':')?;
+    if raw_model.is_empty() || raw_model.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_once(raw_model);
+    let clean = decoded.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
 fn is_cloud_code_path(path: &str) -> bool {
     path.starts_with("/v1internal:") || path.starts_with("/v1internal/")
 }
@@ -2720,9 +3092,11 @@ fn baic_upstreams_for_path(path: &str) -> Vec<String> {
             .next()
             .unwrap_or("")
             .trim();
+        // RFC 1035 DNS label limit is 63 chars; `"-businessaicode"` consumes 15 chars, leaving <= 48.
         if !loc.is_empty()
-            && loc.len() <= 63
+            && loc.len() <= 48
             && !loc.eq_ignore_ascii_case("global")
+            && !loc.contains("--")
             && loc
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -2739,10 +3113,13 @@ fn baic_upstreams_for_path(path: &str) -> Vec<String> {
 }
 
 fn parse_standard_gemini_action(path: &str) -> Option<(String, String)> {
-    let rest = path
+    let norm = normalize_route_path(path);
+    let rest = norm
         .strip_prefix("/v1beta/models/")
-        .or_else(|| path.strip_prefix("/v1/models/"))?;
-    let (model, action) = rest.rsplit_once(':')?;
+        .or_else(|| norm.strip_prefix("/v1/models/"))?;
+    let (raw_model, action) = rest.rsplit_once(':')?;
+    let decoded = percent_decode_once(raw_model);
+    let model = decoded.trim();
     if model.is_empty() || action.is_empty() {
         return None;
     }
@@ -2765,10 +3142,7 @@ pub fn is_loopback_host(headers: &HeaderMap) -> bool {
     let Ok(authority) = trimmed.parse::<axum::http::uri::Authority>() else {
         return false;
     };
-    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("127.0.0.1")
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
+    is_loopback_host_name(authority.host())
 }
 
 fn json_ok(val: &Value) -> Response<Body> {
@@ -3233,10 +3607,10 @@ mod tests {
             "{\"candidates\":[{\"finishReason\":\"STOP\"}]}".to_owned(),
             "[DONE]".to_owned(),
         ]);
-        let consec_lines: Vec<&str> = consec.lines().collect();
-        assert_eq!(consec_lines.len(), 2);
-        assert!(consec_lines[0].contains("\"response\""));
-        assert_eq!(consec_lines[1], "data: [DONE]");
+        let consec_events: Vec<&str> = consec.split("\n\n").collect();
+        assert_eq!(consec_events.len(), 2);
+        assert!(consec_events[0].contains("\"response\""));
+        assert_eq!(consec_events[1], "data: [DONE]\n");
 
         // Cross-boundary artifact scrubbing strips thoughtSignature and googleapis fileUri:
         let mut cross = json!({
@@ -3538,5 +3912,242 @@ mod tests {
             .as_deref(),
             Some("custom-cpa-gpt-6-3-astra-high")
         );
+    }
+
+    #[test]
+    fn response_encoding_headers_query_and_path_hardening() {
+        // 1. Content-Encoding classification: only single `gzip` (plus optional `identity`) decodes.
+        let mut h = HeaderMap::new();
+        assert_eq!(classify_content_encoding(&h), ContentEncodingKind::NoneOrIdentity);
+        h.insert("content-encoding", HeaderValue::from_static("identity"));
+        assert_eq!(classify_content_encoding(&h), ContentEncodingKind::NoneOrIdentity);
+        h.insert("content-encoding", HeaderValue::from_static(" GZIP "));
+        assert_eq!(classify_content_encoding(&h), ContentEncodingKind::Gzip);
+        h.insert("content-encoding", HeaderValue::from_static("gzip, identity"));
+        assert_eq!(classify_content_encoding(&h), ContentEncodingKind::Gzip);
+        for unsupported in ["br", "deflate", "zstd", "x-gzip", "gzip, br", "gzip, gzip"] {
+            let mut uh = HeaderMap::new();
+            uh.insert("content-encoding", HeaderValue::from_static(unsupported));
+            assert_eq!(
+                classify_content_encoding(&uh),
+                ContentEncodingKind::Unsupported,
+                "expected unsupported for '{unsupported}'"
+            );
+        }
+        let mut multi = HeaderMap::new();
+        multi.append("content-encoding", HeaderValue::from_static("gzip"));
+        multi.append("content-encoding", HeaderValue::from_static("br"));
+        assert_eq!(classify_content_encoding(&multi), ContentEncodingKind::Unsupported);
+
+        // 2. Passthrough preserves encoding/type/etag for unsupported encodings, strips hashes when mutated/decoded.
+        let mut up = HeaderMap::new();
+        up.insert("content-encoding", HeaderValue::from_static("br"));
+        up.insert("content-type", HeaderValue::from_static("text/plain"));
+        up.insert("etag", HeaderValue::from_static("\"v1\""));
+        up.insert("content-md5", HeaderValue::from_static("abc"));
+        up.insert("digest", HeaderValue::from_static("sha-256=xyz"));
+        up.insert("content-digest", HeaderValue::from_static("sha-256=:xyz:"));
+        up.insert("x-goog-hash", HeaderValue::from_static("crc32c=123"));
+        up.insert("alt-svc", HeaderValue::from_static("h3=\":443\""));
+
+        let raw_br = build_passthrough_response(
+            StatusCode::OK,
+            &up,
+            vec![1, 2, 3],
+            ContentEncodingKind::Unsupported,
+            false,
+        );
+        assert_eq!(raw_br.headers().get("content-encoding").and_then(|v| v.to_str().ok()), Some("br"));
+        assert_eq!(raw_br.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("text/plain"));
+        assert!(raw_br.headers().get("etag").is_some());
+
+        let mutated = build_passthrough_response(
+            StatusCode::OK,
+            &up,
+            b"{}".to_vec(),
+            ContentEncodingKind::Gzip,
+            true,
+        );
+        assert!(mutated.headers().get("content-encoding").is_none());
+        assert_eq!(mutated.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
+        for stripped in ["etag", "content-md5", "digest", "content-digest", "x-goog-hash", "alt-svc"] {
+            assert!(mutated.headers().get(stripped).is_none(), "expected '{stripped}' stripped");
+        }
+
+        // Unmutated non-encoded passthrough keeps upstream content-type and etag.
+        let mut html_hdrs = HeaderMap::new();
+        html_hdrs.insert("content-type", HeaderValue::from_static("text/html"));
+        html_hdrs.insert("etag", HeaderValue::from_static("\"h1\""));
+        let html_resp = build_passthrough_response(
+            StatusCode::BAD_GATEWAY,
+            &html_hdrs,
+            b"bad".to_vec(),
+            ContentEncodingKind::NoneOrIdentity,
+            false,
+        );
+        assert_eq!(html_resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("text/html"));
+        assert!(html_resp.headers().get("etag").is_some());
+
+        // 3. apply_remote_headers blocks host, content-length, content-type, accept-encoding.
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("Host".to_owned(), "evil.example".to_owned());
+        custom.insert("Content-Length".to_owned(), "999".to_owned());
+        custom.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        custom.insert("Accept-Encoding".to_owned(), "gzip, br".to_owned());
+        custom.insert("X-Custom-Ok".to_owned(), "yes".to_owned());
+        let remote = RemoteConfig {
+            id: "r".to_owned(),
+            name: "R".to_owned(),
+            enabled: true,
+            base_url: "http://127.0.0.1:8317".to_owned(),
+            auth_style: AuthStyle::GoogApiKey,
+            api_key: "k".to_owned(),
+            custom_headers: custom,
+        };
+        let req = apply_remote_headers(
+            reqwest::Client::new()
+                .post("http://127.0.0.1:8317/v1beta/models/m:generateContent")
+                .header("content-type", "application/json"),
+            &remote,
+            None,
+        )
+        .build()
+        .expect("build");
+        assert!(req.headers().get("host").is_none());
+        assert!(req.headers().get("content-length").is_none());
+        assert!(req.headers().get("accept-encoding").is_none());
+        assert_eq!(req.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
+        assert_eq!(req.headers().get("x-custom-ok").and_then(|v| v.to_str().ok()), Some("yes"));
+
+        // 4. Exact alt=sse query parameter parsing.
+        assert!(query_has_alt_sse(Some("alt=sse")));
+        assert!(query_has_alt_sse(Some("key=abc&alt=SSE")));
+        assert!(query_has_alt_sse(Some("alt=%73se")));
+        assert!(!query_has_alt_sse(None));
+        assert!(!query_has_alt_sse(Some("alt=sse2")));
+        assert!(!query_has_alt_sse(Some("foo=alt=sse")));
+        assert!(!query_has_alt_sse(Some("alt=json")));
+
+        // 5. Percent-encoded %3A and trailing slash normalization + synthetic guards.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = AppState::new(store, false).expect("state");
+        assert_eq!(
+            normalize_route_path("/v1beta/models/MODEL_PLACEHOLDER_M800%3AgenerateContent/"),
+            "/v1beta/models/MODEL_PLACEHOLDER_M800:generateContent"
+        );
+        assert_eq!(normalize_route_path("/v1beta/models/a%2Fb%3afoo/"), "/v1beta/models/a%2Fb:foo");
+        assert_eq!(
+            parse_standard_gemini_action("/v1beta/models/MODEL_PLACEHOLDER_M800%3AgenerateContent/"),
+            Some(("MODEL_PLACEHOLDER_M800".to_owned(), "generateContent".to_owned()))
+        );
+        assert!(path_has_synthetic_model(&state, "/v1beta/models/MODEL_PLACEHOLDER_M800%3AgenerateContent"));
+        assert!(path_has_synthetic_model(&state, "/v1beta/models/%4DODEL_PLACEHOLDER_M800%3Aunknown/"));
+        assert!(path_has_synthetic_model(&state, "/v1beta/models/custom%2Dcpa%2Dfoo/"));
+        assert!(!path_has_synthetic_model(&state, "/v1beta/models/gemini-2.5-pro%3AgenerateContent"));
+        assert_eq!(
+            extract_path_model("/v1beta/projects/p/locations/us-central1/models/MODEL_PLACEHOLDER_M800:streamGenerateContent"),
+            Some("MODEL_PLACEHOLDER_M800".to_owned())
+        );
+        assert_eq!(
+            extract_path_model("/v1beta/projects/p/locations/us-central1:generateContent"),
+            None
+        );
+
+        // 6. extract_model_from_json skips empty/whitespace/null/non-string per candidate.
+        assert_eq!(
+            extract_model_from_json(&json!({
+                "model": "   ",
+                "modelId": null,
+                "model_id": 42,
+                "aicode": { "experience": "custom-exp" }
+            }))
+            .as_deref(),
+            Some("custom-exp")
+        );
+        assert_eq!(
+            extract_model_from_json(&json!({
+                "model": "",
+                "request": { "model": null, "modelId": "custom-req-id" }
+            }))
+            .as_deref(),
+            Some("custom-req-id")
+        );
+        assert_eq!(
+            extract_model_from_json(&json!({
+                "generateContentRequest": { "model": "", "aicode": { "experience": "custom-gcr" } }
+            }))
+            .as_deref(),
+            Some("custom-gcr")
+        );
+
+        // 7. BAIC DNS label length <= 48 and no consecutive/leading/trailing hyphens.
+        let loc_48 = "a".repeat(48);
+        let loc_49 = "a".repeat(49);
+        assert_eq!(
+            baic_upstreams_for_path(&format!("/v1beta/projects/p/locations/{loc_48}:fetchConfig")),
+            vec![
+                format!("https://{loc_48}-businessaicode.googleapis.com"),
+                BAICODE_ORIGIN.to_owned(),
+            ]
+        );
+        assert_eq!(
+            baic_upstreams_for_path(&format!("/v1beta/projects/p/locations/{loc_49}:fetchConfig")),
+            vec![BAICODE_ORIGIN.to_owned()]
+        );
+        for bad_loc in ["us--central1", "-us-central1", "us-central1-"] {
+            assert_eq!(
+                baic_upstreams_for_path(&format!("/v1beta/projects/p/locations/{bad_loc}:fetchConfig")),
+                vec![BAICODE_ORIGIN.to_owned()],
+                "expected bad loc rejected: {bad_loc}"
+            );
+        }
+        let norm_loc = normalize_route_path("/v1beta/projects/p/locations/us-central1%3AfetchConfig");
+        assert_eq!(
+            baic_upstreams_for_path(norm_loc.as_ref()),
+            vec![
+                "https://us-central1-businessaicode.googleapis.com".to_owned(),
+                BAICODE_ORIGIN.to_owned(),
+            ]
+        );
+
+        // 8. Loopback trailing-dot & extended self-loop checks (without allowing 0.0.0.0 as Host).
+        assert!(is_self_loop_url("http://localhost.:24190/v1beta", 24190));
+        assert!(is_self_loop_url("http://127.0.0.2:24190/v1beta", 24190));
+        assert!(is_self_loop_url("http://0.0.0.0:24190/v1beta", 24190));
+        assert!(is_self_loop_url("http://[::ffff:127.0.0.1]:24190/v1beta", 24190));
+        let mut dot_host = HeaderMap::new();
+        dot_host.insert("host", HeaderValue::from_static("localhost.:24190"));
+        assert!(is_loopback_host(&dot_host));
+        let mut any_host = HeaderMap::new();
+        any_host.insert("host", HeaderValue::from_static("0.0.0.0:24190"));
+        assert!(!is_loopback_host(&any_host));
+    }
+
+    #[tokio::test]
+    async fn handle_proxy_blocks_percent_encoded_and_trailing_slash_synthetic_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::config::ConfigStore::open_in(dir.path().to_path_buf()).expect("store");
+        let state = Arc::new(AppState::new(store, false).expect("state"));
+
+        for (method, uri) in [
+            (Method::POST, "/v1beta/models/MODEL_PLACEHOLDER_M800%3AgenerateContent"),
+            (Method::POST, "/v1beta/models/MODEL_PLACEHOLDER_M800%3AgenerateContent/"),
+            (Method::POST, "/v1beta/models/%4DODEL_PLACEHOLDER_M800%3AunknownRpc/"),
+            (Method::POST, "/v1beta/projects/p/locations/us-central1/models/MODEL_PLACEHOLDER_M800%3AcountTokens"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "127.0.0.1:24190")
+                .body(Body::from("{}"))
+                .expect("req");
+            let resp = handle_proxy(State(Arc::clone(&state)), req).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "expected 503 synthetic block for {uri}"
+            );
+        }
     }
 }

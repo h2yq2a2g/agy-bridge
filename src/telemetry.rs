@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -73,20 +74,53 @@ pub struct TrafficLog {
 
 static NATIVE_CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn write_native_cache_sync(path: &PathBuf, list: &[ObservedNativeModel]) {
+fn write_native_cache_sync(path: &Path, list: &[ObservedNativeModel]) {
     let _write_guard = NATIVE_CACHE_WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Ok(json) = serde_json::to_string_pretty(list) {
-        let nonce: u32 = rand::random();
-        let tmp = path.with_extension(format!("json.{}.{nonce:08x}.tmp", std::process::id()));
-        if fs::write(&tmp, format!("{json}\n")).is_ok() && fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+    let json = match serde_json::to_string_pretty(list) {
+        Ok(j) => j,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to serialize native model cache");
+            return;
         }
+    };
+    let nonce: u32 = rand::random();
+    let tmp = path.with_extension(format!("json.{}.{nonce:08x}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        tracing::warn!(path = %tmp.display(), error = %err, "failed to write native model cache temp file");
+        return;
+    }
+    if let Err(first_err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(path);
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            tracing::warn!(
+                path = %path.display(),
+                first_error = %first_err,
+                error = %err,
+                "failed to replace native model cache file"
+            );
+        }
+    }
+}
+
+fn evict_one_native_model(map: &mut BTreeMap<String, ObservedNativeModel>) {
+    if let Some(evict_key) = map
+        .iter()
+        .min_by_key(|(_, m)| (m.hits, m.last_seen_ms))
+        .map(|(k, _)| k.clone())
+    {
+        map.remove(&evict_key);
     }
 }
 
@@ -169,7 +203,7 @@ impl TrafficLog {
             latency_ms,
             stream,
             is_web_search,
-            error,
+            error: error.map(|e| crate::logs::redact_secrets(&e)),
         });
     }
 
@@ -210,28 +244,42 @@ impl TrafficLog {
                     .native_models
                     .retain(|id, _| active_ids.contains(id.as_str()));
             }
+            while guard.native_models.len() > MAX_NATIVE_MODELS {
+                evict_one_native_model(&mut guard.native_models);
+            }
+            // Pass 1: refresh existing entries so active hit counts are preserved at the cap.
             for (id, display, in_picker) in models {
                 if is_disabled_model_id(id) {
                     continue;
                 }
+                if let Some(existing) = guard.native_models.get_mut(id) {
+                    let category = if *in_picker { "picker" } else { "background" };
+                    existing.display_name.clone_from(display);
+                    if existing.category != category {
+                        existing.category = category.to_owned();
+                    }
+                    existing.last_seen_ms = now_ms;
+                }
+            }
+            // Pass 2: insert newly discovered models up to MAX_NATIVE_MODELS.
+            for (id, display, in_picker) in models {
+                if is_disabled_model_id(id) || guard.native_models.contains_key(id) {
+                    continue;
+                }
+                if guard.native_models.len() >= MAX_NATIVE_MODELS {
+                    break;
+                }
                 let category = if *in_picker { "picker" } else { "background" };
-                guard
-                    .native_models
-                    .entry(id.clone())
-                    .and_modify(|existing| {
-                        existing.display_name.clone_from(display);
-                        if existing.category != category {
-                            existing.category = category.to_owned();
-                        }
-                        existing.last_seen_ms = now_ms;
-                    })
-                    .or_insert_with(|| ObservedNativeModel {
+                guard.native_models.insert(
+                    id.clone(),
+                    ObservedNativeModel {
                         id: id.clone(),
                         display_name: display.clone(),
                         category: category.to_owned(),
                         hits: 0,
                         last_seen_ms: now_ms,
-                    });
+                    },
+                );
             }
             guard.native_models.values().cloned().collect::<Vec<_>>()
         };
@@ -261,14 +309,8 @@ impl TrafficLog {
                 existing.last_seen_ms = now_ms;
                 None
             } else {
-                if guard.native_models.len() >= MAX_NATIVE_MODELS
-                    && let Some(evict_key) = guard
-                        .native_models
-                        .iter()
-                        .min_by_key(|(_, m)| (m.hits, m.last_seen_ms))
-                        .map(|(k, _)| k.clone())
-                {
-                    guard.native_models.remove(&evict_key);
+                if guard.native_models.len() >= MAX_NATIVE_MODELS {
+                    evict_one_native_model(&mut guard.native_models);
                 }
                 guard.native_models.insert(
                     clean.to_owned(),
@@ -366,5 +408,53 @@ mod tests {
         // Empty/malformed catalog refresh must not wipe the cache.
         log.record_native_catalog(&[]);
         assert_eq!(log.native_models_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn redacts_secrets_in_recorded_traffic_errors() {
+        let log = TrafficLog::default();
+        log.record(
+            "POST",
+            "/v1beta/models/gemini:generateContent?key=AIzaShouldRedact",
+            "gemini-4",
+            "remote",
+            "https://example.com",
+            None,
+            401,
+            12,
+            false,
+            false,
+            Some("upstream failed: Authorization: Bearer eyJsecret.tok key=AIzaEcho12345 sk-proj-999999".to_owned()),
+        );
+        let (_, events) = log.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].path,
+            "/v1beta/models/gemini:generateContent?key=[redacted]"
+        );
+        let err = events[0].error.as_deref().expect("error");
+        assert!(!err.contains("eyJsecret.tok"));
+        assert!(!err.contains("AIzaEcho12345"));
+        assert!(!err.contains("sk-proj-999999"));
+        assert!(err.contains("[redacted]"));
+    }
+
+    #[test]
+    fn record_native_catalog_enforces_max_native_models_cap() {
+        let log = TrafficLog::default();
+        let catalog: Vec<(String, String, bool)> = (0..MAX_NATIVE_MODELS + 50)
+            .map(|i| (format!("gemini-test-{i}"), format!("Test {i}"), true))
+            .collect();
+        log.record_native_catalog(&catalog);
+        assert_eq!(log.native_models_snapshot().len(), MAX_NATIVE_MODELS);
+
+        // Existing entries with hits remain intact when a large refresh arrives.
+        log.record_native_hit("gemini-test-5", false);
+        let mut expanded = catalog;
+        expanded.insert(0, ("gemini-extra-new".to_owned(), "Extra".to_owned(), true));
+        log.record_native_catalog(&expanded);
+        let snap = log.native_models_snapshot();
+        assert_eq!(snap.len(), MAX_NATIVE_MODELS);
+        assert!(snap.iter().any(|m| m.id == "gemini-test-5" && m.hits == 1));
     }
 }

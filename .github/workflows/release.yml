@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional release version (e.g. v0.1.0); defaults to Cargo.toml version'
+        description: 'Optional release version (e.g. v1.0.33); defaults to Cargo.toml version'
         required: false
         default: ''
 
 permissions:
-  contents: write
+  contents: read
+
+# Supply-chain note: action refs and the Chocolatey Inno Setup install below use tags/unpinned
+# versions; pin third-party actions to verified 40-char commit SHAs and choco --version=<x.y.z>
+# when tightening release provenance.
 
 jobs:
   build-windows-installer:
@@ -47,39 +51,68 @@ jobs:
           }
 
           $cargoToml = Get-Content -Raw Cargo.toml
+          $pkgVersionPattern = '(?ms)(^\[package\][^\r\n]*\r?\n(?:(?!^\[)[^\r\n]*\r?\n)*?^version\s*=\s*)"([^"]+)"'
+          $m = [regex]::Match($cargoToml, $pkgVersionPattern)
+          if (-not $m.Success) { throw "Could not determine [package].version from Cargo.toml" }
+          $currentVersion = $m.Groups[2].Value
+          $cargoLocked = "--locked"
+
           if ($rawTag -ne "") {
             if ($rawTag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') {
               throw "Invalid release tag format: $rawTag"
             }
             $version = $rawTag.TrimStart('v', 'V')
-            $updated = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
-            Set-Content -Path Cargo.toml -Value $updated -NoNewline
+            if ($version -ne $currentVersion) {
+              $updated = [regex]::Replace($cargoToml, $pkgVersionPattern, "`${1}`"$version`"", 1)
+              Set-Content -Path Cargo.toml -Value $updated -NoNewline
+              # Cargo.lock still records the committed version after rewriting Cargo.toml.
+              $cargoLocked = ""
+            }
             $tagName = if ($rawTag.StartsWith('v')) { $rawTag } else { "v$version" }
           } else {
-            $m = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-            if (-not $m.Success) { throw "Could not determine version from Cargo.toml" }
-            $version = $m.Groups[1].Value
+            $version = $currentVersion
             $tagName = "v$version"
           }
 
           echo "version=$version" >> $env:GITHUB_OUTPUT
           echo "tag=$tagName" >> $env:GITHUB_OUTPUT
-          Write-Host "Building agy-bridge version $version (tag: $tagName)"
+          echo "cargo_locked=$cargoLocked" >> $env:GITHUB_OUTPUT
+          Write-Host "Building agy-bridge version $version (tag: $tagName, locked: $([bool]$cargoLocked))"
 
+      - name: Verify Web UI JavaScript syntax
+        run: node --check web/app.js
+
+      # Uses --locked whenever Cargo.toml [package].version matches Cargo.lock.
       - name: Run unit and integration tests
-        run: cargo test --all-targets
+        shell: pwsh
+        env:
+          CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
+        run: |
+          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
+          cargo test @locked --all-targets
 
       - name: Run clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        shell: pwsh
+        env:
+          CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
+        run: |
+          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
+          cargo clippy @locked --all-targets -- -D warnings
 
       - name: Build release binary
-        run: cargo build --release
+        shell: pwsh
+        env:
+          CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
+        run: |
+          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
+          cargo build @locked --release
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
+            # Unpinned until a verified Chocolatey package version is selected.
             choco install innosetup -y --no-progress
           }
           if (-not (Test-Path $iscc)) {
@@ -143,6 +176,17 @@ jobs:
           else
             raw_tag="$INPUT_TAG"
           fi
+          current_version=$(awk '
+            /^\[/ { in_pkg = ($0 ~ /^\[package\][[:space:]]*$/) }
+            in_pkg && /^version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml)
+          if [ -z "$current_version" ]; then
+            echo "Could not determine [package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          cargo_locked="--locked"
           if [ -n "$raw_tag" ]; then
             if ! printf '%s' "$raw_tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
               echo "Invalid release tag format: $raw_tag" >&2
@@ -150,20 +194,40 @@ jobs:
             fi
             version="${raw_tag#v}"
             version="${version#V}"
-            sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${version}\"/" Cargo.toml
+            if [ "$version" != "$current_version" ]; then
+              awk -v ver="$version" '
+                /^\[/ { in_pkg = ($0 ~ /^\[package\][[:space:]]*$/) }
+                in_pkg && !done && /^version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+                  sub(/"[^"]+"/, "\"" ver "\"")
+                  done = 1
+                }
+                { print }
+                END { if (!done) exit 1 }
+              ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+              # Cargo.lock still records the committed version after rewriting Cargo.toml.
+              cargo_locked=""
+            fi
             tag_name="v${version}"
           else
-            version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+            version="$current_version"
             tag_name="v${version}"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag_name" >> "$GITHUB_OUTPUT"
+          echo "cargo_locked=$cargo_locked" >> "$GITHUB_OUTPUT"
+
+      # Uses --locked whenever Cargo.toml [package].version matches Cargo.lock.
+      - name: Run headless unit and integration tests
+        env:
+          CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
+        run: cargo test ${CARGO_LOCKED:+$CARGO_LOCKED} --no-default-features --all-targets
 
       - name: Build static Linux binary (headless)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --no-default-features --target ${{ matrix.target }}
+          CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
+        run: cargo build ${CARGO_LOCKED:+$CARGO_LOCKED} --release --no-default-features --target ${{ matrix.target }}
 
       - name: Stage Linux artifact
         run: |
@@ -185,6 +249,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows-installer, build-linux-headless]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -192,18 +258,39 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Merge SHA256SUMS
+      - name: Merge and verify SHA256SUMS
         run: |
           cd release-artifacts
           cat SHA256SUMS.txt SHA256SUMS-linux-*.txt | tr -d '\r' > SHA256SUMS.merged.txt
           mv -f SHA256SUMS.merged.txt SHA256SUMS.txt
           rm -f SHA256SUMS-linux-*.txt
+
+          line_count=$(wc -l < SHA256SUMS.txt)
+          if [ "$line_count" -ne 3 ]; then
+            echo "Expected exactly 3 checksum entries, found $line_count:" >&2
+            cat SHA256SUMS.txt >&2
+            exit 1
+          fi
+          for pat in \
+            '^[0-9a-f]{64}  agy-bridge-setup-v[^ ]+\.exe$' \
+            '^[0-9a-f]{64}  agy-bridge-linux-x86_64$' \
+            '^[0-9a-f]{64}  agy-bridge-linux-aarch64$'; do
+            if [ "$(grep -Ec "$pat" SHA256SUMS.txt)" -ne 1 ]; then
+              echo "Missing or duplicate SHA256SUMS entry matching $pat:" >&2
+              cat SHA256SUMS.txt >&2
+              exit 1
+            fi
+          done
+          sha256sum -c SHA256SUMS.txt
           ls -lh
 
+      # Prerelease tags (containing '-') must stay off /releases/latest so auto-update ignores them.
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             release-artifacts/agy-bridge-setup-v*.exe
             release-artifacts/agy-bridge-linux-*

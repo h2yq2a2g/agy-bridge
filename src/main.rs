@@ -13,7 +13,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use agy_bridge::antigravity::{detect_status, launch_with_proxy_detailed};
 use agy_bridge::config::ConfigStore;
 use agy_bridge::logs::{RuntimeLog, RuntimeLogLayer};
-use agy_bridge::{AppState, serve, tray, updater};
+use agy_bridge::{AppState, serve_with_listener, tray, updater};
 
 #[derive(Debug, Parser)]
 #[command(name = "agy-bridge", version, about = "Local Gemini-wire proxy bridge and web control plane for Antigravity Desktop")]
@@ -51,7 +51,15 @@ fn attach_parent_console_if_cli() {
     let wants_console = std::env::args().skip(1).any(|arg| {
         matches!(
             arg.as_str(),
-            "status" | "launch" | "import-config" | "--help" | "-h" | "--version" | "-V" | "help"
+            "status"
+                | "launch"
+                | "import-config"
+                | "--no-tray"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "help"
         )
     });
     if wants_console {
@@ -133,6 +141,14 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&shutdown),
             )?);
 
+            // Bind the single-instance listening socket BEFORE spawning tray, updater,
+            // monitor, browser-open, or auto-launch tasks so a duplicate launch exits cleanly.
+            let cfg = state.config_snapshot();
+            let addr = agy_bridge::resolve_bind_addr(&cfg.server.host, cfg.server.port)?;
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let actual_port = listener.local_addr()?.port();
+            state.set_bound_endpoint(cfg.server.host.clone(), actual_port);
+
             updater::spawn_background_checks(Arc::clone(&state));
             state.spawn_antigravity_monitor();
 
@@ -145,7 +161,13 @@ async fn main() -> anyhow::Result<()> {
             if open_browser {
                 let open_state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    open_state.wait_ready().await;
+                    tokio::select! {
+                        () = open_state.wait_shutdown() => return,
+                        () = open_state.wait_ready() => {}
+                    }
+                    if open_state.is_shutting_down() {
+                        return;
+                    }
                     let auth_url = open_state.issue_auth_url();
                     tracing::info!(url = %open_state.proxy_url(), "opening config UI in default browser");
                     let _ = open::that(auth_url);
@@ -155,7 +177,13 @@ async fn main() -> anyhow::Result<()> {
             if launch {
                 let launch_state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    launch_state.wait_ready().await;
+                    tokio::select! {
+                        () = launch_state.wait_shutdown() => return,
+                        () = launch_state.wait_ready() => {}
+                    }
+                    if launch_state.is_shutting_down() {
+                        return;
+                    }
                     match tokio::task::spawn_blocking(move || launch_state.launch_antigravity_app())
                         .await
                     {
@@ -166,7 +194,7 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
 
-            let serve_res = serve(Arc::clone(&state), shutdown).await;
+            let serve_res = serve_with_listener(Arc::clone(&state), listener, shutdown).await;
             state.request_shutdown();
             if let Some(handle) = tray_handle {
                 let _ = tokio::time::timeout(
