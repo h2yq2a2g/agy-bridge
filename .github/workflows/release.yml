@@ -88,24 +88,33 @@ jobs:
         env:
           CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
         run: |
-          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
-          cargo test @locked --all-targets
+          if ($env:CARGO_LOCKED) {
+            cargo test --locked --all-targets
+          } else {
+            cargo test --all-targets
+          }
 
       - name: Run clippy lints
         shell: pwsh
         env:
           CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
         run: |
-          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
-          cargo clippy @locked --all-targets -- -D warnings
+          if ($env:CARGO_LOCKED) {
+            cargo clippy --locked --all-targets -- -D warnings
+          } else {
+            cargo clippy --all-targets -- -D warnings
+          }
 
       - name: Build release binary
         shell: pwsh
         env:
           CARGO_LOCKED: ${{ steps.meta.outputs.cargo_locked }}
         run: |
-          $locked = if ($env:CARGO_LOCKED) { @($env:CARGO_LOCKED) } else { @() }
-          cargo build @locked --release
+          if ($env:CARGO_LOCKED) {
+            cargo build --locked --release
+          } else {
+            cargo build --release
+          }
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
